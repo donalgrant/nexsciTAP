@@ -685,6 +685,11 @@ Resources:
               - Effect: Allow
                 Action: [s3:PutObject, s3:DeleteObject]
                 Resource: !Sub arn:aws:s3:::${CatalogBucket}/staging/*
+              # The files of an image collection (MODE=images), copied where the service will hand them out.
+              # It may add;  it may not delete or read back.
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
               # The report of a full test of a served table (MODE=check), which stores nothing else.
               - Effect: Allow
                 Action: s3:PutObject

@@ -15,12 +15,21 @@ person who has read the report.
 
 Everything is given in the environment:
 
-    MODE            convert | describe | check
+    MODE            convert | describe | check | images
     NAME            table name, for the report
     SRC_BUCKET      bucket of the input
     SRC_KEY         convert:  key of the file to convert, or, ending in "/", a folder
                     of CSV files or of Parquet files that make up one table
     SRC_PREFIX      describe, check: folder of the catalog, ending in "/"
+                    images:  a folder of FITS files (ending in "/"), which are copied into
+                    IMAGES_PREFIX of DEST_BUCKET, or a text file of http(s) addresses, one a line,
+                    of FITS files that stay where they are
+    COLLECTION      images: the collection's name (default NAME)
+    CALIB_LEVEL     images: ObsCore calibration level, 0 to 4 (default 2)
+    MAPPING_KEY     images: optional key, in SRC_BUCKET, of a JSON file of header keywords, constants and bands
+    SERVICE_URL     images: the service's public address, under which copied files will be handed out
+    IMAGES_PREFIX   images: where copied files go in DEST_BUCKET (default images/)
+    SKIP_BAD        images: 1 to leave out files that fail a check, where the default is to stop
     RENAME          describe: columns to rename, as old=new,old=new
     ROW_GROUP       describe: rows in a row group, a number or "auto"
     SCHEMA_KEY      optional (required to describe unless RENAME is given): key, in SRC_BUCKET or
@@ -36,6 +45,12 @@ Everything is given in the environment:
 The report is DEST_PREFIX + "_report.json".  It is written whether the
 ingest worked or not, so the panel always has something to show; "ok" says
 which.  The exit status is 0 only if it worked.
+
+MODE=images describes a collection of FITS images as a table with a row for
+each image (make_image_table.py), reading only the headers, and then
+converts and checks that table as any other.  Files given as a folder are
+copied, unchanged, to IMAGES_PREFIX/NAME/<the time of this ingest>/, a new
+folder each time, so that a table already served never loses its files.
 
 MODE=check converts nothing and stores no table.  It fetches a catalog as
 it is served and runs the same checks on it, writing only the report, so
@@ -347,6 +362,61 @@ def hats_tree(names, text_of):
     return (root, props + data) if props and data else None
 
 
+def images(s3, indir, outdir, work, report):
+    """MODE=images:  the table of a collection of FITS images, and the files copied where they will be served from."""
+    sys.path.insert(0, HERE)
+    import make_image_table as mit
+
+    key, name = env('SRC_KEY'), env('NAME')
+    mapping = None
+    if env('MAPPING_KEY'):
+        mapping = json.loads(s3.get_object(Bucket=env('SRC_BUCKET'), Key=env('MAPPING_KEY'))['Body'].read())
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    copied = key.endswith('/')
+    if copied:
+        source = mit.S3Source(s3, env('SRC_BUCKET'), key)
+        folder = f"{env('IMAGES_PREFIX', 'images/')}{name}/{stamp}/"
+        if not env('SERVICE_URL'):
+            raise RuntimeError('SERVICE_URL is needed to say where the copied files will be handed out.')
+        base = f"{env('SERVICE_URL').rstrip('/')}/data/{name}/{stamp}"
+    else:
+        text = s3.get_object(Bucket=env('SRC_BUCKET'), Key=key)['Body'].read(20_000_000).decode('utf-8', 'replace')
+        source = mit.UrlSource([ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith('#')])
+        folder = base = None
+    settings = mit.settings_from(env('COLLECTION') or name, int(env('CALIB_LEVEL', '2')), mapping, base)
+    rows, about = mit.describe(source, settings, skip_bad=env('SKIP_BAD') == '1')
+    report['images'] = {k: about[k] for k in ('files', 'images', 'left_out')}
+    report['images']['left_out'] = about['left_out'][:200]
+    report['notes'] += about['notes']
+    report['imageChecks'] = [
+        {'key': 'img_' + c['key'], 'name': c['name'], 'status': c['status'],
+         'detail': (f"{c['failed']:,} failed.  " + ';  '.join(c['examples'][:3])) if c['failed'] else c['what']}
+        for c in about['checks']]
+    if not about['ok']:
+        failed = [c for c in about['checks'] if c['status'] == 'fail']
+        raise RuntimeError(about.get('error') or ('The collection fails a check:  ' + ';  '.join(
+            f"{c['name']} ({c['failed']:,}, e.g. {c['examples'][0]})" for c in failed))[:900])
+
+    if copied:
+        kept = {r['file'] for r in rows}
+        total = 0
+        for n, f in enumerate([f for f in source.files() if f['name'] in kept], 1):
+            s3.copy({'Bucket': env('SRC_BUCKET'), 'Key': key + f['name']}, env('DEST_BUCKET'), folder + f['name'])
+            total += f['size']
+            if n % 200 == 0:
+                print(f'{n:,} files copied', flush=True)
+        report['images'].update(folder=folder, bytes=total)
+        print(f'{len(kept):,} files ({total:,} bytes) copied to {folder}', flush=True)
+
+    table, columns = os.path.join(indir, 'images.csv'), os.path.join(indir, 'images_columns.csv')
+    mit.write(rows, table, columns)
+    args = ['make_parquet_catalog.py', table, outdir, '--ra', 'ra', '--dec', 'dec', '--work', os.path.join(work, 'scratch'),
+            '--schema', columns]
+    if env('DESCRIPTION'):
+        args += ['--description', env('DESCRIPTION')]
+    run_tool(args, report)
+
+
 def main():
     import boto3
 
@@ -457,10 +527,15 @@ def main():
                     args += ['--description', env('DESCRIPTION')]
                 run_tool(args, report)
 
+        elif mode == 'images':
+            images(s3, indir, outdir, work, report)
+
         else:
             raise RuntimeError(f'Unknown MODE {mode!r}')
 
         check(outdir, report)
+        if report.get('imageChecks'):
+            report['checks'] = report.pop('imageChecks') + report.get('checks', [])
         if mode == 'check':
             report.pop('sample', None)            # nothing is stored but the report
         else:

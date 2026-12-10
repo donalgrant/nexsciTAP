@@ -1914,6 +1914,21 @@ def start_ingest(body, who):
     ra, dec = str(body.get('ra') or 'ra').strip(), str(body.get('dec') or 'dec').strip()
     if not col.fullmatch(ra) or not col.fullmatch(dec):
         raise Refused('The names of the two position columns must be 1 to 64 characters and must not start with "-".')
+    if body.get('kind') == 'images':
+        # A collection of FITS images:  a folder of them in the incoming area, or an uploaded list of addresses.
+        mapping = str(body.get('mappingKey') or '')
+        if mapping and (not mapping.startswith('upload/') or '..' in mapping):
+            raise Refused('The mapping file was not uploaded.')
+        collection = str(body.get('collection') or folder).strip()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}', collection):
+            raise Refused('The collection name must be 1 to 63 letters, digits, ".", "_" or "-".')
+        level = str(body.get('calibLevel', 2))
+        if level not in ('0', '1', '2', '3', '4'):
+            raise Refused('The calibration level is 0 to 4.')
+        return run_ingest(folder, {'MODE': 'images', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'MAPPING_KEY': mapping,
+                                   'COLLECTION': collection, 'CALIB_LEVEL': level, 'SERVICE_URL': SERVICE_URL,
+                                   'SKIP_BAD': '1' if body.get('skipBad') else '',
+                                   'DESCRIPTION': str(body.get('description') or '')[:500]}, who, 'ingest')
     return run_ingest(folder, {'MODE': 'convert', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'SCHEMA_KEY': schema,
                                'DESCRIPTION': str(body.get('description') or '')[:500], 'RA': ra, 'DEC': dec},
                       who, 'ingest')
