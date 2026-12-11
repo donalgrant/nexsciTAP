@@ -22,7 +22,7 @@ from ADQL.adql import ADQL
 from bs4 import BeautifulSoup
 from spatial_index import SpatialIndex
 
-from TAP import compat, duckdbsupport, jobworker, tapupload
+from TAP import compat, duckdbsupport, footprint, jobworker, tapupload
 from TAP.configparam import configParam
 from TAP.propfilter import _require_filterable, propFilter
 from TAP.tablenames import TableNames
@@ -1619,6 +1619,14 @@ class Tap:
                 logging.debug('ADQL initialized')
 
 
+            # Conditions on the footprint of an image (s_region) are answered
+            # by this service, not by the translator:  TAP/footprint.py.
+            footprint_context = {}
+
+            if dbms.lower() == 'duckdb':
+                query_adql, footprint_context = footprint.prepare(
+                    query_adql, self.config.adqlparam)
+
             uploads = tapupload.find_uploads(self.userWorkdir)
             upload_context = {}
 
@@ -1644,6 +1652,8 @@ class Tap:
                     self.config.adqlparam.get('stored_level') or level)
 
             self.query = tapupload.finish(self.query, upload_context)
+
+            self.query = footprint.finish(self.query, footprint_context)
 
             if self.debug:
                 logging.debug('')

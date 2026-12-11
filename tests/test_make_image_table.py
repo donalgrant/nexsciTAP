@@ -159,3 +159,30 @@ def test_the_table_converts_as_a_catalog(tmp_path):
     import duckdb
     got = duckdb.connect().execute(f"SELECT count(*), min(s_ra), max(s_fov) FROM read_parquet('{out}/*.parquet')").fetchone()
     assert got[0] == 6 and got[1] == pytest.approx(80.0, abs=1e-6)
+
+
+def test_search_by_footprint_is_tested_on_the_converted_table(tmp_path, monkeypatch):
+    """The ingest searches the collection by position and by circle and compares with a measurement of every footprint."""
+    import subprocess
+    pytest.importorskip("duckdb")
+    pytest.importorskip("astropy_healpix")
+    sys.path.insert(0, str(Path(mit.__file__).parent))
+    import ingest_task
+    for i in range(8):
+        image(tmp_path / f"im{i}.fits", ra=80.0 + 0.02 * i, dec=-5.0 + 0.015 * i, TELESCOP="T")
+    rows, report = run(tmp_path)
+    mit.write(rows, tmp_path / "t.csv", tmp_path / "cols.csv")
+    out = tmp_path / "out"
+    tool = Path(mit.__file__).with_name("make_parquet_catalog.py")
+    r = subprocess.run([sys.executable, str(tool), str(tmp_path / "t.csv"), str(out), "--schema", str(tmp_path / "cols.csv")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-800:]
+    got = ingest_task.footprint_test(str(out))
+    assert got["key"] == "img_search" and got["status"] == "pass" and "50 searches" in got["detail"]
+
+    # If the service's search and the measurement ever differ, the collection fails, with the position.
+    from TAP import footprint
+    monkeypatch.setattr(footprint, "covers", lambda corners, lon, lat: False)
+    with pytest.raises(RuntimeError) as e:
+        ingest_task.footprint_test(str(out))
+    assert "differs from a measurement of every row" in str(e.value)

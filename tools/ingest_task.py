@@ -389,6 +389,72 @@ def check_file(source, rows):
             'sha256': hashlib.sha256(first).hexdigest(), 'head': hashlib.sha256(first[:FITS_BLOCK]).hexdigest()}
 
 
+def footprint_test(outdir, searches=25):
+    """
+    Search by extent, found two ways (check 10 of the image design).  For
+    positions in and around the collection's images, the rows the service's
+    own conditions return (TAP/footprint.py:  its SQL, run on the converted
+    files) must be the rows whose footprint this measures, one by one, to
+    cover the position or to come within the radius of it.  Returns the
+    check as the report lists it;  raises if any search differs.
+    """
+    import math
+    import random
+
+    import duckdb
+
+    sys.path.insert(0, os.path.dirname(HERE))
+    from TAP import footprint as fp
+
+    con = duckdb.connect()
+    con.execute(f"""CREATE VIEW t AS SELECT *, cos(radians(dec)) * cos(radians(ra)) AS aiab_x,
+                    cos(radians(dec)) * sin(radians(ra)) AS aiab_y, sin(radians(dec)) AS aiab_z
+                    FROM read_parquet('{outdir}/*.parquet')""")
+    rows = con.execute('SELECT file, hdu, ra, dec, s_fov, s_region FROM t ORDER BY file, hdu').fetchall()
+    shaped = [(f"{r[0]}[{r[1]}]", fp._vec(r[2], r[3]), r[4], fp.corners_of(r[5])) for r in rows]
+    odd = sum(1 for r in shaped if r[3] is None)
+    if not rows or odd == len(rows):
+        raise RuntimeError('No row has a footprint of four corners to search by.')
+
+    def offset(lon, lat, bearing, dist):
+        a, d, b, s = (math.radians(v) for v in (lon, lat, bearing, dist))
+        d2 = math.asin(max(-1.0, min(1.0, math.sin(d) * math.cos(s) + math.cos(d) * math.sin(s) * math.cos(b))))
+        a2 = a + math.atan2(math.sin(b) * math.sin(s) * math.cos(d), math.cos(s) - math.sin(d) * math.sin(d2))
+        return math.degrees(a2) % 360.0, math.degrees(d2)
+
+    rng = random.Random(len(rows))
+    names = {'xcol': 'aiab_x', 'ycol': 'aiab_y', 'zcol': 'aiab_z'}
+    found = far = 0
+    for n in range(2 * searches):
+        _, _, lon0, lat0, fov, _ = rows[rng.randrange(len(rows))]
+        # In the image, near its edge, or just outside it.
+        lon, lat = offset(lon0, lat0, rng.uniform(0, 360), rng.uniform(0, 0.7) * fov)
+        radius = 0.0 if n % 2 == 0 else rng.choice((0.02, 0.2, 1.0)) * fov
+        adql = (f"SELECT file, hdu FROM t WHERE CONTAINS(POINT('ICRS', {lon!r}, {lat!r}), s_region) = 1" if n % 2 == 0 else
+                f"SELECT file, hdu FROM t WHERE INTERSECTS(CIRCLE('ICRS', {lon!r}, {lat!r}, {radius!r}), s_region) = 1")
+        got = {f'{f}[{h}]' for f, h in con.execute(fp.finish(*fp.prepare(adql, names))).fetchall()}
+        p, want, by_center = fp._vec(lon, lat), set(), 0
+        for name, center, size, corners in shaped:
+            if corners is None:
+                continue
+            away = math.degrees(math.acos(max(-1.0, min(1.0, fp._dot(center, p)))))
+            if away > size / 2 + radius + 0.01 + 0.01 * size:
+                continue                                    # nowhere near;  the footprint is inside its bounding circle
+            if fp.covers(corners, lon, lat) if n % 2 == 0 else fp.touches(corners, lon, lat, radius):
+                want.add(name)
+                by_center += away > max(radius, 1e-9)
+        if got != want:
+            a, b = sorted(got - want)[:3], sorted(want - got)[:3]
+            raise RuntimeError(f"Search by footprint differs from a measurement of every row, at {lon:.6f} {lat:.6f}"
+                               + (f" within {radius:.4g} degrees" if radius else '') + f":  the search alone found {a}, the measurement alone {b}.")
+        found += len(want)
+        far += by_center
+    return {'key': 'img_search', 'name': 'Searches by footprint agree, found two ways', 'status': 'pass',
+            'detail': f"{2 * searches} searches, by a position and by a circle, found the same {found:,} images as measuring every "
+                      f"footprint;  {far:,} of them have their center outside the search, and a search by center would miss them."
+                      + (f"  {odd:,} rows have no four-corner footprint and are never found this way." if odd else '')}
+
+
 def images(s3, indir, outdir, work, report):
     """MODE=images:  the table of a collection of FITS images, and the files copied where they will be served from."""
     sys.path.insert(0, HERE)
@@ -448,6 +514,7 @@ def images(s3, indir, outdir, work, report):
     if env('DESCRIPTION'):
         args += ['--description', env('DESCRIPTION')]
     run_tool(args, report)
+    report['imageChecks'].append(footprint_test(outdir))
 
 
 def main():
