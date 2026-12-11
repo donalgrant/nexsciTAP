@@ -330,6 +330,7 @@ def test_asked_for_no_rows_the_service_says_what_may_be_asked(service):
     assert r.status_code == 200 and 'utype="adhoc:this"' in r.text and '<GROUP name="inputParams">' in r.text
     assert '<PARAM name="POS"' in r.text and '<PARAM name="BAND" datatype="double" arraysize="2" xtype="interval" unit="m"' in r.text
     part = r.text[r.text.index('<PARAM name="COLLECTION"'):r.text.index('<PARAM name="FACILITY"')]
+    assert r.text.index('utype="adhoc:this"') < r.text.index('utype="adhoc:service"')     # first:  a portal takes the first it finds
     assert part.count('<OPTION') >= 2                                 # the collections served, to choose from
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')

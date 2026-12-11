@@ -102,15 +102,21 @@ build_catalog() {
 # afresh, and the file is replaced in one step, so no restart is involved.
 build_catalog
 if [ "$DISCOVER" = "true" ]; then
-    # Every DISCOVER_INTERVAL seconds;  and at once when a query has met a
-    # table whose files are gone and left the flag (TAP/duckdbsupport.py),
-    # though not sooner than 30 seconds after the last began (making one takes some 25).
-    ( waited=0; since=30
+    # Every DISCOVER_INTERVAL seconds the catalog is made again if anything
+    # changed, which reads every file's footer and takes half a minute.  When
+    # a query has met a table whose files are gone and left the flag
+    # (TAP/duckdbsupport.py), only such tables are taken out of the catalog,
+    # at once, which takes a second or two (seen 11 December 2026:  making
+    # the whole catalog kept that query waiting 43 s).
+    ( waited=0
       while sleep 2; do
-          waited=$((waited + 2)); since=$((since + 2))
-          if [ "$waited" -ge "$DISCOVER_INTERVAL" ] || { [ -e /var/lib/tap/catalog.duckdb.refresh ] && [ "$since" -ge 30 ]; }; then
+          waited=$((waited + 2))
+          if [ -e /var/lib/tap/catalog.duckdb.refresh ]; then
               rm -f /var/lib/tap/catalog.duckdb.refresh
-              waited=0; since=0
+              build_catalog --drop-missing || echo "WARNING: could not take a removed table out of the table list" >&2
+          fi
+          if [ "$waited" -ge "$DISCOVER_INTERVAL" ]; then
+              waited=0
               build_catalog --if-changed || echo "WARNING: could not refresh the table list" >&2
           fi
       done ) &

@@ -280,9 +280,13 @@ def describe_self(path, base, choices=None):
             body = f.read()
             if not body.endswith(end) or b'<VOTABLE' not in body[:2000]:
                 return False
-            f.seek(size - len(end))
+            # Before any other descriptor (the one that says where an image's links are had):  a portal
+            # takes the first it finds for the description of the service (Firefly 2026.4.1, seen live).
+            at = body.find(b'  <RESOURCE type="meta"')
+            at = at if at >= 0 else size - len(end)
+            f.seek(at)
             f.truncate()
-            f.write(self_description(base, choices).encode('utf-8') + end)
+            f.write(self_description(base, choices).encode('utf-8') + body[at:])
             return True
     except OSError:
         return False

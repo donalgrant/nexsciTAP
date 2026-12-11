@@ -392,6 +392,54 @@ def test_what_was_found_of_a_table_is_kept_while_its_files_are_the_same(tmp_path
     assert json.loads(kept_file.read_text())['first']['widths']['name'] > kept['first']['widths']['name']
 
 
+def test_a_table_whose_files_are_gone_is_taken_out_quickly(tmp_path):
+    """--drop-missing changes the catalog that is there:  the table with no files goes, with its entries, and no other is touched."""
+    import shutil
+    duckdb = pytest.importorskip('duckdb')
+    cat = tmp_path / 'cat'
+    cols = ("a.ra, a.dec, a.hpx29, 'ivo://x/' || a.ra AS obs_publisher_did, 'C' AS obs_collection, 'o' AS obs_id, 'image' AS dataproduct_type, "
+            "2 AS calib_level, 'http://x/a.fits' AS access_url, 'image/fits' AS access_format, a.ra AS s_ra, a.dec AS s_dec, 0.1 AS s_fov, "
+            "'POLYGON ICRS 1 1 1 2 2 2 2 1' AS s_region")
+    _make_parquet(duckdb, cat / 'stars' / 'part-00.parquet')
+    _make_parquet(duckdb, cat / 'pictures' / 'part-00.parquet', columns=cols)
+    _make_parquet(duckdb, cat / 'more_pictures' / 'part-00.parquet', columns=cols)
+    assert _catalog(tmp_path).returncode == 0
+    assert _tables(duckdb, tmp_path) == ['more_pictures', 'pictures', 'stars']
+
+    def obscore():
+        con = duckdb.connect(str(tmp_path / 'c.duckdb'), read_only=True)
+        try:
+            return con.execute('SELECT count(*) FROM ivoa.obscore').fetchone()[0], \
+                con.execute("SELECT count(*) FROM tap_schema.columns WHERE table_name = 'more_pictures'").fetchone()[0]
+        finally:
+            con.close()
+    rows, listed = obscore()
+    assert rows > 0 and listed > 0
+
+    # Nothing gone:  nothing changes.
+    before = (tmp_path / 'c.duckdb').stat().st_mtime_ns
+    assert _catalog(tmp_path, '--drop-missing').returncode == 0 and (tmp_path / 'c.duckdb').stat().st_mtime_ns == before
+
+    shutil.rmtree(cat / 'more_pictures')
+    with pytest.raises(duckdb.Error):
+        obscore()                                           # the view names files that are gone
+    out = _catalog(tmp_path, '--drop-missing')
+    assert out.returncode == 0 and 'dropped more_pictures' in out.stderr
+    assert _tables(duckdb, tmp_path) == ['pictures', 'stars'] and obscore() == (rows // 2, 0)
+    assert (tmp_path / 'c.duckdb.obscore').read_text().split() == ['pictures']
+    assert not (tmp_path / 'c.duckdb.files').exists()       # so the next full run looks at everything
+
+    # The last image table gone, the view goes too, and the other table is served as before.
+    shutil.rmtree(cat / 'pictures')
+    assert _catalog(tmp_path, '--drop-missing').returncode == 0
+    assert _tables(duckdb, tmp_path) == ['stars'] and not (tmp_path / 'c.duckdb.obscore').exists()
+    con = duckdb.connect(str(tmp_path / 'c.duckdb'), read_only=True)
+    assert con.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa'").fetchone()[0] == 0
+    assert con.execute('SELECT count(*) FROM stars').fetchone()[0] > 0
+    con.close()
+    assert _catalog(tmp_path, '--if-changed').returncode == 0 and _tables(duckdb, tmp_path) == ['stars']
+
+
 # ---- BOX and POLYGON: the index constraint is rebuilt from the edge conditions ----
 
 def _triangle_sql(index_clause):

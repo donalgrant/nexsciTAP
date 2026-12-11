@@ -285,6 +285,81 @@ def check_index(con, path, ra, dec, index):
     return warnings
 
 
+def drop_missing(args):
+    """
+    Take out of the catalog the tables whose files are gone, and nothing
+    else:  a copy of the catalog is changed and put in its place.  For the
+    moment a query has met such a table (TAP/duckdbsupport.py):  making the
+    whole catalog again reads every file's footer and takes half a minute,
+    and the query waits for it;  this lists each table's folder and takes a
+    second or two.  The next full run puts right anything else that changed.
+    Returns the names taken out.
+    """
+    import shutil
+    if not os.path.exists(args.db):
+        return []
+    ts = args.tap_schema
+    tmp = args.db + '.dropping'
+    shutil.copyfile(args.db, tmp)
+    con = duckdb.connect(tmp)
+    try:
+        if args.init_sql_file:
+            for stmt in open(args.init_sql_file).read().split(';'):
+                if stmt.strip():
+                    con.execute(stmt)
+        gone = []
+        for name, sql in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal").fetchall():
+            m = re.search(r"read_parquet\('([^']+)'\)", sql or '')
+            if m and not con.execute('SELECT count(*) FROM glob(?)', [m.group(1)]).fetchone()[0]:
+                gone.append((name, m.group(1)))
+        if not gone:
+            return []
+        for name, path in gone:
+            con.execute(f'DROP VIEW IF EXISTS main."{name}"')
+            for t in ('tables', 'columns'):
+                con.execute(f'DELETE FROM {ts}.{t} WHERE table_name = ?', [name])
+            print(f'dropped {name}: no files at {path}', file=sys.stderr)
+            say(name, path, False, 'its files are gone')
+
+        # The image collections together, made again from the ones that are left.
+        marker = args.db + '.obscore'
+        members = [t for t in (open(marker).read().split() if os.path.exists(marker) else []) if t not in {n for n, _ in gone}]
+        had = con.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa'").fetchone()[0]
+        if had:
+            con.execute('DROP SCHEMA IF EXISTS ivoa CASCADE')
+            for t in ('schemas', 'tables', 'columns'):
+                key = 'schema_name' if t == 'schemas' else 'table_name'
+                con.execute(f"DELETE FROM {ts}.{t} WHERE {key} IN ('ivoa', 'ivoa.obscore')")
+            images = []
+            for t in members:
+                cols = {r[0] for r in con.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ?", [t]).fetchall()}
+                if cols and all(c in cols for c in OBSCORE_NEEDS):
+                    images.append((t, cols))
+            if images:
+                tindex = (con.execute(f'SELECT max(table_index) FROM {ts}.tables').fetchone()[0] or 0) + 1
+                obscore_view(con, ts, images, args.racol, args.deccol, (args.require_column or [None])[0], tindex)
+            members = [t for t, _ in images]
+        con.execute('CHECKPOINT')
+    finally:
+        con.close()
+        if not locals().get('gone'):
+            for leftover in (tmp, tmp + '.wal'):
+                if os.path.exists(leftover):
+                    os.remove(leftover)
+    os.replace(tmp, args.db)
+    if os.path.exists(args.db + '.files'):
+        os.remove(args.db + '.files')               # what is served is no longer what the last full run listed
+    if had:
+        if members:
+            with open(marker + '.new', 'w') as f:
+                f.write('\n'.join(members) + '\n')
+            os.replace(marker + '.new', marker)
+        elif os.path.exists(marker):
+            os.remove(marker)
+    print('dropped from ' + args.db + ': ' + ', '.join(n for n, _ in gone))
+    return [n for n, _ in gone]
+
+
 def main():
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -301,6 +376,8 @@ def main():
                    help='Do not check the index column of each table against its positions.')
     p.add_argument('--if-changed', action='store_true',
                    help='Do nothing if the tables and their files are unchanged since the last run.')
+    p.add_argument('--drop-missing', action='store_true',
+                   help='Only take out of the existing catalog the tables whose files are gone, which is quick.')
     p.add_argument('--describe', action='append', default=[], metavar='NAME=TEXT',
                    help='Description for a table.')
     p.add_argument('--racol', default='ra')
@@ -308,6 +385,10 @@ def main():
     p.add_argument('--tap-schema', default='tap_schema')
     p.add_argument('--init-sql-file', help='SQL to run first (e.g. LOAD httpfs; CREATE SECRET ...).')
     args = p.parse_args()
+
+    if args.drop_missing:
+        drop_missing(args)
+        return
 
     if not args.table and not args.discover:
         p.error('give at least one --table, or --discover')
