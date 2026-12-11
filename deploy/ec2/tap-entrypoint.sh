@@ -31,6 +31,8 @@
 #   TOTAL_LIMIT     requests in progress from all clients together (default 0 = no limit);  keep it
 #                   below MAX_REQUESTS, past which requests wait unanswered
 #   STOP_ABANDONED  on (default) stops a sync query whose client has closed the connection
+#   ADDRESS_STORE   ARN of the CloudFront key-value store where this task writes its public address,
+#                   so that the portal's fetches of image files are let in (default: none)
 #   TOTAL_VOLUME_LIMIT  what all clients together may be sent in a day (default 0 = no limit);
 #                   over it every request is answered 503 until the day has passed
 #   TAP_RESULT_BYTES  the most one result may be, written like 4GB (default: no limit)
@@ -115,6 +117,13 @@ chown www-data:www-data /work /work/TAP 2>/dev/null || true
 # (banner.py).  Every copy of the container does this, to the same file.
 if [ "${BANNER:-on}" = "on" ] && [ "${CATALOG_PREFIX#s3://}" != "$CATALOG_PREFIX" ]; then
     as_tap python /opt/tap/banner.py "${CATALOG_PREFIX}" /work/banner.json "${BANNER_INTERVAL:-60}" &
+fi
+
+# The portal beside this service fetches image files through the service's
+# public name, from this task's own address:  tell the address check what
+# that is (register_address.py).
+if [ -n "${ADDRESS_STORE:-}" ]; then
+    as_tap python /opt/tap/register_address.py "${ADDRESS_STORE}" 300 &
 fi
 
 # Jobs older than the retention period are removed, here because nothing

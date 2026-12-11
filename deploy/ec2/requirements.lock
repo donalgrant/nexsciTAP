@@ -3,9 +3,10 @@
 # exactly these, so an upgrade of DuckDB or anything else is a change to this file,
 # made on purpose and followed by the tests and the validation runs.
 # ADQL is installed separately, without its dependencies; see Dockerfile.tap.
-astropy==8.0.3
 astropy-iers-data==0.2026.11.16.0.37.44
+astropy==8.0.3
 astropy_healpix==2.0.1
+awscrt==0.38.3
 beautifulsoup4==4.15.0
 boto3==1.44.7
 botocore==1.44.7

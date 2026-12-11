@@ -363,6 +363,14 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
+              # A task writes its own public address where the address check reads it
+              # (deploy/ec2/register_address.py), and removes addresses long unwritten.
+              - Effect: Allow
+                Action:
+                  - cloudfront-keyvaluestore:DescribeKeyValueStore
+                  - cloudfront-keyvaluestore:ListKeys
+                  - cloudfront-keyvaluestore:UpdateKeys
+                Resource: !GetAtt TaskAddresses.Arn
         - PolicyName: use-work-area
           PolicyDocument:
             Version: '2012-10-17'
@@ -565,6 +573,14 @@ Resources:
   # that still arrives under the Amazon name is sent on to it by the proxy.
   # Nothing is cached.
 
+  # The public addresses of the service's own tasks, each with the time it was
+  # last written (deploy/ec2/register_address.py).  Read by AccessFunction.
+  TaskAddresses:
+    Type: AWS::CloudFront::KeyValueStore
+    Properties:
+      Name: !Sub ${AWS::StackName}-task-addresses
+      Comment: Public addresses of the service's tasks, for the portal's fetches of image files
+
   AccessFunction:
     Type: AWS::CloudFront::Function
     Properties:
@@ -573,7 +589,10 @@ Resources:
       FunctionConfig:
         Comment: Admit only the allowed IPv4 address ranges
         Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !GetAtt TaskAddresses.Arn
       FunctionCode: !Sub |
+        import cf from 'cloudfront';
         function toInt(ip) {
             var p = ip.split('.');
             if (p.length !== 4) { return null; }
@@ -585,7 +604,7 @@ Resources:
             var mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
             return ((ip & mask) >>> 0) === ((toInt(parts[0]) & mask) >>> 0);
         }
-        function handler(event) {
+        async function handler(event) {
             var allowed = ['${AllowedCidr1}', '${AllowedCidr2}'];
             // The control panel's test queries come from AWS's own addresses.
             var panel = '${PanelSecret}';
@@ -604,6 +623,19 @@ Resources:
                         event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
                         return event.request;
                     }
+                }
+                // The service's own tasks, fetching a file of an image collection for
+                // the portal beside them.  A task writes its address to the store when
+                // it starts and every few minutes after;  an address not written lately
+                // is nobody's.  For /data/ only, and counted as the portal's.
+                if (event.request.uri.indexOf('/data/') === 0) {
+                    try {
+                        var seen = await cf.kvs().get(event.viewer.ip.replace(/\./g, '-'));
+                        if (Date.now() / 1000 - (+seen) < 900) {
+                            event.request.headers['x-viewer-ip'] = { value: '127.0.0.1' };
+                            return event.request;
+                        }
+                    } catch (e) { }
                 }
             }
             return { statusCode: 403, statusDescription: 'Forbidden' };
@@ -732,6 +764,7 @@ Resources:
             - {Name: TAP_PORT, Value: '8081'}
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
+            - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
             - {Name: TABLES, Value: !Ref Tables}
             - {Name: DISCOVER, Value: !Ref DiscoverTables}
             - {Name: DISCOVER_INTERVAL, Value: !Ref DiscoverInterval}

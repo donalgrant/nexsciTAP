@@ -1,0 +1,58 @@
+"""A task tells the address check its own address (deploy/ec2/register_address.py), and the check that reads it."""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "deploy" / "ec2"))
+import register_address as ra  # noqa: E402
+
+
+class Store:
+    def __init__(self, items=None, conflicts=0):
+        self.items, self.conflicts, self.etag = dict(items or {}), conflicts, 1
+
+    def describe_key_value_store(self, KvsARN):
+        return {'ETag': str(self.etag)}
+
+    def list_keys(self, KvsARN):
+        return {'Items': [{'Key': k, 'Value': v} for k, v in self.items.items()]}
+
+    def update_keys(self, KvsARN, IfMatch, Puts, Deletes):
+        if self.conflicts:
+            self.conflicts -= 1
+            self.etag += 1
+            raise type('ConflictException', (Exception,), {})('changed')
+        assert IfMatch == str(self.etag)
+        for p in Puts:
+            self.items[p['Key']] = p['Value']
+        for d in Deletes:
+            del self.items[d['Key']]
+        self.etag += 1
+
+
+def test_the_address_is_written_with_the_time_and_long_unwritten_ones_go():
+    s = Store({'44-1-1-1': '1000', '44-2-2-2': str(10_000 - 100), 'junk': 'x'})
+    gone = ra.write(s, 'arn', '44.3.3.3', now=10_000)
+    assert s.items == {'44-2-2-2': '9900', '44-3-3-3': '10000'} and sorted(gone) == ['44-1-1-1', 'junk']
+
+
+def test_another_task_writing_first_is_tried_again():
+    s = Store(conflicts=2)
+    ra.write(s, 'arn', '44.3.3.3', now=5)
+    assert s.items == {'44-3-3-3': '5'}
+
+
+def test_the_check_lets_a_task_in_for_data_only_and_only_lately():
+    """The function's text in the template:  the tasks' store is read only for /data/, the address is
+    counted as the portal's, and fifteen minutes is the limit.  (Its behavior was tried in CloudFront itself.)"""
+    text = (ROOT / "deploy" / "fargate" / "stack.yaml").read_text()
+    code = text[text.index("async function handler(event)"):text.index("  Distribution:")]
+    task = code[code.index("if (event.request.uri.indexOf('/data/') === 0)"):]
+    assert "cf.kvs().get(event.viewer.ip.replace(/\\./g, '-'))" in task and "< 900" in task
+    assert "value: '127.0.0.1'" in task and task.count("return event.request") == 1
+    assert code.count("cf.kvs()") == 1                        # nowhere but under the /data/ test
+    assert re.search(r"return \{ statusCode: 403", code)
+    assert ra.key_of('44.1.2.3') == '44-1-2-3'
