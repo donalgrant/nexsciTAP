@@ -18,6 +18,7 @@ rebuilt when the service starts.
 
 import logging
 import os
+import time
 import re
 
 
@@ -101,7 +102,43 @@ def connect(connectInfo, debug=0):
     conn.execute('SET lock_configuration = true')
 
     return Connection(conn, connectInfo.get('upload_tables'),
-                      Deadline(conn, connectInfo.get('query_timeout')))
+                      Deadline(conn, connectInfo.get('query_timeout')), connectInfo)
+
+
+# A table whose files have gone from under the catalog.  The catalog is made
+# again every few minutes (tools/make_duckdb_catalog.py), and until then a
+# table that was removed is still named in it.  For a table of its own that
+# is only that table's error.  But ivoa.obscore is every image table at once:
+# one removed collection made every image search, cutout, link and preview
+# fail for four minutes (seen 11 December 2026).  So a query that meets
+# missing files asks for the catalog to be made again now, waits a little
+# for it, and runs once more on the new one.
+REFRESH_FLAG = '.refresh'           # beside the catalog file;  the entry point watches for it
+REFRESH_WAIT = 20.0                 # seconds a query waits for the new catalog
+
+
+def _files_gone(error):
+    return 'No files found that match the pattern' in str(error)
+
+
+def ask_for_refresh(db, wait=None):
+    """Ask for the catalog to be made again, and wait for it.  True if a new one is there."""
+    wait = REFRESH_WAIT if wait is None else wait
+    try:
+        before = os.stat(db).st_mtime_ns
+        with open(db + REFRESH_FLAG, 'a'):
+            pass
+    except OSError:
+        return False
+    until = time.time() + wait
+    while time.time() < until:
+        time.sleep(0.25)
+        try:
+            if os.stat(db).st_mtime_ns != before:
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def _own_temp_directory(conn):
@@ -235,17 +272,22 @@ class Cursor:
     rest of nexsciTAP relies on to size its fetchmany() batches.
     """
 
-    def __init__(self, duck, upload_tables=None, deadline=None):
+    def __init__(self, duck, upload_tables=None, deadline=None, owner=None):
+        self._owner = owner
+        self._upload_tables = upload_tables
+        self._decimal = []
+        self.arraysize = 1
+        self._open(duck, deadline)
+
+    def _open(self, duck, deadline):
         self._cur = duck.cursor()
         self._deadline = deadline or Deadline(duck, 0)
         self._deadline.watch(self._cur)
-        self._decimal = []
-        self.arraysize = 1
 
         # Uploaded tables (TAP_UPLOAD) are in-memory Arrow tables.  DuckDB
         # scopes a registration to one cursor, so each cursor gets its own;
         # nothing is copied.
-        for name, table in (upload_tables or {}).items():
+        for name, table in (self._upload_tables or {}).items():
             self._cur.register(name, table)
 
     @property
@@ -257,10 +299,14 @@ class Cursor:
         return -1
 
     def execute(self, sql, params=None):
-        if params is None:
-            self._deadline.run(self._cur.execute, sql)
-        else:
-            self._deadline.run(self._cur.execute, sql, params)
+        try:
+            self._run(sql, params)
+        except Exception as e:
+            # Files gone from under the catalog:  once, on a catalog made again (see ask_for_refresh).
+            if not _files_gone(e) or self._owner is None or not self._owner.renewed():
+                raise
+            self._open(self._owner._duck, self._owner._deadline)
+            self._run(sql, params)
 
         # DECIMAL columns arrive as decimal.Decimal, which the result
         # writer cannot format; they are reported and returned as doubles.
@@ -268,6 +314,12 @@ class Cursor:
         self._decimal = [i for i, d in enumerate(desc)
                          if str(d[1]).upper().startswith('DECIMAL')]
         return self
+
+    def _run(self, sql, params):
+        if params is None:
+            self._deadline.run(self._cur.execute, sql)
+        else:
+            self._deadline.run(self._cur.execute, sql, params)
 
     def _rows(self, rows):
         if not self._decimal:
@@ -299,13 +351,42 @@ class Cursor:
 class Connection:
     """DB-API 2.0 connection wrapper returning the Cursor above."""
 
-    def __init__(self, duck, upload_tables=None, deadline=None):
+    def __init__(self, duck, upload_tables=None, deadline=None, info=None):
         self._duck = duck
         self._upload_tables = upload_tables
         self._deadline = deadline
+        self._info = info
+        self._renewed = False
 
     def cursor(self):
-        return Cursor(self._duck, self._upload_tables, self._deadline)
+        return Cursor(self._duck, self._upload_tables, self._deadline, self)
+
+    def renewed(self):
+        """
+        Open the catalog again after asking for it to be made again.  True
+        if this connection is now on a new catalog.  Once for a connection:
+        a second failure is the query's own.
+        """
+        if self._renewed or not self._info or not self._info.get('db'):
+            return False
+        self._renewed = True
+        if not ask_for_refresh(str(self._info['db'])):
+            return False
+        # The old one is closed first:  DuckDB keeps one database for a path
+        # within a process, and would hand back the old catalog.
+        try:
+            self._duck.close()
+        except Exception:
+            pass
+        try:
+            new = connect(self._info)
+        except Exception as e:
+            # Another connection of this process still holds the old one.  The
+            # query fails as it would have;  the next request has the new catalog.
+            logging.warning(f'DuckDB: the new catalog could not be opened here: {e}')
+            return False
+        self._duck, self._deadline = new._duck, new._deadline
+        return True
 
     def commit(self):
         pass
