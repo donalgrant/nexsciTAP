@@ -1681,7 +1681,7 @@ class Tap:
         self.dbtable = ''
         try:
             tn = TableNames()
-            tables = tn.extract_tables(self.query)
+            tables = tn.extract_tables(footprint.plain(self.query) if dbms.lower() == 'duckdb' else self.query)
             self.dbtable = tables[0]
 
         except Exception:

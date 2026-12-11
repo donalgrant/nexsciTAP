@@ -584,7 +584,9 @@ class tapQuery:
         self.dbtable = None
 
         tn = TableNames()
-        tables = tn.extract_tables(self.sql)
+        # (DuckDB only:  nowhere else does TAP/footprint.py refuse a query that writes the marks itself.)
+        from TAP import footprint
+        tables = tn.extract_tables(footprint.plain(self.sql) if str(self.dbms).lower() == 'duckdb' else self.sql)
 
         if len(tables) > 0:
             self.dbtable = tables[0]

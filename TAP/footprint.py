@@ -207,13 +207,31 @@ def finish(sql, context):
     def put(m):
         if m.group(1) in held:
             found.add(m.group(1))
-            return held[m.group(1)]
+            return '(' + _OPEN + ' AND ' + held[m.group(1)] + ' AND ' + _CLOSE + ')'
         return m.group(0)
 
     sql = _MARK_RE.sub(put, sql)
     if found != set(held):
         raise FootprintError('A condition on s_region could not be placed in the translated query.')
     return sql
+
+
+# A condition is placed between two comparisons no query can hold (prepare refuses them), so that it can
+# be found again in the SQL by whoever reads the query for its table names, in this process or in the
+# one that later runs an async job.
+_OPEN, _CLOSE = '(975399998=975399998)', '(975399999=975399999)'
+_PLACED = re.compile(re.escape('(' + _OPEN + ' AND ') + r'.*?' + re.escape(' AND ' + _CLOSE + ')'), re.S)
+
+
+def plain(sql):
+    """
+    The query with each condition this module placed in it stood for by
+    "(1 = 1)", for whoever reads the query for its table names.  A condition
+    is thousands of characters that name columns and no table, and the SQL
+    parser gives up on a query that holds five of them (seen live, 11
+    December 2026:  "No table name found in ADQL query").
+    """
+    return _PLACED.sub('(1 = 1)', sql)
 
 
 # The exact tests.  Each reads the corners once, in a subquery on the row's s_region, as unit

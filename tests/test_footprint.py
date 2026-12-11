@@ -42,7 +42,7 @@ def test_the_two_conditions_are_taken_out_and_put_back():
     assert left.startswith('SELECT obs_id FROM hops h WHERE (975310000 = 975310000) AND (975310001 = 975310001) AND calib_level > 1')
     sql = fp.finish(left.replace('(975310000 = 975310000)', '( 975310000=975310000 )'), context)
     assert 'trim(h.s_region)' in sql and 'radians(85.4)' in sql and 'h.aiab_x * ' in sql and 'h.s_fov / 2 + 1e-05' in sql
-    assert 'trim(s_region)' in sql and 'sin(radians(0.5))' in sql and 's_fov / 2 + 0.50001' in sql and '9753' not in sql
+    assert 'trim(s_region)' in sql and 'sin(radians(0.5))' in sql and 's_fov / 2 + 0.50001' in sql and '97531' not in sql and '9753' not in fp.plain(sql)
 
     # The forms a client may write.
     for form in ("CONTAINS(POINT(10, 20), s_region)=1", "contains( point( 'icrs', 10 , 20 ) , \"s_region\" ) = 1",
@@ -221,7 +221,7 @@ def test_the_translator_carries_the_conditions_through():
     left, context = fp.prepare("SELECT TOP 5 h.obs_id FROM hops_obscore h WHERE CONTAINS(POINT('ICRS', 85.4, -2.3), h.s_region) = 1 "
                                "AND 1 = INTERSECTS(CIRCLE('ICRS', 85.4, -2.3, 0.1), h.s_region) AND h.calib_level > 1 ORDER BY h.s_fov", NAMES)
     sql = fp.finish(translator.sql(left), context)
-    assert sql.count('trim(h.s_region)') == 4 and 'LIMIT 5' in sql and 'h.calib_level > 1' in sql and '9753' not in sql
+    assert sql.count('trim(h.s_region)') == 4 and 'LIMIT 5' in sql and 'h.calib_level > 1' in sql and '97531' not in sql and '9753' not in fp.plain(sql)
 
 
 # ---------------------------------------------------------------- a polygon or a range against a footprint
@@ -454,3 +454,15 @@ def test_a_condition_after_a_name_is_not_made_a_function_call(adql):
                                   "SELECT 1 FROM t JOIN u ON 1 = INTERSECTS(CIRCLE(1, 2, 3), u.s_region)"])
 def test_a_condition_where_one_belongs_is_taken(adql):
     assert len(fp.prepare(adql, {})[1]['sql']) == 1
+
+
+def test_the_placed_conditions_can_be_set_aside_for_reading_table_names():
+    one = "INTERSECTS(CIRCLE('ICRS', 10, 10, 1), s_region) = 1"
+    adql, context = fp.prepare('SELECT a FROM t WHERE ' + ' OR '.join([one] * fp.MOST_CONDITIONS), {})
+    sql = fp.finish(adql, context)
+    assert len(sql) > 20_000 and fp.plain(sql) == 'SELECT a FROM t WHERE ' + ' OR '.join(['(1 = 1)'] * fp.MOST_CONDITIONS)
+    from TAP.tablenames import TableNames
+    assert TableNames().extract_tables(fp.plain(sql)) == ['t']
+    # ... and the marks that bound a condition are not a user's to write
+    with pytest.raises(fp.FootprintError):
+        fp.prepare('SELECT a FROM t WHERE (975399998=975399998) AND secret_table.x = 1 AND (975399999=975399999)', {})
