@@ -608,14 +608,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 found = self._images(idents, datalink.NEEDS) if idents else {}
-                os.environ['HTTP_HOST'] = self.headers.get('Host', '')
                 from TAP.configparam import configParam
-                base = configParam(self.conf).httpurl
+                os.environ.pop('HTTP_HOST', None)
+                public = configParam(self.conf).httpurl         # the address the world uses
+                os.environ['HTTP_HOST'] = self.headers.get('Host', '')
+                base = configParam(self.conf).httpurl           # the one this request came by (a portal's may differ)
             except Exception as e:
                 sys.stderr.write(f'datalink: the images were not looked up: {e!r}\n')
                 return refuse('The images could not be looked up.  Try again shortly.', 503)
 
-            body = datalink.links(base, idents, found, overflow)
+            body = datalink.links(base, idents, found, overflow, public=public)
             self.send_response(200)
             self.send_header('Content-Type', datalink.CONTENT_TYPE)
             self.send_header('Content-Length', str(len(body)))

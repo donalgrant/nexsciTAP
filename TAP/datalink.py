@@ -104,13 +104,15 @@ def _row(cells):
     return ''.join(out)
 
 
-def links(base, idents, found, overflow=False):
+def links(base, idents, found, overflow=False, public=None):
     """
     The links document, as bytes.
 
     idents    the IDs asked for, in order
     found     {ID: row of ivoa.obscore in the order of NEEDS} for those that are images of this service
     overflow  whether more were asked for than are answered
+    public    the service's address as the world reaches it, if `base` is another (a portal's own way in):
+              the pictures are fetched by a person's browser, not by the portal, and are named by this one
     """
     rows, services = [], []
     for ident in idents:
@@ -125,7 +127,7 @@ def links(base, idents, found, overflow=False):
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
                                    ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
                                     % preview.THUMBNAIL_SIZE)):
-            rows.append(_row((ident, preview.address(base, ident, size), None, None, about, local, None,
+            rows.append(_row((ident, preview.address(public or base, ident, size), None, None, about, local, None,
                               'image/png', None, None, 'false', 'true')))
         name = 'cutout%d' % (len(services) + 1)
         services.append(_cutout_service(name, base, ident, row))

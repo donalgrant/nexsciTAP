@@ -173,3 +173,10 @@ def test_only_a_portals_requests_get_the_links_form(service, monkeypatch):  # no
     assert sorted(links['semantics']) == ['#cutout', '#preview', '#this', '#thumbnail'] and 'fits' in links['content_type'][list(links['semantics']).index('#this')]
     # In CSV the portal gets what everyone gets.
     assert '/a.fits' in requests.get(base + '/TAP/sync', params={**q, 'FORMAT': 'csv'}, headers={'X-Client': 'portal'}, timeout=30).text
+
+
+def test_a_portal_is_given_the_pictures_by_the_public_address():
+    """A portal fetches the file and the cutout itself, by its own way in;  a person's browser fetches the pictures."""
+    body = datalink.links('http://localhost', [ROW[0]], {ROW[0]: ROW}, public='https://service.example').decode()
+    assert body.count('https://service.example/preview/image?ID=') == 2 and 'http://localhost/preview' not in body
+    assert 'value="http://localhost/soda/sync"' in body
