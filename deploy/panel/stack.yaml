@@ -414,6 +414,10 @@ Resources:
                 Effect: Allow
                 Action: [cloudfront:GetDistribution, cloudfront:GetDistributionConfig, cloudfront:ListTagsForResource]
                 Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/*
+              - Sid: LimitsStackReadsItsAddressStore   # read only: the task definition names the store of the tasks' addresses
+                Effect: Allow                          # (added to the service's stack on 10 December 2026;  without this every
+                Action: [cloudfront:DescribeKeyValueStore, cloudfront:ListTagsForResource]   # change of a limit was undone)
+                Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:key-value-store/*
               - Sid: LimitsWhyAChangeFailed
                 Effect: Allow
                 Action: cloudformation:DescribeStackEvents
