@@ -440,6 +440,7 @@ def test_an_image_ingest_is_held_to_its_fields(panel, monkeypatch):
     started = {}
     monkeypatch.setattr(panel, 'run_ingest', lambda folder, env, who, what: started.update(env, folder=folder) or {'folder': folder})
     monkeypatch.setattr(panel, 'keys_under', lambda prefix, bucket=None: [{'Key': prefix + 'a.fits'}])
+    monkeypatch.setattr(panel, 'staged_report', lambda folder: None)
     ok = {'kind': 'images', 'name': 'my_images', 'key': 'upload/incoming/my_images/', 'collection': 'HOPS', 'calibLevel': 3,
           'skipBad': True, 'mappingKey': 'upload/x/mapping.json'}
     panel.start_ingest(dict(ok), 'someone')
@@ -448,3 +449,177 @@ def test_an_image_ingest_is_held_to_its_fields(panel, monkeypatch):
     for bad in ({'collection': 'two words'}, {'calibLevel': 7}, {'mappingKey': 'elsewhere/m.json'}, {'key': 'upload/../state/x/'}):
         with pytest.raises(panel.Refused):
             panel.start_ingest(dict(ok, **bad), 'someone')
+
+
+# ---- image collections after publishing:  a file fetched and compared, and a discarded ingest's files ----
+
+@pytest.fixture
+def file_server():
+    """A stand-in for the service's /data/ route and for the bucket it redirects to;  it notes what each was sent."""
+    import hashlib
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    content = bytes(range(256)) * 40                    # 10,240 bytes
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, dict(self.headers)))
+            if self.path.startswith('/data/'):
+                if self.path.endswith('missing.fits'):
+                    return self.send_error(404)
+                self.send_response(302)
+                self.send_header('Location', f'http://127.0.0.1:{self.server.server_port}/bucket' + self.path[5:] + '?signed=1')
+                self.send_header('Content-Length', '0')
+                return self.end_headers()
+            a, b = (int(x) for x in self.headers['Range'][6:].split('-'))
+            body = (content if 'other' not in self.path else content[::-1])[a:b + 1]
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes {a}-{a + len(body) - 1}/{len(content)}')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{server.server_port}'
+
+    def expect(name='t/20261211T000000Z/a.fits', n=len(content)):
+        return {'url': f'{base}/data/{name}', 'file': name.rsplit('/', 1)[-1], 'size': len(content), 'bytes': n,
+                'sha256': hashlib.sha256(content[:n]).hexdigest(), 'head': hashlib.sha256(content[:2880]).hexdigest()}
+    try:
+        yield types.SimpleNamespace(base=base, seen=seen, expect=expect, content=content)
+    finally:
+        server.shutdown()
+
+
+def test_a_file_is_fetched_by_its_address_and_compared(panel, monkeypatch, file_server):
+    monkeypatch.setattr(panel, 'SERVICE_URL', file_server.base)
+    monkeypatch.setattr(panel, 'SECRET', 'the-secret')
+    want = file_server.expect()
+    got = panel.file_seen(want)
+    assert got == {'size': 10240, 'read': 10240, 'same': True, 'ok': True}
+    # The service is shown the panel's secret;  the bucket it redirects to is not, and is asked for the same range.
+    (first, to_service), (second, to_bucket) = file_server.seen
+    assert first.startswith('/data/') and to_service['X-Panel-Secret'] == 'the-secret'
+    assert second.startswith('/bucket/') and 'X-Panel-Secret' not in to_bucket and to_bucket['Range'] == to_service['Range'] == 'bytes=0-10239'
+    assert 'are the bytes the ingest read' in panel.file_said(want, got)
+
+    # The canary reads one block.
+    del file_server.seen[:]
+    assert panel.file_seen(want, whole=False)['ok'] and file_server.seen[1][1]['Range'] == 'bytes=0-2879'
+
+    # Another file at the address, a file of another size, a file that is gone.
+    other = panel.file_seen(file_server.expect('t/20261211T000000Z/other.fits'))
+    assert other['ok'] is False and other['same'] is False and 'differ' in panel.file_said(want, other)
+    assert panel.file_seen(dict(want, size=99))['ok'] is False
+    gone = panel.file_seen(file_server.expect('t/20261211T000000Z/missing.fits'))
+    assert gone['ok'] is False and '404' in gone['problem'] and 'could not be fetched' in panel.file_said(want, gone)
+
+    # An address that is not the service's is never shown the secret;  one that is no web address is not asked.
+    del file_server.seen[:]
+    monkeypatch.setattr(panel, 'SERVICE_URL', 'https://service.example')
+    assert panel.file_seen(want)['ok'] and all('X-Panel-Secret' not in h for _, h in file_server.seen)
+    assert panel.file_seen(dict(want, url='file:///etc/passwd'))['ok'] is False
+
+
+def test_a_publish_is_verified_with_the_file_and_the_canary_goes_on_asking(panel, monkeypatch, file_server):
+    states, noted, said = {}, {}, []
+    want = file_server.expect()
+    states['verify'] = {'list': [{'folder': 'my_images', 'since': panel.time.time(), 'status': 'WAITING',
+                                  'expect': {'rows': 6, 'cone': None, 'file': want}}]}
+    monkeypatch.setattr(panel, 'load_state', lambda name, default=None: states.get(name, default))
+    monkeypatch.setattr(panel, 'change_state', lambda name, change, default=None: states.__setitem__(name, change(states.get(name, default))))
+    monkeypatch.setattr(panel, 'table_of', lambda folder: folder)
+    monkeypatch.setattr(panel, 'tap', lambda q, timeout=50: ([{'n': '6'}], 0.1))
+    monkeypatch.setattr(panel, 'record', lambda who, action, detail: said.append(detail))
+    monkeypatch.setattr(panel, 'canary_table', lambda table, **change: noted.update(change))
+    assert panel.verify_published() == {'my_images': 'VERIFIED'}
+    assert states['verify']['list'][0]['seen']['file']['ok'] and 'fetched by the address' in said[0]['file']
+    assert noted['fileCheck'] == {'name': 'file, my_images', 'expected': 10240,
+                                  'file': {k: want[k] for k in ('url', 'file', 'size', 'bytes', 'head')}}
+
+    # The canary's question, asked:  right, and then with the file changed under it.
+    monkeypatch.setattr(panel, 'ecs_service', lambda: {'desiredCount': 1, 'runningCount': 1})
+    monkeypatch.setattr(panel, 'is_paused', lambda: False)
+    monkeypatch.setattr(panel, 'just_given_back', lambda: False)
+    monkeypatch.setattr(panel, 'SECRET', 'the-secret')
+    monkeypatch.setattr(panel, 'save_state', lambda name, value: states.__setitem__(name, value))
+    monkeypatch.setattr(panel, 'aws', lambda name, region=None: types.SimpleNamespace(put_metric_data=lambda **k: None))
+    monkeypatch.setattr(panel, 'canary_checks', lambda: [noted['fileCheck']])
+    ran = panel.run_canary()
+    assert ran['ok'] and ran['checks'][0]['got'] == 10240 and ran['checks'][0]['expected'] == 10240
+    monkeypatch.setattr(panel, 'canary_checks', lambda: [dict(noted['fileCheck'], file=dict(noted['fileCheck']['file'], head='0' * 64))])
+    ran = panel.run_canary()
+    assert ran['ok'] is False and 'first block' in ran['checks'][0]['error']
+
+    # A file that does not match keeps the publish waiting, and fails it in the end.
+    states['verify'] = {'list': [{'folder': 'my_images', 'since': panel.time.time() - panel.VERIFY_WAIT - 5, 'status': 'WAITING',
+                                  'expect': {'rows': 6, 'cone': None, 'file': dict(want, size=7)}}]}
+    monkeypatch.setattr(panel, 'announce', lambda subject, text: said.append(text))
+    assert panel.verify_published() == {'my_images': 'FAILED'} and 'is not the file the ingest read' in said[-1]
+
+
+def test_the_canary_asks_about_files_after_its_queries(panel, monkeypatch):
+    held = {'my_images': {'on': True, 'check': {'name': 'cone, my_images', 'expected': 1, 'query': 'q'},
+                          'fileCheck': {'name': 'file, my_images', 'expected': 5, 'file': {}}},
+            'hidden_images': {'on': False, 'check': None, 'fileCheck': {'name': 'file, hidden_images', 'expected': 5, 'file': {}}}}
+    monkeypatch.setattr(panel, 'load_state', lambda name, default=None: held)
+    names = [c['name'] for c in panel.canary_checks()]
+    assert names[-2:] == ['cone, my_images', 'file, my_images'] and 'file, hidden_images' not in names
+
+
+def test_a_discarded_ingests_image_files_are_deleted_and_no_others(panel, monkeypatch):
+    mine = 'images/my_images/20261211T015605Z/'
+    bucket = {mine + 'a.fits': 10, mine + 'sub/b.fits': 20, 'images/my_images/20261101T000000Z/a.fits': 30}
+    deleted, states = [], {}
+    monkeypatch.setattr(panel, 'keys_under', lambda prefix, bucket_=None: [{'Key': k, 'Size': v} for k, v in bucket.items() if k.startswith(prefix)])
+    monkeypatch.setattr(panel, 'aws', lambda name, region=None: types.SimpleNamespace(delete_object=lambda Bucket, Key: deleted.append(Key)))
+    monkeypatch.setattr(panel, 'versions', lambda: {'my_images': [{'version': '20261201T000000Z'}]})
+    monkeypatch.setattr(panel, 'load_state', lambda name, default=None: states.get(name, default))
+    report = {'ok': True, 'images': {'folder': mine}}
+
+    # Not a folder of one ingest of this table:  nothing is touched.
+    for where in ('images/my_images/', 'images/', 'catalogs/my_images/20261211T015605Z/', 'images/other/20261211T015605Z/',
+                  'images/my_images/20261211T015605Z/../', '', None):
+        assert panel.drop_image_files('my_images', {'images': {'folder': where}}) is None
+    assert panel.drop_image_files('my_images', {'ok': True}) is None and panel.drop_image_files('my_images', None) is None
+    # The served table, or a kept version of it, was made with these files:  they stay.
+    for name in ('checks/my_images', 'checks/my_images@20261201T000000Z'):
+        states[name] = {'ingest': {'images': {'folder': mine}}}
+        assert panel.drop_image_files('my_images', report) is None
+        del states[name]
+    assert deleted == []
+    states['checks/my_images'] = {'ingest': {'images': {'folder': 'images/my_images/20261101T000000Z/'}}}
+    assert panel.drop_image_files('my_images', report) == {'folder': mine, 'files': 2, 'bytes': 30}
+    assert sorted(deleted) == [mine + 'a.fits', mine + 'sub/b.fits']
+
+
+def test_discarding_and_ingesting_again_both_clear_the_copied_files(panel, monkeypatch):
+    dropped, states, emptied = [], {'moves': {'list': []}}, []
+    monkeypatch.setattr(panel, 'staged_report', lambda folder: {'ok': False, 'images': {'folder': f'images/{folder}/20261211T015605Z/'}})
+    monkeypatch.setattr(panel, 'drop_image_files', lambda folder, report: dropped.append((folder, report['images']['folder'])) or {'files': 6})
+    monkeypatch.setattr(panel, 'empty_folder', lambda prefix, keep=(): emptied.append(prefix))
+    monkeypatch.setattr(panel, 'change_state', lambda name, change, default=None: states.__setitem__(name, change(states.get(name, default))))
+    monkeypatch.setattr(panel, 'record', lambda who, action, detail: states.setdefault('record', []).append((action, detail)))
+    assert panel.do_move({'id': '1', 'action': 'discard', 'folder': 'my_images', 'who': 'someone'}) == {'status': 'DONE'}
+    assert emptied == ['staging/my_images/'] and dropped == [('my_images', 'images/my_images/20261211T015605Z/')]
+    assert states['record'][0] == ('discard', {'table': 'my_images', 'imageFiles': {'files': 6}})
+
+    monkeypatch.setattr(panel, 'run_ingest', lambda folder, env, who, what: {'folder': folder})
+    monkeypatch.setattr(panel, 'keys_under', lambda prefix, bucket=None: [{'Key': prefix + 'a.fits'}])
+    panel.start_ingest({'kind': 'images', 'name': 'my_images', 'key': 'upload/incoming/my_images/'}, 'someone')
+    assert len(dropped) == 2 and states['record'][1][1]['why'] == 'replaced by a new ingest'
+
+
+def test_a_rewrite_of_an_image_table_keeps_what_was_said_of_its_files(panel, monkeypatch):
+    was = {'ingest': {'checkFile': {'url': 'u', 'size': 1, 'bytes': 1, 'sha256': 'x'}, 'images': {'folder': 'images/t/20261211T015605Z/'}}}
+    monkeypatch.setattr(panel, 'load_state', lambda name, default=None: was if name == 'checks/t' else default)
+    assert panel.check_file_of(panel.with_images('t', {'mode': 'describe'})) == was['ingest']['checkFile']
+    assert panel.with_images('t', {'mode': 'describe'})['images'] == was['ingest']['images']
+    assert 'checkFile' not in panel.with_images('t', {'mode': 'convert'})        # a new table is not that collection
+    assert panel.check_file_of({'checkFile': {'url': 'u'}}) is None

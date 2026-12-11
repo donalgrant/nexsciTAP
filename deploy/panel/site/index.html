@@ -698,7 +698,7 @@ function checkPanel(t, testing) {
 }
 function stagedCard(r) {
   const f = esc(r.folder);
-  if (!r.ok) return `<div class="card" style="margin-bottom:16px"><h2>Staged:  <span class="mono">${f}</span> <span class="badText">failed</span></h2><p>${esc(r.error || 'The conversion did not finish.')}</p>${r.toolOutput ? `<details><summary class="note">Output of the conversion</summary><div class="log">${esc(r.toolOutput)}</div></details>` : ''}<div class="tools gap"><button data-discard="${f}">Discard</button></div></div>`;
+  if (!r.ok) return `<div class="card" style="margin-bottom:16px"><h2>Staged:  <span class="mono">${f}</span> <span class="badText">failed</span></h2><p>${esc(r.error || 'The conversion did not finish.')}</p>${r.checks ? `<details class="gap" open><summary>${checkSummary(r.checks)}</summary>${checkTable(r.checks)}</details>` : ''}${r.toolOutput ? `<details><summary class="note">Output of the conversion</summary><div class="log">${esc(r.toolOutput)}</div></details>` : ''}<div class="tools gap"><button data-discard="${f}">Discard</button></div></div>`;
   const p = r.position || {}, deg = (v) => v == null ? '?' : Number(v).toFixed(4);
   let h = `<div class="card" style="margin-bottom:16px"><h2>Staged:  <span class="mono">${f}</span> ${r.replaces ? '<span class="warnText">replaces the served table of that name</span>' : '<span class="note">a new table</span>'}</h2>`;
   h += `<div class="grid g4">${tile('Rows', num(r.rows), '')}${tile('Size', bytes(r.bytes), (r.files || []).length + ' file' + ((r.files || []).length === 1 ? '' : 's'))}${tile('Columns', num((r.columns || []).length - 1), `${r.noDescription} lack a description;  ${r.noUnit} have no unit`)}` +
@@ -723,7 +723,7 @@ function wireDatasets(d) {
   const each = (sel, fn) => document.querySelectorAll(sel).forEach((b) => { b.onclick = (e) => { e.preventDefault(); fn(b.dataset); }; });
   const move = (action, folder, more, done) => act(Object.assign({action, folder}, more || {}), () => done);
   each('[data-publish]', (x) => { if (confirm(x.replaces ? `Publish ${x.publish}?\n\nIt replaces the served table of that name.  The files it replaces are kept as an earlier version.` : `Publish ${x.publish}?  The service will list it within five minutes.`)) move('publish', x.publish, null, 'Publishing ' + x.publish + '.'); });
-  each('[data-discard]', (x) => { if (confirm(`Discard the staged ${x.discard}?  Its converted files are deleted;  nothing served changes.`)) move('discard', x.discard, null, 'Discarding.'); });
+  each('[data-discard]', (x) => { if (confirm(`Discard the staged ${x.discard}?  Its converted files are deleted, and so are image files its ingest copied into the bucket;  nothing served changes.`)) move('discard', x.discard, null, 'Discarding.'); });
   each('[data-hide]', (x) => { if (confirm(`Hide ${x.hide}?\n\nThe service stops listing it within five minutes.  Its files are kept and it can be served again.`)) move('hide', x.hide, null, 'Hiding ' + x.hide + '.'); });
   each('[data-unhide]', (x) => move('unhide', x.unhide, null, 'Serving ' + x.unhide + ' again.'));
   each('[data-remove]', (x) => { const typed = prompt(`Remove ${x.remove} from the service?\n\nIts files are kept as an earlier version and can be restored.  Type the folder name to confirm.`); if (typed !== null) move('remove', x.remove, {confirm: typed.trim()}, 'Removing ' + x.remove + '.'); });

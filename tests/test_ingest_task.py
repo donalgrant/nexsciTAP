@@ -230,3 +230,40 @@ def test_an_ordinary_folder_is_not_hats():
     assert ingest.hats_tree(['properties', 'notes.txt'], lambda n: '') is None
     assert ingest.hats_tree(['collection.properties', 'x/properties', 'x/dataset/Norder=0/Dir=0/Npix=1.parquet'],
                             lambda n: 'hats_primary_table_url=../elsewhere\n') is None
+
+
+def test_an_image_ingest_names_one_file_to_fetch_after_publishing():
+    """The smallest file of the collection, by the address the table gives, with the checksum of what was read of it."""
+    import hashlib
+    import ingest_task
+
+    class Source:
+        data = {'big.fits': b'b' * 9000, 'small.fits': bytes(range(250)) * 23}       # 5,750 bytes
+
+        def files(self):
+            return [{'name': n, 'size': len(d)} for n, d in sorted(self.data.items())]
+
+        def read(self, f, a, b):
+            return self.data[f['name']][a:b + 1]
+
+    rows = [{'file': 'big.fits', 'access_url': 'https://x/data/t/s/big.fits', 'access_estsize': 9},
+            {'file': 'small.fits', 'access_url': 'https://x/data/t/s/small.fits', 'access_estsize': 6},
+            {'file': 'small.fits', 'access_url': 'https://x/data/t/s/small.fits', 'access_estsize': 6}]
+    got = ingest_task.check_file(Source(), rows)
+    small = Source.data['small.fits']
+    assert got == {'url': 'https://x/data/t/s/small.fits', 'file': 'small.fits', 'size': 5750, 'bytes': 5750,
+                   'sha256': hashlib.sha256(small).hexdigest(), 'head': hashlib.sha256(small[:2880]).hexdigest()}
+
+    # Of a large file only the start is read, and the checksum is of that.
+    ingest_task.CHECK_BYTES, before = 4000, ingest_task.CHECK_BYTES
+    try:
+        got = ingest_task.check_file(Source(), rows)
+        assert got['size'] == 5750 and got['bytes'] == 4000 and got['sha256'] == hashlib.sha256(small[:4000]).hexdigest()
+    finally:
+        ingest_task.CHECK_BYTES = before
+
+    # A file that reads short of its size is not offered as the one to compare with.
+    Source.data['small.fits'] = small[:100]
+    Source.files = lambda self: [{'name': 'small.fits', 'size': 5750}, {'name': 'big.fits', 'size': 9000}]
+    with pytest.raises(RuntimeError):
+        ingest_task.check_file(Source(), rows)

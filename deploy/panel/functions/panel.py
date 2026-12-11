@@ -71,6 +71,7 @@ the page where to sign in, is the one request answered without a token.
 
 import copy
 import csv
+import hashlib
 import html
 import io
 import json
@@ -244,6 +245,78 @@ def tap(query, timeout=50):
     if text.lstrip().startswith('<'):
         raise ServiceError('The service returned an error document instead of a table.')
     return list(csv.DictReader(io.StringIO(text))), took
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None                     # a redirect is followed by hand, below, without the panel's secret
+
+
+FILE_BLOCK = 2880                       # one FITS block:  what the canary reads of a file
+
+
+def fetch_start(url, n, timeout=40):
+    """
+    The first n bytes of the file at an address a table gives, and the size
+    of the whole file; (bytes, size or None).  The service answers for a
+    file it holds with a redirect to the bucket, signed for the range asked
+    for:  that is followed here, with the same range and nothing else, so
+    the panel's secret goes to the service and nowhere beyond it.
+    """
+    if not re.match(r'https?://', url or ''):
+        raise ServiceError('The address is not an http or https one.')
+    opener = urllib.request.build_opener(_NoRedirect)
+    for hop in range(4):
+        headers = {'Range': f'bytes=0-{n - 1}', 'User-Agent': 'aiab-panel'}
+        if hop == 0 and SECRET and SERVICE_URL and url.startswith(SERVICE_URL + '/'):
+            headers['X-Panel-Secret'] = SECRET
+        try:
+            with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+                data = r.read(n)
+                total = r.headers.get('Content-Range', '').rsplit('/', 1)[-1] if r.status == 206 else r.headers.get('Content-Length', '')
+                return data, int(total) if total.isdigit() else None
+        except urllib.error.HTTPError as e:
+            where = e.headers.get('Location') if e.code in (301, 302, 303, 307, 308) else None
+            if not where:
+                raise ServiceError(f'The address answered {e.code}.')
+            url = urllib.parse.urljoin(url, where)
+            if not re.match(r'https?://', url):
+                raise ServiceError('The address redirects to something that is not http or https.')
+        except ServiceError:
+            raise
+        except Exception as e:
+            raise ServiceError(f'No answer from the address: {e}')
+    raise ServiceError('The address redirects too many times.')
+
+
+def file_seen(expect, whole=True):
+    """
+    Fetch the file an ingest chose (tools/ingest_task.py, check_file) by the
+    address the table gives for it, and compare:  its size, and the SHA-256
+    of its first bytes (as many as the ingest read) or, for the canary, of
+    its first block.  What was seen, with 'ok'.
+    """
+    n = expect['bytes'] if whole else min(FILE_BLOCK, expect['bytes'])
+    want = expect['sha256'] if whole else expect.get('head')
+    try:
+        data, size = fetch_start(expect['url'], n)
+    except ServiceError as e:
+        return {'ok': False, 'problem': str(e)[:200]}
+    seen = {'size': size, 'read': len(data), 'same': hashlib.sha256(data).hexdigest() == want}
+    seen['ok'] = bool(seen['same'] and size == expect['size'])
+    return seen
+
+
+def file_said(expect, seen):
+    """A sentence on a file check."""
+    name = expect.get('file') or expect['url'].rsplit('/', 1)[-1]
+    if seen.get('problem'):
+        return f"{name} could not be fetched:  {seen['problem']}"
+    if seen.get('ok'):
+        return (f"{name} was fetched by the address the table gives:  {expect['size']:,} bytes, and its first "
+                f"{seen.get('read', 0):,} are the bytes the ingest read.")
+    return (f"{name} is not the file the ingest read:  the ingest saw {expect['size']:,} bytes, the address gives "
+            f"{(seen.get('size') or 0):,}, and its first {seen.get('read', 0):,} bytes " + ('agree.' if seen.get('same') else 'differ.'))
 
 
 # ---- views ----------------------------------------------------------------
@@ -1760,7 +1833,8 @@ def staged():
         if report.get('ok'):
             report['checks'] = file_checks(report, report) + [
                 replaced_check(report.get('compare'), report['replaces'], report.get('ended'))] + [
-                {'key': k, 'name': n, 'status': 'na', 'detail': 'Made after publishing.'} for k, n in LATER_CHECKS]
+                {'key': k, 'name': n, 'status': 'na', 'detail': 'Made after publishing.'}
+                for k, n in LATER_CHECKS + ((FILE_CHECK,) if check_file_of(report) else ())]
         out.append(report)
     return out
 
@@ -1927,10 +2001,19 @@ def start_ingest(body, who):
         level = str(body.get('calibLevel', 2))
         if level not in ('0', '1', '2', '3', '4'):
             raise Refused('The calibration level is 0 to 4.')
-        return run_ingest(folder, {'MODE': 'images', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'MAPPING_KEY': mapping,
-                                   'COLLECTION': collection, 'CALIB_LEVEL': level, 'SERVICE_URL': SERVICE_URL,
-                                   'SKIP_BAD': '1' if body.get('skipBad') else '',
-                                   'DESCRIPTION': str(body.get('description') or '')[:500]}, who, 'ingest')
+        before = staged_report(folder)
+        started = run_ingest(folder, {'MODE': 'images', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'MAPPING_KEY': mapping,
+                                      'COLLECTION': collection, 'CALIB_LEVEL': level, 'SERVICE_URL': SERVICE_URL,
+                                      'SKIP_BAD': '1' if body.get('skipBad') else '',
+                                      'DESCRIPTION': str(body.get('description') or '')[:500]}, who, 'ingest')
+        # This ingest replaces what is staged under the name:  the files an earlier one copied go with it.
+        try:
+            gone = drop_image_files(folder, before)
+            if gone:
+                record(who, 'discard', {'table': folder, 'imageFiles': gone, 'why': 'replaced by a new ingest'})
+        except Exception as e:
+            print(f'image files of the earlier staging not removed: {e!r}')
+        return started
     return run_ingest(folder, {'MODE': 'convert', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'SCHEMA_KEY': schema,
                                'DESCRIPTION': str(body.get('description') or '')[:500], 'RA': ra, 'DEC': dec},
                       who, 'ingest')
@@ -2118,6 +2201,8 @@ def start_move(action, folder, who, **more):
             'started': time.time(), 'status': 'RUNNING', **{k: v for k, v in more.items() if k == 'version'}}
     if action == 'publish':
         move['expect'] = {'rows': report.get('rows'), 'cone': report.get('checkCone')}
+        if check_file_of(with_images(folder, report)):
+            move['expect']['file'] = check_file_of(report)
         move['compare'] = report.get('compare')
 
     def add(d):
@@ -2136,7 +2221,7 @@ def start_move(action, folder, who, **more):
     elif action == 'unhide':
         canary_table(table, on=True, notBefore=time.time() + 420, why='')        # the files it had; give the service time to list it
     elif action == 'restore':
-        canary_table(table, on=False, check=None, why='an earlier version was restored; no answer is known for it until it is published again')
+        canary_table(table, on=False, check=None, fileCheck=None, why='an earlier version was restored; no answer is known for it until it is published again')
     aws('lambda').invoke(FunctionName=os.environ['AWS_LAMBDA_FUNCTION_NAME'], InvocationType='Event',
                          Payload=json.dumps({'move': move}).encode())
     return {'started': action, 'folder': folder}
@@ -2161,6 +2246,44 @@ def empty_folder(prefix, keep=()):
             aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=o['Key'])
 
 
+IMAGE_FOLDER = re.compile(r'images/([a-z][a-z0-9_]*)/[0-9]{8}T[0-9]{6}Z/')
+
+
+def staged_report(folder):
+    """The report of what is staged under a name, or None."""
+    try:
+        return json.loads(aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=f'staging/{folder}/_report.json')['Body'].read())
+    except (ClientError, ValueError):
+        return None
+
+
+def image_folder(report):
+    """Where an ingest copied the files of an image collection, if it copied any."""
+    return str(((report or {}).get('images') or {}).get('folder') or '')
+
+
+def drop_image_files(folder, report):
+    """
+    Delete the image files an ingest copied into the bucket, when its staged
+    table is discarded or replaced by another ingest:  nothing else would,
+    and while a table of this name is served they could be fetched.  Only a
+    folder of that one ingest, images/<table>/<its time>/, and never one
+    that the served table or a kept version of it was made with.  The
+    bucket keeps deleted objects for thirty days.
+    """
+    where = image_folder(report)
+    m = IMAGE_FOLDER.fullmatch(where)
+    if not m or m.group(1) != folder:
+        return None
+    states = [f'checks/{folder}'] + [f"checks/{folder}@{v['version']}" for v in versions().get(folder, [])]
+    if any(image_folder((load_state(name, {}) or {}).get('ingest')) == where for name in states):
+        return None
+    found = keys_under(where)
+    for o in found:
+        aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=o['Key'])
+    return {'folder': where, 'files': len(found), 'bytes': sum(o['Size'] for o in found)} if found else None
+
+
 def stamp():
     return time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
 
@@ -2174,10 +2297,8 @@ def do_move(move):
             # away old files the new set does not have.  The service reads
             # this folder throughout; for the seconds the copy takes it may
             # see a mixture of old and new files.
-            try:
-                report = json.loads(aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=f'staging/{folder}/_report.json')['Body'].read())
-            except (ClientError, ValueError):
-                report = None
+            report = staged_report(folder)
+            report = with_images(folder, report)
             if keys_under(here)[:1]:
                 detail['kept'] = f'versions/{folder}/{stamp()}/'
                 copy_folder(here, detail['kept'])
@@ -2193,7 +2314,11 @@ def do_move(move):
             empty_folder(f'staging/{folder}/')
             detail['files'] = len(names)
         elif action == 'discard':
+            report = staged_report(folder)
             empty_folder(f'staging/{folder}/')
+            gone = drop_image_files(folder, report)
+            if gone:
+                detail['imageFiles'] = gone
         elif action == 'hide':
             empty_folder(f'hidden/{folder}/')
             copy_folder(here, f'hidden/{folder}/')
@@ -2257,6 +2382,33 @@ FILE_CHECKS = (('sorted', 'Rows are in index order'), ('index', 'The index match
                ('ucds', 'UCDs are on the IVOA list'), ('described', 'Columns are described'))
 LATER_CHECKS = (('served', 'The service answers as the files say'), ('door', "The service's own look at the index"),
                 ('canary', 'Asked every five minutes'))
+FILE_CHECK = ('file', 'A file is fetched and compared')         # for an image collection only
+
+
+def with_images(folder, report):
+    """
+    A rewrite of a served image table (new names, new row groups) has the
+    same rows and the same files, but its report says nothing of them:
+    what the ingest said of the files goes on with the table.
+    """
+    if report and report.get('mode') == 'describe':
+        was = (load_state(f'checks/{folder}', {}) or {}).get('ingest') or {}
+        for k in ('checkFile', 'images', 'imageChecks'):
+            if was.get(k) and not report.get(k):
+                report[k] = was[k]
+    return report
+
+
+def check_file_of(report):
+    """The file an ingest of an image collection chose to be fetched again after publishing, if it chose one."""
+    f = (report or {}).get('checkFile') or {}
+    return f if f.get('url') and f.get('size') and f.get('bytes') and f.get('sha256') else None
+
+
+def file_canary(table, f):
+    """What the canary asks about a collection's file:  its first block, every run."""
+    return {'name': f'file, {table}', 'expected': f['size'],
+            'file': {k: f.get(k) for k in ('url', 'file', 'size', 'bytes', 'head')}} if f and f.get('head') else None
 
 
 def slim(report):
@@ -2411,7 +2563,8 @@ def table_checks(table, folder, f, said, canary, verified):
         want = f"The files hold {expect['rows']:,} rows" + (f" and {expect['cone']['count']:,} in a test cone" if expect.get('cone') else '')
         if seen.get('problem'):
             return want + f".  The service:  {seen['problem']}"
-        return want + f";  the service says {seen.get('rows', 0):,}" + (f" and {seen['cone']:,}." if 'cone' in seen else '.')
+        return (want + f";  the service says {seen.get('rows', 0):,}" + (f" and {seen['cone']:,}." if 'cone' in seen else '.')
+                + (f"  {file_said(expect['file'], seen['file'])}" if expect.get('file') and seen.get('file') else ''))
 
     modified = f.get('modified') or 0
     asked = rec.get('asked') if (rec.get('asked') or {}).get('at', 0) >= modified else None
@@ -2442,6 +2595,26 @@ def table_checks(table, folder, f, said, canary, verified):
             said.get('at'), 'the service')
 
     entry, seed = canary['held'].get(table), canary['seed'].get(table)
+    wanted = check_file_of(ingest)
+    if wanted:
+        fc = (entry or {}).get('fileCheck') if (entry or {}).get('on') else None
+        ran = next((c for c in canary['last'].get('checks') or [] if fc and c.get('name') == fc['name']), None)
+        first = (asked if asked and (not after or after['status'] != 'WAITING') else after) or {}
+        seen, at, by = (first.get('seen') or {}).get('file'), first.get('at') or first.get('ended') or first.get('since'), (
+            'asked by hand' if first is asked else 'after publishing')
+        row = {'key': FILE_CHECK[0], 'name': FILE_CHECK[1]}
+        if ran:
+            row.update(status='pass' if ran.get('ok') else 'fail', at=canary['last'].get('at'), by='the canary',
+                       detail=(f"{wanted.get('file')}:  the address the table gives answers with a file of {wanted['size']:,} bytes "
+                               'whose first block is the one the ingest read.' if ran.get('ok') else
+                               f"{wanted.get('file')}:  " + str(ran.get('error') or f"expected {wanted['size']:,} bytes, got {ran.get('got', 0):,}")))
+        elif seen:
+            row.update(status='pass' if seen.get('ok') else 'waiting' if first.get('status') == 'WAITING' else 'fail',
+                       detail=file_said(wanted, seen), at=at, by=by)
+        else:
+            row.update(status='waiting' if first.get('status') == 'WAITING' else 'none', at=None, by=None,
+                       detail='Not fetched since these files were put in place.  "Ask the service again" fetches it.')
+        out.append(row)
     check = (entry or {}).get('check') or seed
     if entry and not entry.get('on'):
         add('canary', 'none', 'Not asked now:  ' + (entry.get('why') or 'switched off') + '.')
@@ -2483,6 +2656,9 @@ def ask_again(folder, who):
     basis = (full if full and full.get('ok') and full.get('started', 0) >= f['modified'] and speaks_for(full, f) else
              rec.get('ingest') if speaks_for(rec.get('ingest'), f) else None)
     expect = {'rows': basis.get('rows'), 'cone': basis.get('checkCone')} if basis else None
+    wanted = check_file_of(rec.get('ingest')) if speaks_for(rec.get('ingest'), f) else None
+    if expect and wanted:
+        expect['file'] = wanted
     seen = {}
     try:
         rows, _ = tap(f'SELECT count(*) AS n FROM {table}')
@@ -2492,9 +2668,12 @@ def ask_again(folder, who):
             seen['cone'] = int(got[0]['n'])
     except ServiceError as e:
         seen['problem'] = str(e)[:200]
+    if expect and expect.get('file'):
+        seen['file'] = file_seen(expect['file'])
     ok = None
     if expect:
-        ok = seen.get('rows') == expect['rows'] and (not expect.get('cone') or seen.get('cone') == expect['cone']['count'])
+        ok = (seen.get('rows') == expect['rows'] and (not expect.get('cone') or seen.get('cone') == expect['cone']['count'])
+              and (not expect.get('file') or seen['file']['ok']))
     elif seen.get('problem'):
         ok = False
     rec['asked'] = {'at': time.time(), 'who': who, 'expect': expect, 'seen': seen, 'ok': ok}
@@ -2507,11 +2686,12 @@ def ask_again(folder, who):
                                       or (entry.get('why') or '').startswith('an earlier version was restored')):
         seeded = table in canary_state()['seed']
         if not seeded or entry is not None:
-            canary_table(table, on=True, notBefore=0, why='', check={
+            canary_table(table, on=True, notBefore=0, why='', fileCheck=file_canary(table, expect.get('file')), check={
                 'name': f'cone, {table}', 'expected': expect['cone']['count'], 'query': cone_sql(table, expect['cone'])})
             took = True
     record(who, 'ask-again', {'table': folder, 'result': {True: 'as the files say', False: 'NOT as the files say', None: 'nothing to compare with'}[ok],
-                              **seen})
+                              **{k: v for k, v in seen.items() if k != 'file'},
+                              **({'file': file_said(expect['file'], seen['file'])} if seen.get('file') else {})})
     return {'ok': ok, 'seen': seen, 'expect': expect, 'canary': took}
 
 
@@ -2553,7 +2733,9 @@ def canary_checks():
     for table, entry in sorted(held.items()):
         if table not in seen and usable(entry) and entry.get('check'):
             out.append(entry['check'])
-    return out[:12]
+    # One file of each image collection, fetched by the address its table gives:  a broken link or a lost permission shows here.
+    files = [entry['fileCheck'] for _, entry in sorted(held.items()) if usable(entry) and entry.get('fileCheck')]
+    return out[:12] + files[:4]
 
 
 def run_canary():
@@ -2573,6 +2755,20 @@ def run_canary():
         for c in checks:
             one = {'name': c['name']}
             try:
+                if c.get('file'):
+                    began = time.time()
+                    seen = file_seen(c['file'], whole=False)
+                    one.update(ms=int((time.time() - began) * 1000), expected=c['expected'], ok=seen['ok'])
+                    if seen.get('problem'):
+                        one['error'] = seen['problem']
+                    else:
+                        one['got'] = seen.get('size') or 0
+                        if not seen['ok'] and seen.get('size') == c['expected']:
+                            one['error'] = 'its first block is not the one the ingest read'
+                    result['checks'].append(one)
+                    result['ms'] += one['ms']
+                    result['ok'] = result['ok'] and one['ok']
+                    continue
                 rows, took = tap(c['query'], timeout=40)
                 got = int(rows[0][c.get('column', 'n')])
                 one.update(ms=int(took * 1000), got=got, expected=c['expected'], ok=got == c['expected'])
@@ -3068,15 +3264,21 @@ def verify_published():
             seen['problem'] = str(e)[:200]
         c['seen'] = seen
         good = seen.get('rows') == expect['rows'] and (not expect.get('cone') or seen.get('cone') == expect['cone']['count'])
+        if good and expect.get('file'):
+            # An image collection:  one of its files, by the address the table gives for it.
+            seen['file'] = file_seen(expect['file'])
+            good = seen['file']['ok']
         if good:
             c.update(status='VERIFIED', ended=time.time())
             cone = expect.get('cone')
-            canary_table(table, on=True, notBefore=0, why='', check=(
+            canary_table(table, on=True, notBefore=0, why='', fileCheck=file_canary(table, expect.get('file')), check=(
                 {'name': f'cone, {table}', 'expected': cone['count'],
                  'query': f"SELECT count(*) AS n FROM {table} WHERE CONTAINS(POINT('ICRS',ra,dec),"
                           f"CIRCLE('ICRS',{cone['ra']!r},{cone['dec']!r},{cone['radius']!r}))=1"} if cone else
                 {'name': f'row count, {table}', 'expected': expect['rows'], 'query': f'SELECT count(*) AS n FROM {table}'}))
-            record('panel', 'publish-check', {'table': c['folder'], 'result': 'the service serves it as staged', **seen})
+            record('panel', 'publish-check', {'table': c['folder'], 'result': 'the service serves it as staged',
+                                              **{k: v for k, v in seen.items() if k != 'file'},
+                                              **({'file': file_said(expect['file'], seen['file'])} if seen.get('file') else {})})
         elif time.time() - c['since'] > VERIFY_WAIT:
             c.update(status='FAILED', ended=time.time())
             record('panel', 'publish-check', {'table': c['folder'], 'result': 'FAILED', 'expected': expect, **seen})
@@ -3084,7 +3286,8 @@ def verify_published():
                 announce(f"published table {c['folder']} is not served as staged",
                          f"{c['folder']} was published {int((time.time() - c['since']) / 60)} minutes ago.  The ingest reported "
                          f"{expect['rows']:,} rows" + (f" and {expect['cone']['count']:,} in a test cone" if expect.get('cone') else '')
-                         + f".  The service says:  {json.dumps(seen)}")
+                         + f".  The service says:  {json.dumps({k: v for k, v in seen.items() if k != 'file'})}"
+                         + (f"\n\n{file_said(expect['file'], seen['file'])}" if seen.get('file') else ''))
             except Exception as e:
                 print(f'verify: could not announce: {e!r}')
         out[c['folder']] = c['status']

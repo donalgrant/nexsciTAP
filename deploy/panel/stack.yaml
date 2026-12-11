@@ -528,6 +528,15 @@ Resources:
                   - !Sub arn:aws:s3:::${CatalogBucket}/staging/*
                   - !Sub arn:aws:s3:::${CatalogBucket}/hidden/*
                   - !Sub arn:aws:s3:::${CatalogBucket}/versions/*
+              # The files an image ingest copied, when its staged table is discarded:  listed and deleted, never read or written.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}
+                Condition:
+                  StringLike: {s3:prefix: images/*}
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
               - Effect: Allow
                 Action: [s3:GetObject, s3:PutObject]
                 Resource: !Sub ${Bucket.Arn}/upload/*

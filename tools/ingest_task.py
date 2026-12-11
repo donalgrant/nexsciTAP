@@ -362,6 +362,33 @@ def hats_tree(names, text_of):
     return (root, props + data) if props and data else None
 
 
+CHECK_BYTES = 8 * 1024 * 1024       # as much of the chosen file as is read, here and after publishing
+FITS_BLOCK = 2880                   # what the canary reads of it, every few minutes
+
+
+def check_file(source, rows):
+    """
+    One file of the collection, for the check after publishing:  its address
+    as the table gives it, its size, and the SHA-256 of its first bytes (all
+    of it, if it is no larger than CHECK_BYTES) and of its first FITS block.
+    The smallest file, so that fetching it again and again costs little.
+    """
+    import hashlib
+
+    row = min((r for r in rows if r.get('access_estsize')), key=lambda r: (r['access_estsize'], r['file']), default=None)
+    if not row:
+        raise RuntimeError('no file of known size')
+    f = next((f for f in source.files() if f.get('address', f['name']) in (row['access_url'], row['file'])), None)
+    if not f:
+        raise RuntimeError(f"{row['file']} is no longer listed")
+    first = source.read(f, 0, CHECK_BYTES - 1)          # a source that learns sizes on reading (addresses) learns this one here
+    size = f.get('size')
+    if not size or len(first) != min(size, CHECK_BYTES):
+        raise RuntimeError(f"{row['file']}:  {len(first):,} bytes read of a file said to hold {size or 0:,}")
+    return {'url': row['access_url'], 'file': row['file'], 'size': size, 'bytes': len(first),
+            'sha256': hashlib.sha256(first).hexdigest(), 'head': hashlib.sha256(first[:FITS_BLOCK]).hexdigest()}
+
+
 def images(s3, indir, outdir, work, report):
     """MODE=images:  the table of a collection of FITS images, and the files copied where they will be served from."""
     sys.path.insert(0, HERE)
@@ -400,6 +427,7 @@ def images(s3, indir, outdir, work, report):
     if copied:
         kept = {r['file'] for r in rows}
         total = 0
+        report['images']['folder'] = folder         # said before the first copy, so that a failed ingest's files can be found
         for n, f in enumerate([f for f in source.files() if f['name'] in kept], 1):
             s3.copy({'Bucket': env('SRC_BUCKET'), 'Key': key + f['name']}, env('DEST_BUCKET'), folder + f['name'])
             total += f['size']
@@ -407,6 +435,11 @@ def images(s3, indir, outdir, work, report):
                 print(f'{n:,} files copied', flush=True)
         report['images'].update(folder=folder, bytes=total)
         print(f'{len(kept):,} files ({total:,} bytes) copied to {folder}', flush=True)
+
+    try:
+        report['checkFile'] = check_file(source, rows)
+    except Exception as e:
+        report['notes'].append(f'No file was read to be compared after publishing:  {str(e)[:200]}')
 
     table, columns = os.path.join(indir, 'images.csv'), os.path.join(indir, 'images_columns.csv')
     mit.write(rows, table, columns)
