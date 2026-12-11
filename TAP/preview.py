@@ -13,8 +13,8 @@ curve that lifts the faint end.  Pixels with no value are transparent.
 A preview is made when it is first asked for and kept in the work area,
 so the second asking costs nothing.  Making one reads the image's pixels
 once, in pieces, from where the table says the file is (the bucket, or
-another archive):  a few megabytes for most images, hundreds for a large
-mosaic, which then takes some seconds the first time.  Nothing is added
+another archive).  An image over 64 MB is pictured from a sample of its
+rows, so that a large mosaic takes seconds and not minutes.  Nothing is added
 to the ingest and no table changes:  a collection already served has
 previews at once.
 
@@ -33,6 +33,8 @@ SIZES = (32, 1024)
 DEFAULT_SIZE = 512
 THUMBNAIL_SIZE = 128
 PIECE = 16 * 1024 * 1024            # bytes of the image read at a time
+SAMPLE_OVER = 64 * 1024 * 1024     # a larger image is pictured from one row in each block
+SAMPLE_READERS = 8
 KEEP_DAYS = 30                      # a kept preview older than this is made again
 
 
@@ -126,6 +128,8 @@ def render(read, hdu, size=DEFAULT_SIZE):
     px, py = -(-nx // k), -(-ny // k)
     total = np.zeros((py, px), dtype=np.float64)
     count = np.zeros((py, px), dtype=np.int64)
+    if nx * ny * step > SAMPLE_OVER and k > 1:
+        return _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py)
     rows_at_once = max(k, (PIECE // (nx * step)) // k * k)
     got_bytes = 0
     for y in range(0, ny, rows_at_once):
@@ -150,6 +154,43 @@ def render(read, hdu, size=DEFAULT_SIZE):
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(count > 0, total / count, np.nan)
     return png(*shades(mean)), {'read': got_bytes, 'shape': (px, py)}
+
+
+def _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py):
+    """
+    The preview of a large image from a part of it:  of each block of k
+    rows the middle one is read, several at a time, and averaged along
+    its length.  A 400 MB mosaic then costs some 20 MB to read, where
+    reading all of it from another archive took two minutes (seen 11
+    December 2026).  The picture is a little noisier than the mean of
+    every pixel would be.
+    """
+    import concurrent.futures as cf
+
+    import numpy as np
+
+    def one(b):
+        y = min(ny - 1, b * k + k // 2)
+        first = start + y * nx * step
+        got = read(first, first + nx * step - 1)
+        if len(got) != nx * step:
+            raise cutout.CutoutError('The image file is shorter than its header says.', 502)
+        row = np.frombuffer(got, dtype=kind)
+        good = np.isfinite(row) if bitpix < 0 else (row != blank if blank is not None else np.ones(nx, dtype=bool))
+        values = np.where(good, row, 0).astype(np.float64)
+        pad = -nx % k
+        if pad:
+            values, good = np.pad(values, (0, pad)), np.pad(good, (0, pad))
+        return values.reshape(px, k).sum(axis=1), good.reshape(px, k).sum(axis=1)
+
+    total = np.zeros((py, px), dtype=np.float64)
+    count = np.zeros((py, px), dtype=np.int64)
+    with cf.ThreadPoolExecutor(SAMPLE_READERS) as pool:
+        for b, (t, c) in enumerate(pool.map(one, range(py))):
+            total[b], count[b] = t, c
+    with np.errstate(invalid='ignore', divide='ignore'):
+        mean = np.where(count > 0, total / count, np.nan)
+    return png(*shades(mean)), {'read': py * nx * step, 'shape': (px, py), 'sampled': True}
 
 
 # ------------------------------------------------------------------------------- kept previews

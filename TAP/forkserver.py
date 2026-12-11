@@ -694,6 +694,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return refuse('This preview needs more memory than a request may have.', 413)
                 preview.keep(path, body)
                 note['read'] = about['read']
+                if about.get('sampled'):
+                    note['sampled'] = True
 
             self.send_response(200)
             self.send_header('Content-Type', 'image/png')

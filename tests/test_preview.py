@@ -159,3 +159,24 @@ def test_the_links_of_an_image_name_its_pictures(service):  # noqa: F811
     assert by['#preview']['content_type'] == 'image/png' and by['#thumbnail']['access_url'].endswith('&SIZE=128')
     small = requests.get(by['#thumbnail']['access_url'], timeout=30)
     assert small.status_code == 200 and _decode(small.content)[0].shape == (75, 100)
+
+
+def test_a_very_large_image_is_pictured_from_a_sample_of_its_rows(monkeypatch):
+    rng = np.random.default_rng(9)
+    yy, xx = np.mgrid[0:600, 0:500]
+    data = (np.hypot(xx - 250, yy - 150) + rng.normal(scale=0.5, size=(600, 500))).astype('>f4')     # dark at (250, 150), from the bottom
+    data[590:] = np.nan
+    whole, _ = preview.render(_reader(_file(data)), 0, size=100)
+    monkeypatch.setattr(preview, 'SAMPLE_OVER', 100_000)
+    seen = []
+    body, about = preview.render(_reader(_file(data), seen), 0, size=100)
+    assert about['sampled'] and about['shape'] == (84, 100) and about['read'] == 100 * 500 * 4
+    assert sum(n for n in seen if n == 2000) == about['read']                        # a row at a time, a sixth of the image
+    g, a = _decode(body)
+    gw, aw = _decode(whole)
+    assert g.shape == gw.shape and (a == aw)[2:].all() and not a[0].any()
+    assert np.abs(g.astype(int) - gw.astype(int))[a > 0].mean() < 3                  # the same picture, nearly
+    dark = np.argwhere((g == 0) & (a > 0))
+    assert 73 <= dark[:, 0].mean() <= 76 and 40 <= dark[:, 1].mean() <= 43           # the dark spot, a quarter up from the bottom
+    with pytest.raises(cutout.CutoutError, match='shorter'):
+        preview.render(_reader(_file(data)[:-2880 * 100]), 0, size=100)
