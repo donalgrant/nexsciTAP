@@ -241,6 +241,7 @@ def service(tmp_path_factory):
     CLIENT_LIMIT=4
     VOLUME_LIMIT=1MB
     CLIENT_HEADER=X-Client
+    SHARED_CLIENTS=portal
 [DBMS]
     DBMS=duckdb
     DB={db}

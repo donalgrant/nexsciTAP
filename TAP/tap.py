@@ -1851,6 +1851,10 @@ class Tap:
                 # links (the file, a cutout) are had:  TAP/datalink.py.
                 if self.config.connectInfo is not None and sia.served(self.config.connectInfo):
                     datalink.describe(dbquery.outpath, self.httpurl)
+                    # A portal (Firefly) is given the links in place of
+                    # the files:  it offers cutouts only then.
+                    if datalink.for_portal(os.environ.get('TAP_CLIENT', ''), getattr(self.config, 'shared_clients', ())):
+                        datalink.as_links(dbquery.outpath, self.httpurl)
 
                 self.phase = 'COMPLETED'
                 self.ntot = dbquery.ntot

@@ -127,3 +127,49 @@ def test_capabilities_name_the_links_endpoint(service):  # noqa: F811
     base, _, _ = service
     text = requests.get(base + '/TAP/capabilities', timeout=30).text
     assert 'standardID="ivo://ivoa.net/std/DataLink#links-1.1"' in text and '/datalink/links</accessURL>' in text
+
+
+def test_a_portal_gets_the_links_in_place_of_the_files(tmp_path):
+    fields = ''.join(f'    <FIELD ID="{n}" arraysize="*" datatype="char" name="{n}"/>\n' for n in ('access_format', 'obs_publisher_did', 'n', 'access_url'))
+    fields = fields.replace('arraysize="*" datatype="char" name="n"', 'datatype="int" name="n"')
+
+    def row(kind, ident, n, url):
+        def cell(v):
+            return '        <TD></TD>\n' if v is None else f'        <TD><![CDATA[{v}]]></TD>\n'
+        return '        <TR>\n' + cell(kind) + cell(ident) + f'        <TD>{n}</TD>\n' + cell(url) + '        </TR>\n'
+    head = '<?xml version="1.0"?>\n<VOTABLE version="1.3">\n  <RESOURCE type="results">\n  <TABLE>\n' + fields + '    <DATA>\n      <TABLEDATA>\n'
+    tail = '      </TABLEDATA>\n    </DATA>\n  </TABLE>\n  </RESOURCE>\n</VOTABLE>\n'
+    rows = (row('image/fits', 'ivo://t/a?b c#1', 1, 'http://there/a.fits') + row('image/fits', None, 2, 'http://there/b.fits')
+            + row('image/fits', 'two\nlines & ]]]]><![CDATA[> more', 3, None))
+    path = tmp_path / 'r.xml'
+    path.write_text(head + rows + tail)
+    assert datalink.as_links(str(path), 'http://localhost')
+    got = _table(path.read_bytes()).get_first_table().to_table()
+    assert got['access_url'][0] == 'http://localhost/datalink/links?ID=ivo%3A%2F%2Ft%2Fa%3Fb%20c%231'
+    assert got['access_format'][0] == datalink.CONTENT_TYPE and list(got['n']) == [1, 2, 3]
+    assert got['access_url'][1] == 'http://there/b.fits' and got['access_format'][1] == 'image/fits'      # no identifier:  as it was
+    assert got['obs_publisher_did'][2] == 'two\nlines & ]]> more' and got['access_url'][2].endswith('ID=two%0Alines%20%26%20%5D%5D%3E%20more')
+    assert not list(tmp_path.glob('*.links'))
+
+    for name, content in (('no-url.xml', head.replace('ID="access_url"', 'ID="other"') + rows + tail),      # not the three columns
+                          ('cut.xml', head + rows[:-20]),                                                   # a row that never ends
+                          ('c.csv', 'obs_publisher_did,access_url,access_format\na,b,c\n')):
+        other = tmp_path / name
+        other.write_text(content)
+        assert not datalink.as_links(str(other), 'http://localhost') and other.read_text() == content
+    assert datalink.for_portal('127.0.0.1', ('127.0.0.1',)) and not datalink.for_portal('1.2.3.4', ('127.0.0.1',))
+    assert not datalink.for_portal('', ('',))
+
+
+def test_only_a_portals_requests_get_the_links_form(service, monkeypatch):  # noqa: F811
+    base, _, _ = service
+    q = {'QUERY': "SELECT obs_publisher_did, access_url, access_format FROM ivoa.obscore WHERE obs_id = 'ivo://t/a#1'", 'LANG': 'ADQL'}
+    plain = requests.get(base + '/TAP/sync', params=q, timeout=30).text
+    assert '/a.fits' in plain and 'content=datalink]]' not in plain
+    portal = requests.get(base + '/TAP/sync', params=q, headers={'X-Client': 'portal'}, timeout=30)
+    rows = _table(portal.content).get_first_table().to_table()
+    assert rows['access_format'][0] == datalink.CONTENT_TYPE and rows['access_url'][0].startswith(base + '/datalink/links?ID=ivo%3A')
+    links = _table(requests.get(rows['access_url'][0], timeout=30).content).get_first_table().to_table()     # and that address answers
+    assert sorted(links['semantics']) == ['#cutout', '#this'] and 'fits' in links['content_type'][list(links['semantics']).index('#this')]
+    # In CSV the portal gets what everyone gets.
+    assert '/a.fits' in requests.get(base + '/TAP/sync', params={**q, 'FORMAT': 'csv'}, headers={'X-Client': 'portal'}, timeout=30).text

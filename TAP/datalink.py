@@ -19,6 +19,8 @@ ivoa.obscore.
 """
 import math
 import os
+import re
+from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
 
 from TAP import cutout, footprint
@@ -198,6 +200,100 @@ def describe(path, base):
             return True
     except OSError:
         return False
+
+
+_FIELD = re.compile(rb'<FIELD ID="([^"]*)"')
+
+
+def _cell_text(lines):
+    """The text of a string cell as the result writer wrote it, or None for an empty cell."""
+    cell = b''.join(lines).strip()
+    if not (cell.startswith(b'<TD>') and cell.endswith(b'</TD>')):
+        return None
+    inner = cell[4:-5]
+    if inner.startswith(b'<![CDATA[') and inner.endswith(b']]>'):
+        inner = inner[9:-3].replace(b']]]]><![CDATA[>', b']]>')
+    elif b'<' in inner or b'&' in inner:
+        return None
+    return inner.decode('utf-8', 'replace') or None
+
+
+def as_links(path, base):
+    """
+    Rewrite a finished VOTable result so that each image's access_url is
+    its links document and its access_format says so.  For a portal:
+    Firefly offers a cutout of an image only when the row gives the
+    links in place of the file (its source, 2026.4.1;  FIREFLY-FINDINGS
+    8), and every other client is better served by the file's own
+    address, so this is done for a portal's requests alone.
+
+    True if the result was rewritten.  It is rewritten only if it has
+    the three columns obs_publisher_did, access_url and access_format;
+    a row with no identifier is left as it is.  The file is replaced
+    whole or not at all.
+    """
+    other = path + '.links'
+    try:
+        with open(path, 'rb') as f:
+            names, head = [], []
+            for line in f:
+                head.append(line)
+                m = _FIELD.search(line)
+                if m:
+                    names.append(m.group(1).decode('utf-8', 'replace'))
+                if b'<TABLEDATA>' in line or b'</TABLE>' in line or len(head) > 100000:
+                    break
+            try:
+                did, url, kind = (names.index(n) for n in (COLUMN, 'access_url', 'access_format'))
+            except ValueError:
+                return False
+            if not head or b'<TABLEDATA>' not in head[-1]:
+                return False
+            with open(other, 'wb') as out:
+                out.writelines(head)
+                row, cells = None, None             # the lines of the row being read, and where each of its cells starts and ends
+                for line in f:
+                    if row is None:
+                        if line.strip() == b'<TR>':
+                            row, cells, start = [line], [], None
+                        else:
+                            out.write(line)
+                        continue
+                    row.append(line)
+                    if line.strip() == b'</TR>' and start is None:
+                        if len(cells) == len(names):
+                            ident = _cell_text(row[cells[did][0]:cells[did][1]])
+                            if ident:
+                                link = base + '/datalink/links?ID=' + quote(ident, safe='')
+                                pad = row[cells[url][0]][:len(row[cells[url][0]]) - len(row[cells[url][0]].lstrip())]
+                                new = {url: pad + b'<TD><![CDATA[' + link.encode() + b']]></TD>\n',
+                                       kind: pad + b'<TD><![CDATA[' + CONTENT_TYPE.encode() + b']]></TD>\n'}
+                                for i in sorted(new, reverse=True):
+                                    row[cells[i][0]:cells[i][1]] = [new[i]]
+                        out.writelines(row)
+                        row = None
+                        continue
+                    if start is None and line.lstrip().startswith(b'<TD>'):
+                        start = len(row) - 1
+                    if start is not None and line.rstrip().endswith(b'</TD>'):
+                        cells.append((start, len(row)))
+                        start = None
+                if row is not None:                 # a row that never ended:  not a result to touch
+                    os.unlink(other)
+                    return False
+        os.replace(other, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(other)
+        except OSError:
+            pass
+        return False
+
+
+def for_portal(client, shared):
+    """Whether this request's result gives links in place of files:  a portal's, unless PORTAL_LINKS=0."""
+    return bool(client) and client in (shared or ()) and os.environ.get('PORTAL_LINKS', '1').strip() != '0'
 
 
 def capability(base):
