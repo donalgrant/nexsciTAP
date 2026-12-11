@@ -570,7 +570,46 @@ def test_the_canary_asks_about_files_after_its_queries(panel, monkeypatch):
             'hidden_images': {'on': False, 'check': None, 'fileCheck': {'name': 'file, hidden_images', 'expected': 5, 'file': {}}}}
     monkeypatch.setattr(panel, 'load_state', lambda name, default=None: held)
     names = [c['name'] for c in panel.canary_checks()]
-    assert names[-2:] == ['cone, my_images', 'file, my_images'] and 'file, hidden_images' not in names
+    assert names[-3:] == ['cone, my_images', 'file, my_images', 'images, my_images'] and 'file, hidden_images' not in names
+    assert 'images, hidden_images' not in names
+
+
+def test_the_canary_tries_the_image_endpoints_on_one_image(panel, monkeypatch):
+    asked = []
+    answers = {'/datalink/links': (200, b'<TD>#this</TD> ... <TD>#cutout</TD>'), '/soda/sync': (200, b'SIMPLE  =                    T'),
+               '/preview/image': (200, b'\x89PNG\r\n'), '/sia/query': (200, b'<TR><TD>ivo://c/a#0</TD></TR>')}
+
+    def tap(query, timeout=50):
+        asked.append(query)
+        return [{'obs_publisher_did': 'ivo://c/a#0', 's_ra': '150.5', 's_dec': '-20.25', 's_fov': '0.3'}], 0.1
+
+    def get(path, params, n=65536, timeout=40):
+        asked.append((path, params))
+        return answers[path]
+    monkeypatch.setattr(panel, 'tap', tap)
+    monkeypatch.setattr(panel, 'service_get', get)
+    assert panel.image_canary('my_images') == {'ok': True, 'got': 4, 'expected': 4}
+    assert 'FROM my_images' in asked[0] and 'ORDER BY access_estsize' in asked[0]               # the smallest file
+    assert asked[2] == ('/soda/sync', {'ID': 'ivo://c/a#0', 'CIRCLE': '150.5 -20.25 0.002'})
+    assert asked[3][1]['SIZE'] == '64' and asked[4][1]['POS'] == 'CIRCLE 150.5 -20.25 0.002'
+    # One that does not answer, and one that answers something else, are both named.
+    answers['/soda/sync'] = (502, b'the archive did not answer')
+    answers['/preview/image'] = (200, b'<html>not a picture')
+    seen = panel.image_canary('my_images')
+    assert not seen['ok'] and seen['got'] == 2 and 'cutout:  status 502' in seen['error'] and 'preview:  status 200, and not' in seen['error']
+    with pytest.raises(panel.ServiceError):
+        panel.image_canary('my_images; drop')
+    # In a run of the canary it is one check, and its failure fails the run.
+    monkeypatch.setattr(panel, 'canary_checks', lambda: [{'name': 'images, my_images', 'images': 'my_images'}])
+    monkeypatch.setattr(panel, 'ecs_service', lambda: {'desiredCount': 1, 'runningCount': 1})
+    monkeypatch.setattr(panel, 'is_paused', lambda: False)
+    monkeypatch.setattr(panel, 'just_given_back', lambda: False)
+    monkeypatch.setattr(panel, 'SECRET', 'x')
+    monkeypatch.setattr(panel, 'load_state', lambda name, default=None: default)
+    monkeypatch.setattr(panel, 'save_state', lambda name, value: None)
+    monkeypatch.setattr(panel, 'aws', lambda name, region=None: types.SimpleNamespace(put_metric_data=lambda **k: None))
+    ran = panel.run_canary()
+    assert ran['ok'] is False and ran['checks'][0]['name'] == 'images, my_images' and ran['checks'][0]['got'] == 2
 
 
 def test_a_discarded_ingests_image_files_are_deleted_and_no_others(panel, monkeypatch):

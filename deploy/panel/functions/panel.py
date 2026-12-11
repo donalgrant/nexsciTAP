@@ -247,6 +247,65 @@ def tap(query, timeout=50):
     return list(csv.DictReader(io.StringIO(text))), took
 
 
+def service_get(path, params, n=65536, timeout=40):
+    """(status, the first n bytes of the answer) for a GET on the service through the panel's door."""
+    if not SECRET:
+        raise ServiceError('The panel has no way into the service yet (no panel secret set).')
+    url = SERVICE_URL + path + '?' + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={'X-Panel-Secret': SECRET, 'User-Agent': 'aiab-panel'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(n)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(n)
+    except Exception as e:
+        raise ServiceError(f'No answer from the service: {e}')
+
+
+IMAGE_TABLES_ASKED = 2                  # collections whose image endpoints the canary tries on every run
+
+
+def image_canary(table):
+    """
+    The image endpoints, tried on one image of a collection:  its links,
+    a small cutout of it, a small preview of it, and the image search
+    finding it.  The image is the collection's smallest file, so a run
+    costs little.  A cutout and a first preview read the file where the
+    table says it is, so a collection whose files are at another archive
+    fails here when that archive does not answer, which is the point.
+    {'ok', 'got' (how many of the four answered rightly), 'expected': 4, 'error'}.
+    """
+    if not re.fullmatch(r'\w+', table or ''):
+        raise ServiceError('not a table name')
+    rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, s_ra, s_dec, s_fov FROM {table} '
+                  'WHERE s_region IS NOT NULL ORDER BY access_estsize, obs_publisher_did', timeout=40)
+    if not rows:
+        raise ServiceError('the table has no image with a footprint')
+    ident, lon, lat = rows[0]['obs_publisher_did'], float(rows[0]['s_ra']), float(rows[0]['s_dec'])
+    radius = max(1e-4, min(0.002, float(rows[0]['s_fov'] or 0.02) / 10))
+    asked = (
+        ('links', '/datalink/links', {'ID': ident}, lambda b: b'#this' in b and b'#cutout' in b),
+        ('cutout', '/soda/sync', {'ID': ident, 'CIRCLE': f'{lon!r} {lat!r} {radius!r}'}, lambda b: b.startswith(b'SIMPLE  =')),
+        ('preview', '/preview/image', {'ID': ident, 'SIZE': '64'}, lambda b: b.startswith(b'\x89PNG')),
+        ('image search', '/sia/query', {'POS': f'CIRCLE {lon!r} {lat!r} {radius!r}', 'ID': ident, 'MAXREC': '5'},
+         lambda b: ident.encode() in b and b'<TR>' in b),
+    )
+    good, wrong = 0, []
+    for name, path, params, right in asked:
+        try:
+            status, body = service_get(path, params)
+            if status == 200 and right(body):
+                good += 1
+            else:
+                wrong.append(f'{name}:  status {status}' + ('' if status != 200 else ', and not the answer expected'))
+        except ServiceError as e:
+            wrong.append(f'{name}:  {str(e)[:120]}')
+    out = {'ok': not wrong, 'got': good, 'expected': len(asked)}
+    if wrong:
+        out['error'] = ';  '.join(wrong)[:300]
+    return out
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None                     # a redirect is followed by hand, below, without the panel's secret
@@ -2735,7 +2794,10 @@ def canary_checks():
             out.append(entry['check'])
     # One file of each image collection, fetched by the address its table gives:  a broken link or a lost permission shows here.
     files = [entry['fileCheck'] for _, entry in sorted(held.items()) if usable(entry) and entry.get('fileCheck')]
-    return out[:12] + files[:4]
+    # And the image endpoints, on one image of each of the first few collections (image_canary).
+    images = [{'name': f'images, {table}', 'images': table}
+              for table, entry in sorted(held.items()) if usable(entry) and entry.get('fileCheck')][:IMAGE_TABLES_ASKED]
+    return out[:12] + files[:4] + images
 
 
 def run_canary():
@@ -2765,6 +2827,14 @@ def run_canary():
                         one['got'] = seen.get('size') or 0
                         if not seen['ok'] and seen.get('size') == c['expected']:
                             one['error'] = 'its first block is not the one the ingest read'
+                    result['checks'].append(one)
+                    result['ms'] += one['ms']
+                    result['ok'] = result['ok'] and one['ok']
+                    continue
+                if c.get('images'):
+                    began = time.time()
+                    one.update(image_canary(c['images']))
+                    one['ms'] = int((time.time() - began) * 1000)
                     result['checks'].append(one)
                     result['ms'] += one['ms']
                     result['ok'] = result['ok'] and one['ok']
