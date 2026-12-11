@@ -81,3 +81,12 @@ def test_with_no_new_catalog_the_error_is_the_querys_and_other_errors_are_untouc
         conn.cursor().execute('SELECT nothing_like_this FROM t0')
     assert not os.path.exists(db + duckdbsupport.REFRESH_FLAG)                                   # another error asks for nothing
     assert conn.cursor().execute('SELECT count(*) FROM t0').fetchone()[0] == 3
+
+
+def test_only_the_engines_own_message_asks_for_a_new_catalog():
+    from TAP import duckdbsupport
+    assert duckdbsupport._files_gone('IO Error: No files found that match the pattern "s3://b/catalogs/t/*.parquet"')
+    assert duckdbsupport._files_gone('No files found that match the pattern "/x/*.parquet"')
+    # The same words in a name or a string, which the engine quotes in another error:
+    assert not duckdbsupport._files_gone('Binder Error: Referenced column "No files found that match the pattern" not found')
+    assert not duckdbsupport._files_gone("Conversion Error: Could not convert string 'No files found that match the pattern \"x' to DOUBLE")

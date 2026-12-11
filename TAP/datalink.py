@@ -259,16 +259,18 @@ def as_links(path, base):
             with open(other, 'wb') as out:
                 out.writelines(head)
                 row, cells = None, None             # the lines of the row being read, and where each of its cells starts and ends
+                plain = True                        # every cell of the row so far is one line
                 for line in f:
                     if row is None:
                         if line.strip() == b'<TR>':
-                            row, cells, start = [line], [], None
+                            row, cells, start, plain = [line], [], None, True
                         else:
                             out.write(line)
                         continue
                     row.append(line)
                     if line.strip() == b'</TR>' and start is None:
-                        if len(cells) == len(names):
+                        # A cell of several lines can hold a line that reads as a cell's end;  such a row is left as it is.
+                        if plain and len(cells) == len(names):
                             ident = _cell_text(row[cells[did][0]:cells[did][1]])
                             if ident:
                                 link = base + '/datalink/links?ID=' + quote(ident, safe='')
@@ -283,6 +285,7 @@ def as_links(path, base):
                     if start is None and line.lstrip().startswith(b'<TD>'):
                         start = len(row) - 1
                     if start is not None and line.rstrip().endswith(b'</TD>'):
+                        plain = plain and start == len(row) - 1
                         cells.append((start, len(row)))
                         start = None
                 if row is not None:                 # a row that never ended:  not a result to touch

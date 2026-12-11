@@ -168,7 +168,7 @@ class TableValidator:
     _NAME_THEN_PAREN = r'(?:lateral\s+)?(?:[A-Za-z_][\w$]*|"[^"]*")(?:\s*\.\s*(?:[A-Za-z_][\w$]*|"[^"]*"))*\s*\('
     _TABLE_FUNCTION_RE = re.compile(
         r'\b(?:from|join)\b\s*(?:\(\s*)*' + _NAME_THEN_PAREN
-        + r'|\bfrom\b(?:(?!\b(?:where|group|order|having|limit|offset|on|using|join|union|intersect|except|select)\b)[^()])*?,\s*'
+        + r'|\bfrom\b(?:(?!\b(?:where|group|order|having|limit|offset|on|using|join|union|intersect|except|select|from)\b)[^()])*?,\s*'
         + _NAME_THEN_PAREN,
         re.IGNORECASE)
 

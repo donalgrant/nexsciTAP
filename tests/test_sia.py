@@ -312,3 +312,10 @@ def test_pyvo_finds_the_endpoint_and_searches(service):
     found = pyvo.dal.SIA2Service(service + '/sia').search(pos=(10.45, 10.0, 0.001))
     assert sorted(r.obs_id for r in found) == ['a1', 'a2']
     assert found[0].access_url.startswith('http://h/a')
+
+
+def test_what_the_security_review_sent_is_refused_with_a_reason():
+    for pairs in ([('POS', 'CIRCLE 1 2 3'), ('MAXREC', '²')], [('POS', 'POLYGON inf 1 2 2 3 3')],
+                  [('POS', 'CIRCLE 1 2 3')] * (sia.MOST_POS + 1)):
+        with pytest.raises(sia.SiaError):
+            sia.request(pairs)

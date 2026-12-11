@@ -427,10 +427,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         from TAP import sia as _sia
 
+        started = time.time()
         try:
             asked = _sia.request(pairs)
-        except _sia.SiaError as e:
-            return self._refuse(str(e), None, status=400)
+        except (_sia.SiaError, ValueError, OverflowError) as e:
+            message = str(e) if isinstance(e, _sia.SiaError) else 'A parameter of this request is not as the image protocol writes it.'
+            self._refuse(message, None, status=400)
+            return log_query(self.command, '/sia/query', self._client(), started, 0, None, False, sent=0,
+                             note={'q': ' '.join(f'{k}={v}' for k, v in pairs)[:500], 'err': message})
 
         self.command = 'GET'
         return self._tap('/sync', urlencode(asked), length=0)
@@ -599,6 +603,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for name, value in pairs:
             name = name.upper()
             if name == 'ID':
+                if re.search(r'[\x00-\x1f\x7f]', value.strip()) or len(value) > 500:
+                    return refuse('ID:  that is not an ID of this service.', 400)     # (and XML has no way to write those characters)
                 if value.strip() and value.strip() not in idents:
                     idents.append(value.strip())
             elif name == 'RESPONSEFORMAT':

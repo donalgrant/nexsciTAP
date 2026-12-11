@@ -118,7 +118,9 @@ REFRESH_WAIT = 45.0                 # seconds a query waits for the new catalog 
 
 
 def _files_gone(error):
-    return 'No files found that match the pattern' in str(error)
+    # The engine's own message, from its start:  a query can put the same words in a name or a string, which
+    # the engine then quotes in another error, and so have the catalog made again at will.
+    return re.match(r'\s*(IO Error:\s*)?No files found that match the pattern "', str(error)) is not None
 
 
 def ask_for_refresh(db, wait=None):

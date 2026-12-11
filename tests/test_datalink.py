@@ -148,7 +148,9 @@ def test_a_portal_gets_the_links_in_place_of_the_files(tmp_path):
     assert got['access_url'][0] == 'http://localhost/datalink/links?ID=ivo%3A%2F%2Ft%2Fa%3Fb%20c%231'
     assert got['access_format'][0] == datalink.CONTENT_TYPE and list(got['n']) == [1, 2, 3]
     assert got['access_url'][1] == 'http://there/b.fits' and got['access_format'][1] == 'image/fits'      # no identifier:  as it was
-    assert got['obs_publisher_did'][2] == 'two\nlines & ]]> more' and got['access_url'][2].endswith('ID=two%0Alines%20%26%20%5D%5D%3E%20more')
+    # A row with a cell of several lines is left as it was:  a line inside such a cell can read as a cell's end,
+    # and a value written to do so became markup (security review, 11 December 2026).
+    assert got['obs_publisher_did'][2] == 'two\nlines & ]]> more' and not got['access_url'][2] and got['access_format'][2] == 'image/fits'
     assert not list(tmp_path.glob('*.links'))
 
     for name, content in (('no-url.xml', head.replace('ID="access_url"', 'ID="other"') + rows + tail),      # not the three columns

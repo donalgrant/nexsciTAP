@@ -415,3 +415,42 @@ def test_a_region_it_cannot_answer_is_refused_with_the_reason(condition, says):
     with pytest.raises(fp.FootprintError) as e:
         fp.prepare(f'SELECT * FROM t WHERE {condition}', NAMES)
     assert says in str(e.value)
+
+
+# ---------------------------------------------------------------- security review, 11 December 2026
+
+def test_a_long_run_of_digits_costs_no_more_than_its_length():
+    import time
+    began = time.time()
+    with pytest.raises(fp.FootprintError):
+        fp.prepare("SELECT 1 FROM t WHERE CONTAINS(POINT(" + '1' * 90_000 + "x, 2), s_region) = 1", {})
+    assert time.time() - began < 2
+
+
+def test_a_query_has_a_few_conditions_on_footprints_not_any_number():
+    one = "INTERSECTS(CIRCLE('ICRS', 10, 10, 1), s_region) = 1"
+    fp.prepare('SELECT 1 FROM t WHERE ' + ' OR '.join([one] * fp.MOST_CONDITIONS), {})
+    with pytest.raises(fp.FootprintError, match='at most'):
+        fp.prepare('SELECT 1 FROM t WHERE ' + ' OR '.join([one] * (fp.MOST_CONDITIONS + 1)), {})
+    with pytest.raises(fp.FootprintError, match='at most'):
+        fp.prepare('SELECT 1 FROM t WHERE x = 1' + ' ' * fp.MOST_QUERY, {})
+
+
+def test_the_stand_in_for_a_condition_is_not_the_users_to_write():
+    with pytest.raises(fp.FootprintError):
+        fp.prepare("SELECT 1 FROM t WHERE CONTAINS(POINT(1, 2), s_region) = 1 OR (975310000=975310000)", {})
+
+
+@pytest.mark.parametrize('adql', ["SELECT obs_id FROM alpha, glob CONTAINS(POINT(1,2), s_region)",
+                                  'SELECT obs_id FROM alpha, "read_text" CONTAINS(POINT(1,2), s_region) = 1'])
+def test_a_condition_after_a_name_is_not_made_a_function_call(adql):
+    with pytest.raises(fp.FootprintError, match='where a condition belongs'):
+        fp.prepare(adql, {})
+
+
+@pytest.mark.parametrize('adql', ["SELECT 1 FROM t WHERE CONTAINS(POINT(1,2), s_region) = 1",
+                                  "SELECT 1 FROM t WHERE x > 1 AND NOT CONTAINS(POINT(1,2), s_region) = 1",
+                                  "SELECT 1 FROM t WHERE (x > 1 OR (CONTAINS(POINT(1,2), t.s_region) = 1))",
+                                  "SELECT 1 FROM t JOIN u ON 1 = INTERSECTS(CIRCLE(1, 2, 3), u.s_region)"])
+def test_a_condition_where_one_belongs_is_taken(adql):
+    assert len(fp.prepare(adql, {})[1]['sql']) == 1

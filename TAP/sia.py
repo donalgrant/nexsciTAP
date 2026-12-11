@@ -27,6 +27,7 @@ from TAP import footprint
 STANDARD_ID = 'ivo://ivoa.net/std/SIA#query-2.0'
 TABLE = 'ivoa.obscore'
 MOST_VALUES = 20            # of one parameter
+MOST_POS = 4                # of POS:  each becomes thousands of characters of SQL (TAP/footprint.py)
 MOST_TEXT = 200             # characters of one value
 
 
@@ -120,6 +121,8 @@ def _pos(text):
             return 'INTERSECTS(RANGE(' + ', '.join(_literal(v) for v in values) + '), s_region) = 1'
         if shape == 'POLYGON' and len(parts) >= 7:
             values = [_number(p, 'POS') for p in parts[1:]]
+            if not all(math.isfinite(v) for v in values):
+                raise SiaError(f'POS:  a polygon is numbers:  "{text}".')
             footprint.polygon_of(values)
             return "INTERSECTS(POLYGON('ICRS', " + ', '.join(_literal(v) for v in values) + '), s_region) = 1'
     except footprint.FootprintError as e:
@@ -166,8 +169,9 @@ def request(pairs):
 
     for name, values in given.items():
 
-        if len(values) > MOST_VALUES:
-            raise SiaError(f'{name}:  at most {MOST_VALUES} values.')
+        most = MOST_POS if name == 'POS' else MOST_VALUES
+        if len(values) > most:
+            raise SiaError(f'{name}:  at most {most} values.')
 
         if name == 'POS':
             tests = [_pos(v) for v in values]
@@ -183,7 +187,7 @@ def request(pairs):
                     raise SiaError(f'CALIB is 0 to 4:  "{v}".')
             tests = [f'calib_level = {v}' for v in values]
         elif name == 'MAXREC':
-            if len(values) != 1 or not values[0].isdigit():
+            if len(values) != 1 or not (values[0].isascii() and values[0].isdigit()):
                 raise SiaError('MAXREC is one whole number.')
             maxrec = int(values[0])
             continue

@@ -162,7 +162,9 @@ def obscore_view(con, ts, members, ra, dec, index, tindex):
               if all(c in have for _, have in members)]
 
     def select(table, have):
-        cols = [(f'CAST("{n}" AS {t})' if n in have else f'CAST(NULL AS {t})') + f' AS "{n}"' for n, t, *_ in OBSCORE]
+        # TRY_CAST:  a value that is not of the standard's type is null, where CAST failed every query
+        # that read the column, for every collection in the view.
+        cols = [(f'TRY_CAST("{n}" AS {t})' if n in have else f'CAST(NULL AS {t})') + f' AS "{n}"' for n, t, *_ in OBSCORE]
         return 'SELECT ' + ', '.join(cols + [f'"{c}"' for c in extras]) + f' FROM main."{table}"'
 
     con.execute('CREATE SCHEMA ivoa')

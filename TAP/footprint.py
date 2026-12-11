@@ -47,7 +47,8 @@ import math
 import re
 
 _NAME = r'[A-Za-z_][A-Za-z0-9_]*'
-_NUM = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
+# ("\d+\.?\d*" would do, and takes time that grows as the square of a long run of digits:  security review, 11 December 2026.)
+_NUM = r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?'
 _SYS = r"(?:'([^']*)'\s*,\s*)?"
 _COLUMN = r'((?:' + _NAME + r'\.)*)"?s_region"?'
 _POINT = r'POINT\s*\(\s*' + _SYS + '(' + _NUM + r')\s*,\s*(' + _NUM + r')\s*\)'
@@ -72,6 +73,11 @@ _PATTERNS = (('covers', re.compile(_either_way(_COVERS), re.I)),
 _SHAPE = r'(POLYGON|RANGE)\s*\(([^()]*)\)'
 _REGION = re.compile(_either_way(r'INTERSECTS\s*\(\s*(?:' + _SHAPE + r'\s*,\s*' + _COLUMN + '|' + _COLUMN + r'\s*,\s*' + _SHAPE + r')\s*\)'), re.I)
 MOST_VERTICES = 16
+# One condition becomes 2 to 60 thousand characters of SQL, which the engine plans before any of its
+# limits can act (60 polygons:  2.4 GB, seen 11 December 2026).  So a query has a few, not any number.
+MOST_CONDITIONS = 6
+_BEFORE = ('WHERE', 'AND', 'OR', 'NOT', 'ON', 'HAVING', 'WHEN', 'THEN', 'ELSE', 'SELECT', 'BY')
+MOST_QUERY = 100_000                # characters of a query looked at here
 
 # What is left in the ADQL for the translator to carry through:  a comparison of two numbers.
 _MARK = 975310000
@@ -129,7 +135,15 @@ def prepare(adql, adqlparam):
     """
     context = {'sql': {}}
     xcol, ycol, zcol = (adqlparam.get(k) or k[0] for k in ('xcol', 'ycol', 'zcol'))
+    if len(adql) > MOST_QUERY:
+        raise FootprintError(f'A query is at most {MOST_QUERY:,} characters.')
+    if _MARK_RE.search(adql):                        # the stand-in this module leaves for a condition is its own to write
+        raise FootprintError('This query cannot be answered as written (a comparison of two equal numbers beginning 9753).')
     adql = centers(adql, adqlparam)
+
+    def room():
+        if len(context['sql']) >= MOST_CONDITIONS:
+            raise FootprintError(f'A query has at most {MOST_CONDITIONS} conditions on s_region.')
 
     for kind, pattern in _PATTERNS:
         while True:
@@ -146,6 +160,7 @@ def prepare(adql, adqlparam):
                 system, lon, lat, radius, prefix = g
             else:
                 prefix, system, lon, lat, radius = g
+            room()
             lon, lat = _position(system, lon, lat)
             radius = float(radius)
             if not 0 <= radius <= MAX_RADIUS:
@@ -163,10 +178,17 @@ def prepare(adql, adqlparam):
         half = len(g) // 2
         g = g[:half] if any(x is not None for x in g[:half]) else g[half:]           # "1 = f(...)" or "f(...) = 1"
         shape, inside, prefix = (g[0], g[1], g[2]) if g[0] else (g[4], g[5], g[3])    # the region first, or the column first
+        room()
         mark = _MARK + len(context['sql'])
         context['sql'][str(mark)] = _region_sql(shape.upper(), inside, (prefix or '').replace('"', ''), xcol, ycol, zcol)
         adql = adql[:m.start()] + f'({mark} = {mark})' + adql[m.end():]
 
+    # A condition written straight after a name ("glob CONTAINS(...)") would leave "glob (...)", a call the
+    # check of the statement never saw:  the stand-in must follow something that is not a name.
+    for m in _MARK_RE.finditer(adql):
+        before = re.search(r'([A-Za-z0-9_$]+|")\s*$', adql[:m.start()])
+        if before and before.group(1).upper() not in _BEFORE:
+            raise FootprintError('A condition on s_region stands where a condition belongs:  after WHERE, AND, OR, NOT or a parenthesis.')
     if _OTHER.search(adql):
         raise FootprintError(
             "On s_region this service answers CONTAINS(POINT('ICRS', lon, lat), s_region) = 1, "
