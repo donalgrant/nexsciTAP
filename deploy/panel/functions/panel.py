@@ -1755,6 +1755,8 @@ def staged():
         report['replaces'] = bool(keys_under(f'{CATALOG_PREFIX}/{parts[1]}/')[:1])
         if report['replaces'] and report.get('ok'):
             report['compare'] = compare_with_served(parts[1], report)
+        if not report.get('ok') and image_checks(report):
+            report['checks'] = image_checks(report)     # a collection that failed:  which check, and on which files
         if report.get('ok'):
             report['checks'] = file_checks(report, report) + [
                 replaced_check(report.get('compare'), report['replaces'], report.get('ended'))] + [
@@ -1843,7 +1845,7 @@ def incoming():
             continue
         if '/' not in rest:
             files.append({'key': o['Key'], 'name': rest, 'bytes': o['Size'], 'modified': o['LastModified'].timestamp()})
-        elif rest.count('/') == 1:
+        else:                       # a folder, with whatever folders it holds (an image collection has them)
             f = folders.setdefault(rest.split('/')[0], {'files': 0, 'bytes': 0, 'modified': 0})
             f['files'] += 1
             f['bytes'] += o['Size']
@@ -2259,7 +2261,18 @@ LATER_CHECKS = (('served', 'The service answers as the files say'), ('door', "Th
 
 def slim(report):
     """A report as it is kept: without the sample rows and the conversion's output."""
-    return {k: v for k, v in report.items() if k not in ('sample', 'toolOutput', 'replaces', 'compare', 'checks')}
+    kept = {k: v for k, v in report.items() if k not in ('sample', 'toolOutput', 'replaces', 'compare', 'checks')}
+    if image_checks(report):
+        kept['imageChecks'] = image_checks(report)      # made once, at ingest, on the image files themselves
+    return kept
+
+
+def image_checks(report):
+    """The checks an ingest made on the FITS files of an image collection (tools/make_image_table.py), if it was one."""
+    found = (report or {}).get('imageChecks') or [c for c in (report or {}).get('checks') or []
+                                                  if str(c.get('key', '')).startswith('img_')]
+    return [{'key': str(c.get('key')), 'name': str(c.get('name')), 'status': str(c.get('status')),
+             'detail': str(c.get('detail') or '')[:600], 'at': (report or {}).get('ended'), 'by': 'at ingest'} for c in found]
 
 
 def keep_checks(version, folder):
@@ -2284,7 +2297,7 @@ def file_checks(r, ingest, by=''):
     from, or None if none speaks for these files; `ingest` is the report of
     their conversion, which alone knows what the conversion left out.
     """
-    out = []
+    out = image_checks(ingest)
 
     def add(key, status, detail, source=r):
         out.append({'key': key, 'name': dict(FILE_CHECKS)[key], 'status': status, 'detail': detail,

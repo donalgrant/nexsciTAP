@@ -436,6 +436,8 @@ const VIEW = {
       incomingBlock(d) +
       '<p class="note" id="ustate">CSV, Parquet, FITS or VOTable, up to 5 GB from the browser.  Positions must be in degrees.  The column list is a CSV with a header and the columns <code>column_name, datatype, unit, ucd, description</code>;  it gives a CSV file its types and any file its units and descriptions.  The result goes to staging for you to look at before anything is served.</p></div>';
 
+    h += imageCard(d);
+
     if ((d.ingests || []).length) {
       h += '<div class="card gap"><h2>Conversions and full tests</h2><table><tr><th>Table</th><th>Kind</th><th>Started</th><th>Took</th><th>State</th><th></th></tr>' +
         d.ingests.map((i) => `<tr><td class="mono">${esc(i.folder)}</td><td>${i.what === 'describe' ? 'rewrite' : i.what === 'check' ? 'full test' : 'new data'}</td><td class="note">${when(i.started)}</td><td class="num">${i.ended ? Math.round(i.ended - i.started) + ' s' : ''}</td>` +
@@ -611,6 +613,47 @@ function incomingBlock(d) {
       list.map((x) => `<tr><td class="mono">${esc(x.name)}${x.files ? ` <span class="note">${x.files} file${x.files === 1 ? '' : 's'}</span>` : ''}</td><td class="num">${bytes(x.bytes)}</td><td class="note">${when(x.modified)}</td><td><button class="sm" data-incoming="${esc(x.key)}">Convert this</button></td></tr>`).join('') + '</table>'
       : '<p class="note gap">Nothing is in the incoming area now.  <a href="#" id="increfresh">Look again</a></p>') + '</details>';
 }
+// An image collection:  FITS files described as a table with a row for each image.  The files are a folder
+// in the incoming area, which the conversion copies into the bucket, or a list of addresses, which stay put.
+function imageCard(d) {
+  const area = d.uploadArea || '', folders = (d.incoming || []).filter((x) => x.name.endsWith('/'));
+  return '<div class="card gap"><h2>Add an image collection</h2><div class="form">' +
+    '<label>Table name <input id="iname" size="18" placeholder="my_images"></label>' +
+    '<label>Collection <input id="icoll" size="14" placeholder="as users know it"></label>' +
+    '<label>Calibration level <select id="ilevel"><option value="0">0  raw, instrument format</option><option value="1">1  raw, standard format</option>' +
+    '<option value="2" selected>2  calibrated</option><option value="3">3  mosaics and other products</option><option value="4">4  analysis products</option></select></label>' +
+    '<label>Mapping (optional) <input type="file" id="imap" accept=".json"></label></div>' +
+    '<div class="form" style="margin-top:10px"><label style="flex:1">Description <input id="idesc" style="width:100%" placeholder="What the images are, shown to users"></label>' +
+    '<label class="check"><input type="checkbox" id="iskip"> Leave out files that fail a check</label></div>' +
+    '<h3 class="gap">Files to be held by this service</h3>' +
+    `<p class="note">Copy the folder of FITS files to the incoming area, keeping its own folders:</p><div class="log">aws s3 cp MY_IMAGES ${esc(area)}MY_COLLECTION/ --recursive</div>` +
+    (folders.length ? '<table class="gap"><tr><th>Folders in the incoming area</th><th class="num">Size</th><th>Copied</th><th></th></tr>' +
+      folders.map((x) => `<tr><td class="mono">${esc(x.name)} <span class="note">${num(x.files)} file${x.files === 1 ? '' : 's'}</span></td><td class="num">${bytes(x.bytes)}</td><td class="note">${when(x.modified)}</td><td><button class="sm" data-images="${esc(x.key)}">Describe these images</button></td></tr>`).join('') + '</table>'
+      : '<p class="note gap">No folder is in the incoming area now.</p>') +
+    '<h3 class="gap">Files that stay where they are</h3>' +
+    '<div class="form"><label>A text file of their addresses, one a line <input type="file" id="ilist" accept=".txt,.csv,.list"></label><button id="igo">Describe the images at these addresses</button></div>' +
+    '<p class="note gap" id="istate">Only the headers of the FITS files are read.  Each two-dimensional image with sky coordinates becomes a row, with its center, footprint, time, band and the file\'s address, in the IVOA\'s ObsCore columns;  the table goes to staging like any other.  Files in a folder are copied into the catalog bucket unchanged and are handed out by the service, counted against the download caps.  Files given by address are not copied, and the service\'s caps do not cover them.  A file that is not FITS, is cut short, holds a cube, or has no sky coordinates stops the collection, unless the box above is ticked.  The mapping is a JSON file of header keywords, constants and bands for collections whose headers do not use the usual names.</p></div>';
+}
+async function describeImages(key, list) {
+  const name = $('#iname').value.trim(), map = $('#imap').files[0], state = $('#istate');
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) return toast('Give the table a name first:  a letter, then lower-case letters, digits and "_".');
+  const collection = $('#icoll').value.trim() || name;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(collection)) return toast('A collection name has letters, digits, ".", "_" and "-", and no spaces.');
+  if (!key && !list) return toast('Choose the text file of addresses first.');
+  if (!confirm(key ? `Describe the images in ${key.replace('upload/incoming/', '')} as a table named ${name}?\n\nTheir files will be copied into the catalog bucket.`
+                   : `Describe the images listed in ${list.name} as a table named ${name}?\n\nThe files stay where they are.`)) return;
+  try {
+    let mappingKey = '';
+    if (map) { const m = await post({action: 'upload', filename: 'mapping.json'}); await putFile(m.url, map, () => {}); mappingKey = m.key; }
+    if (list) { const u = await post({action: 'upload', filename: 'addresses.txt'}); await putFile(u.url, list, () => {}); key = u.key; }
+    await post({action: 'ingest', kind: 'images', name, key, mappingKey, collection, calibLevel: +$('#ilevel').value,
+                description: $('#idesc').value, skipBad: $('#iskip').checked});
+    for (const k in store) delete store[k];
+    toast('The images of ' + name + ' are being described.  The table appears at the top of this page when it is staged.');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    show(true);
+  } catch (e) { state.innerHTML = `<span class="badText">${esc(e.message)}</span>`; }
+}
 async function convertIncoming(key) {
   const name = $('#uname').value.trim(), schema = $('#uschema').files[0];
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) return toast('Give the table a name first:  a letter, then lower-case letters, digits and "_".');
@@ -661,6 +704,9 @@ function stagedCard(r) {
   h += `<div class="grid g4">${tile('Rows', num(r.rows), '')}${tile('Size', bytes(r.bytes), (r.files || []).length + ' file' + ((r.files || []).length === 1 ? '' : 's'))}${tile('Columns', num((r.columns || []).length - 1), `${r.noDescription} lack a description;  ${r.noUnit} have no unit`)}` +
        tile('Positions', `<span style="font-size:14px;font-weight:400">RA ${deg(p.raMin)} to ${deg(p.raMax)}<br>Dec ${deg(p.decMin)} to ${deg(p.decMax)}</span>`, r.samePosition ? num(r.samePosition) + ' rows share a position' : 'no repeated positions') + '</div>';
   if (r.description) h += `<p class="gap">${esc(r.description)}</p>`;
+  if (r.images) h += `<p class="note gap"><b>An image collection.</b>  ${num(r.images.images)} image${r.images.images === 1 ? '' : 's'} in ${num(r.images.files)} FITS file${r.images.files === 1 ? '' : 's'}, one row each.  ` +
+    (r.images.folder ? `The files (${bytes(r.images.bytes)}) were copied to <span class="mono">${esc(r.images.folder)}</span> and are handed out by the service once the table is published.` : 'The files stay where they are;  the table gives their addresses.') +
+    ((r.images.left_out || []).length ? `  <span class="warnText">${num(r.images.left_out.length)} file${r.images.left_out.length === 1 ? ' was' : 's were'} left out:</span>  <span class="mono">${esc(r.images.left_out.slice(0, 6).join(', '))}${r.images.left_out.length > 6 ? ' \u2026' : ''}</span>` : '') + '</p>';
   if (r.checks) h += `<details class="gap" open><summary>${checkSummary(r.checks)}</summary>${checkTable(r.checks)}</details>`;
   const c = r.compare;
   if (c && c.problem) h += `<p class="note gap">Could not compare with the served table:  ${esc(c.problem)}</p>`;
@@ -689,6 +735,8 @@ function wireDatasets(d) {
   each('[data-fulltest]', (x) => { if (confirm(`Run the full test of ${x.fulltest}?\n\nIt reads every row of the served files and changes nothing.`)) act({action: 'fulltest', folder: x.fulltest}, () => 'Full test of ' + x.fulltest + ' started.  Its results replace the list when it finishes.'); });
   each('[data-ask]', (x) => act({action: 'ask', folder: x.ask}, (o) => o.ok === true ? `The service answers as the files of ${x.ask} say.${o.canary ? '  The canary will now ask this every five minutes.' : ''}` : o.ok === false ? `The service does NOT answer as the files of ${x.ask} say.  See the list.` : `The service says ${num(o.seen.rows)} rows.  There is no report to compare with;  run the full test first.`));
   each('[data-incoming]', (x) => convertIncoming(x.incoming));
+  each('[data-images]', (x) => describeImages(x.images, null));
+  { const b = $('#igo'); if (b) b.onclick = () => describeImages('', $('#ilist').files[0]); }
   const again = $('#increfresh'); if (again) again.onclick = (e) => { e.preventDefault(); delete store['datasets{}']; show(true); };
   const go = $('#ugo'); if (go) go.onclick = () => uploadAndConvert();
   const file = $('#ufile'); if (file) file.onchange = () => { const n = $('#uname'); if (!n.value && file.files[0]) n.value = file.files[0].name.replace(/\.[^.]*$/, '').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '').slice(0, 40); };

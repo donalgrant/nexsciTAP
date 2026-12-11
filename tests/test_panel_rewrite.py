@@ -417,3 +417,34 @@ def test_process_memory_and_the_work_area_alarm_are_limits(panel):
         check('0')
     # The alarm's threshold changes no task definition.
     assert 'WorkAreaAlarmGB' in panel.NO_RESTART and 'ProcessMemory' not in panel.NO_RESTART
+
+
+def test_the_checks_on_image_files_are_kept_and_shown_first(panel):
+    """An image collection's ingest checks its FITS files;  the panel keeps those checks with the report and
+    lists them before the checks on the table."""
+    report = {'ok': True, 'ended': 1000.0, 'files': [{'name': 'p.parquet'}],
+              'searchTest': {'sorted': True, 'indexWrong': 0, 'indexChecked': 6, 'cones': 6, 'rowsFound': 17},
+              'checks': [{'key': 'img_fits', 'name': 'Each file is FITS', 'status': 'pass', 'detail': 'x'},
+                         {'key': 'img_whole', 'name': 'Each file is whole', 'status': 'warn', 'detail': '1 failed.'},
+                         {'key': 'sorted', 'name': 'Rows are in index order', 'status': 'pass', 'detail': 'y'}]}
+    kept = panel.slim(report)
+    assert 'checks' not in kept and [c['key'] for c in kept['imageChecks']] == ['img_fits', 'img_whole']
+    for source in (report, kept):
+        got = panel.file_checks(source, source)
+        assert [c['key'] for c in got[:3]] == ['img_fits', 'img_whole', 'sorted']
+        assert got[1]['status'] == 'warn' and got[0]['by'] == 'at ingest' and got[0]['at'] == 1000.0
+    assert panel.image_checks({'checks': [{'key': 'sorted'}]}) == [] and 'imageChecks' not in panel.slim({'ok': True})
+
+
+def test_an_image_ingest_is_held_to_its_fields(panel, monkeypatch):
+    started = {}
+    monkeypatch.setattr(panel, 'run_ingest', lambda folder, env, who, what: started.update(env, folder=folder) or {'folder': folder})
+    monkeypatch.setattr(panel, 'keys_under', lambda prefix, bucket=None: [{'Key': prefix + 'a.fits'}])
+    ok = {'kind': 'images', 'name': 'my_images', 'key': 'upload/incoming/my_images/', 'collection': 'HOPS', 'calibLevel': 3,
+          'skipBad': True, 'mappingKey': 'upload/x/mapping.json'}
+    panel.start_ingest(dict(ok), 'someone')
+    assert started['MODE'] == 'images' and started['COLLECTION'] == 'HOPS' and started['CALIB_LEVEL'] == '3'
+    assert started['SKIP_BAD'] == '1' and started['MAPPING_KEY'] == 'upload/x/mapping.json' and started['folder'] == 'my_images'
+    for bad in ({'collection': 'two words'}, {'calibLevel': 7}, {'mappingKey': 'elsewhere/m.json'}, {'key': 'upload/../state/x/'}):
+        with pytest.raises(panel.Refused):
+            panel.start_ingest(dict(ok, **bad), 'someone')
