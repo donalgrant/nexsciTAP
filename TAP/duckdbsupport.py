@@ -114,7 +114,7 @@ def connect(connectInfo, debug=0):
 # missing files asks for the catalog to be made again now, waits a little
 # for it, and runs once more on the new one.
 REFRESH_FLAG = '.refresh'           # beside the catalog file;  the entry point watches for it
-REFRESH_WAIT = 20.0                 # seconds a query waits for the new catalog
+REFRESH_WAIT = 45.0                 # seconds a query waits for the new catalog (making one takes about 25, seen live)
 
 
 def _files_gone(error):

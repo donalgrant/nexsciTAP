@@ -104,11 +104,11 @@ build_catalog
 if [ "$DISCOVER" = "true" ]; then
     # Every DISCOVER_INTERVAL seconds;  and at once when a query has met a
     # table whose files are gone and left the flag (TAP/duckdbsupport.py),
-    # though not more often than every 20 seconds.
-    ( waited=0; since=20
+    # though not sooner than 5 seconds after the last (making one takes some 25).
+    ( waited=0; since=5
       while sleep 2; do
           waited=$((waited + 2)); since=$((since + 2))
-          if [ "$waited" -ge "$DISCOVER_INTERVAL" ] || { [ -e /var/lib/tap/catalog.duckdb.refresh ] && [ "$since" -ge 20 ]; }; then
+          if [ "$waited" -ge "$DISCOVER_INTERVAL" ] || { [ -e /var/lib/tap/catalog.duckdb.refresh ] && [ "$since" -ge 5 ]; }; then
               rm -f /var/lib/tap/catalog.duckdb.refresh
               waited=0; since=0
               build_catalog --if-changed || echo "WARNING: could not refresh the table list" >&2
