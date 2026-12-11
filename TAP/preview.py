@@ -31,6 +31,8 @@ from TAP import cutout
 
 SIZES = (32, 1024)
 DEFAULT_SIZE = 512
+MADE = (64, 128, 256, 512, 1024)    # the sizes made:  a SIZE between two of them gets the larger
+ROW_MOST = 64 * 1024 * 1024         # bytes of one row of an image that is sampled by rows
 THUMBNAIL_SIZE = 128
 PIECE = 16 * 1024 * 1024            # bytes of the image read at a time
 SAMPLE_OVER = 64 * 1024 * 1024     # a larger image is pictured from one row in each block
@@ -60,6 +62,7 @@ def request(pairs):
                 size = -1
             if not SIZES[0] <= size <= SIZES[1]:
                 raise cutout.CutoutError(f'SIZE is the longer side of the picture in pixels, {SIZES[0]} to {SIZES[1]}.')
+            size = next(made for made in MADE if made >= size)      # a few sizes are made and kept, not every one
         elif name == 'RESPONSEFORMAT':
             if value.split(';')[0].strip().lower() not in ('', 'png', 'image/png'):
                 raise cutout.CutoutError('A preview is a PNG picture (image/png).')
@@ -128,6 +131,8 @@ def render(read, hdu, size=DEFAULT_SIZE):
     px, py = -(-nx // k), -(-ny // k)
     total = np.zeros((py, px), dtype=np.float64)
     count = np.zeros((py, px), dtype=np.int64)
+    if nx * ny * step > SAMPLE_OVER and k > 1 and nx * step > ROW_MOST:
+        raise cutout.CutoutError('This image is too wide for a preview to be made of it.', 413)
     if nx * ny * step > SAMPLE_OVER and k > 1:
         return _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py)
     rows_at_once = max(k, (PIECE // (nx * step)) // k * k)
@@ -218,7 +223,7 @@ def keep(path, body):
     """Keep a preview, whole or not at all.  A preview that cannot be kept is only made again next time."""
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        other = f'{path}.{os.getpid()}'
+        other = f'{path}.{os.uname().nodename}.{os.getpid()}'       # tasks share the work area, and their process numbers
         with open(other, 'wb') as f:
             f.write(body)
         os.replace(other, path)

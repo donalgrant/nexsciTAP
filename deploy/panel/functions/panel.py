@@ -879,6 +879,41 @@ def is_query(r):
     return 'q' in r and (r.get('job') or r.get('path') == '/sync')
 
 
+# Requests for images, which are not queries:  where the path starts, and what the page calls them.
+IMAGE_REQUESTS = (('/data/', 'Files'), ('/soda/sync', 'Cutouts'), ('/preview/image', 'Previews'),
+                  ('/datalink/links', 'Links'))
+
+
+def image_requests(recs):
+    """
+    What was asked of the image endpoints:  for each kind, how many, how many
+    failed, the bytes sent, the bytes the service read to answer (from the
+    bucket or from another archive), and the median time;  and the latest
+    failures.  A search for images is a query and is counted with the queries.
+    """
+    kinds = {name: {'what': name, 'n': 0, 'failed': 0, 'bytes': 0, 'read': 0, 'ms': []} for _, name in IMAGE_REQUESTS}
+    failed = []
+    for r in recs:
+        path = r.get('path') or ''
+        name = next((n for start, n in IMAGE_REQUESTS if path.startswith(start)), None)
+        if not name:
+            continue
+        k = kinds[name]
+        k['n'] += 1
+        k['bytes'] += r.get('bytes') or 0
+        k['read'] += r.get('read') or 0
+        k['ms'].append(r.get('ms', 0))
+        if r.get('err'):
+            k['failed'] += 1
+            failed.append({'t': r.get('t'), 'ms': r.get('ms'), 'client': r.get('client'), 'path': path,
+                           'q': r.get('q'), 'err': r.get('err')})
+    for k in kinds.values():
+        times = sorted(k.pop('ms'))
+        k['medianMs'] = times[len(times) // 2] if times else None
+    return {'kinds': [kinds[name] for _, name in IMAGE_REQUESTS],
+            'failed': sorted(failed, key=lambda r: -(r['t'] or 0))[:15]}
+
+
 def view_activity(params):
     hours = max(1, min(int(params.get('hours', '24')), 168))
     recs = query_records(hours)
@@ -921,6 +956,7 @@ def view_activity(params):
         'failed': [brief(r) for r in sorted((r for r in queries if r.get('phase') == 'ERROR'),
                                             key=lambda r: -r['t'])[:15]],
         'recent': [brief(r) for r in sorted(queries, key=lambda r: -r['t'])[:25]],
+        'images': image_requests(recs),
     }
 
 

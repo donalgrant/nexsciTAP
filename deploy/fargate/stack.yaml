@@ -627,8 +627,10 @@ Resources:
                 // The service's own tasks, fetching a file of an image collection for
                 // the portal beside them.  A task writes its address to the store when
                 // it starts and every few minutes after;  an address not written lately
-                // is nobody's.  For /data/ only, and counted as the portal's.
-                if (event.request.uri.indexOf('/data/') === 0) {
+                // is nobody's.  For /data/ only, and counted as the portal's.  Only for a
+                // path of plain file names:  "/data/../firefly/..." starts with /data/ too,
+                // and the proxy would route it by where it ends up.
+                if (/^\/data\/[A-Za-z0-9_][A-Za-z0-9_.+\-\/]*$/.test(event.request.uri) && event.request.uri.indexOf('..') < 0) {
                     try {
                         var seen = await cf.kvs().get(event.viewer.ip.replace(/\./g, '-'));
                         if (Date.now() / 1000 - (+seen) < 900) {

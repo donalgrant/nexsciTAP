@@ -186,3 +186,25 @@ def test_search_by_footprint_is_tested_on_the_converted_table(tmp_path, monkeypa
     with pytest.raises(RuntimeError) as e:
         ingest_task.footprint_test(str(out))
     assert "differs from a measurement of every row" in str(e.value)
+
+
+def test_listed_files_of_one_name_in_two_folders_are_two_files():
+    urls = ['https://archive.example/data/survey/obs1/acis_img.fits.gz',
+            'https://archive.example/data/survey/obs2/acis_img.fits.gz',
+            'https://archive.example/data/survey/mosaic.fits']
+    names = [f['name'] for f in mit.UrlSource(urls).files()]
+    assert names == ['obs1/acis_img.fits.gz', 'obs2/acis_img.fits.gz', 'mosaic.fits']
+    assert [f['name'] for f in mit.UrlSource(urls[:1]).files()] == ['acis_img.fits.gz']
+    # two hosts share nothing below the host, and neither name climbs out of its own
+    two = [f['name'] for f in mit.UrlSource(['https://a.example/x/i.fits', 'https://b.example/x/i.fits']).files()]
+    assert len(set(two)) == 2 and all('..' not in n for n in two)
+
+
+@pytest.mark.parametrize('address', ['http://127.0.0.1:8080/firefly/a.fits', 'http://169.254.170.2/v2/a.fits', 'http://10.1.2.3/a.fits',
+                                     'https://user:pw@irsa.ipac.caltech.edu/a.fits', 'ftp://irsa.ipac.caltech.edu/a.fits'])
+def test_a_listed_address_inside_the_deployment_is_not_read(address, monkeypatch):
+    monkeypatch.delenv('IMAGE_HOSTS_PRIVATE', raising=False)
+    assert not mit.public_host(address)
+    source = mit.UrlSource([address])
+    with pytest.raises(mit.Problem):
+        source.read({'address': address, 'name': 'a.fits'}, 0, 99)

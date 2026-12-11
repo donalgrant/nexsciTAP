@@ -19,7 +19,7 @@ from _helpers import row_count_from_ipac
 from conftest import FIXTURES, STUBS, TESTS_DIR, _free_port
 
 
-def _serve(fixture_root: Path, name: str, web_extra: str = "", workdir: Path | None = None, args=(), environ=None):
+def _serve(fixture_root: Path, name: str, web_extra: str = "", workdir: Path | None = None, args=(), environ=None, dbms=None):
     """Start a fork server with its own configuration and (unless given one) work directory."""
     port = _free_port()
     workdir = workdir or fixture_root / f"{name}-workdir"
@@ -35,6 +35,9 @@ def _serve(fixture_root: Path, name: str, web_extra: str = "", workdir: Path | N
     if web_extra:
         assert "[WEB]" in text
         text = text.replace("[WEB]", "[WEB]\n" + web_extra, 1)
+
+    if dbms:                                    # another database in place of the template's
+        text = text[:text.index("[DBMS]")] + dbms
 
     conf = fixture_root / f"TAP-{name}.conf"
     conf.write_text(text)
@@ -794,21 +797,39 @@ def test_a_file_of_a_served_table_is_a_redirect_counted_against_the_volume(fixtu
     """/data/<table>/<path>:  302 to a signed address for a served table's file, 404 for anything else,
     its size counted against the client's volume for the day, and a refusal once the volume is spent."""
     pytest.importorskip("boto3")
-    s3 = _fake_s3({'hops'}, {'images/hops/t/a.fits': 600_000, 'images/hidden/t/a.fits': 10})
+    s3 = _fake_s3({'hops'}, {'images/hops/t/a.fits': 600_000, 'images/hidden/t/a.fits': 10, 'images/hops/earlier/a.fits': 10})
     environ = {'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
                'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2',
                'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
-    proc, base, workdir = _serve(fixture_root, "datafiles", web_extra="CLIENT_HEADER=X-Viewer-IP\nVOLUME_LIMIT=1MB\n", environ=environ)
+    # A file is handed out only if a served image table names it, so the service needs such a table.
+    duckdb = pytest.importorskip("duckdb")
+    there = fixture_root / "datafiles-catalog"
+    there.mkdir(exist_ok=True)
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE hops(obs_publisher_did VARCHAR, obs_collection VARCHAR, obs_id VARCHAR, dataproduct_type VARCHAR,
+                   calib_level BIGINT, access_url VARCHAR, access_format VARCHAR, ra DOUBLE, dec DOUBLE, s_ra DOUBLE, s_dec DOUBLE,
+                   s_fov DOUBLE, s_region VARCHAR, hdu BIGINT)""")
+    con.execute("INSERT INTO hops VALUES ('ivo://t/a#0', 'T', 'a', 'image', 2, 'https://127.0.0.1/data/hops/t/a.fits', 'image/fits', "
+                "150, 20, 150, 20, 0.5, 'POLYGON ICRS 150.2 19.8 150.2 20.2 149.8 20.2 149.8 19.8', 0)")
+    con.execute(f"COPY hops TO '{there}/hops.parquet' (FORMAT parquet)")
+    con.close()
+    subprocess.run([sys.executable, str(TESTS_DIR.parent / 'tools' / 'make_duckdb_catalog.py'), '--db', str(there / 'catalog.duckdb'),
+                    '--table', f'hops={there}/hops.parquet'], check=True, capture_output=True)
+    proc, base, workdir = _serve(fixture_root, "datafiles", web_extra="CLIENT_HEADER=X-Viewer-IP\nVOLUME_LIMIT=1MB\n", environ=environ,
+                                 dbms=f"[DBMS]\n    DBMS=duckdb\n    DB={there}/catalog.duckdb\n    ALLOWED_DIRECTORIES={there}/\n"
+                                      "[SPTIND]\n    MODE=HPX\n    LEVEL=14\n    XCOL=aiab_x\n    YCOL=aiab_y\n    ZCOL=aiab_z\n"
+                                      "    COLNAME=hpx14\n    ENCODING=BASE10\n")
     try:
         who = {'X-Viewer-IP': '10.1.2.3'}
         r = requests.get(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20)
         assert r.status_code == 302 and '/images/hops/t/a.fits?' in r.headers['Location']
-        assert 'X-Amz-Expires=60' in r.headers['Location'] and r.headers['Cache-Control'] == 'no-store'
+        assert 'X-Amz-Expires=15' in r.headers['Location'] and r.headers['Cache-Control'] == 'no-store'
         ranged = requests.get(base + "/data/hops/t/a.fits", headers=dict(who, Range='bytes=0-99'), allow_redirects=False, timeout=20)
         assert ranged.status_code == 302 and 'range' in ranged.headers['Location'].split('X-Amz-SignedHeaders=')[1].split('&')[0]
         head = requests.head(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20)
         assert head.status_code == 302
-        for missing in ("/data/hops/t/none.fits", "/data/hidden/t/a.fits", "/data/hops/../catalogs/x", "/data/hops"):
+        # ... and a file of an earlier ingest, which lies in the served table's folder and which no row names
+        for missing in ("/data/hops/t/none.fits", "/data/hidden/t/a.fits", "/data/hops/../catalogs/x", "/data/hops", "/data/hops/earlier/a.fits"):
             assert requests.get(base + missing, headers=who, allow_redirects=False, timeout=20).status_code == 404, missing
         assert requests.post(base + "/data/hops/t/a.fits", headers=who, timeout=20).status_code == 404
         # 600,000 and 100 bytes are counted;  the next whole file passes 1 MB, and the one after is refused

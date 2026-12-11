@@ -662,3 +662,18 @@ def test_a_rewrite_of_an_image_table_keeps_what_was_said_of_its_files(panel, mon
     assert panel.with_images('t', {'mode': 'describe'})['images'] == was['ingest']['images']
     assert 'checkFile' not in panel.with_images('t', {'mode': 'convert'})        # a new table is not that collection
     assert panel.check_file_of({'checkFile': {'url': 'u'}}) is None
+
+
+def test_image_requests_are_counted_by_kind_and_their_failures_listed(panel):
+    recs = [{'t': 1, 'ms': 900, 'client': 'a', 'path': '/soda/sync', 'q': 'ID=x&CIRCLE=1 2 3', 'bytes': 1000, 'read': 5000},
+            {'t': 2, 'ms': 100, 'client': 'a', 'path': '/soda/sync', 'q': 'ID=y', 'bytes': 0, 'err': 'No image has that ID.'},
+            {'t': 3, 'ms': 20, 'client': 'b', 'path': '/preview/image', 'q': 'ID=x', 'bytes': 300},
+            {'t': 4, 'ms': 5, 'client': 'b', 'path': '/data/t/20261211T000000Z/f.fits', 'bytes': 7},
+            {'t': 5, 'ms': 50, 'client': 'b', 'path': '/sync', 'q': 'select 1', 'phase': 'COMPLETED'}]
+    got = panel.image_requests(recs)
+    kinds = {k['what']: k for k in got['kinds']}
+    assert [k['what'] for k in got['kinds']] == ['Files', 'Cutouts', 'Previews', 'Links']
+    assert (kinds['Cutouts']['n'], kinds['Cutouts']['failed'], kinds['Cutouts']['bytes'], kinds['Cutouts']['read']) == (2, 1, 1000, 5000)
+    assert kinds['Cutouts']['medianMs'] == 900 and kinds['Links']['medianMs'] is None
+    assert kinds['Files']['n'] == 1 and kinds['Previews']['bytes'] == 300
+    assert [f['err'] for f in got['failed']] == ['No image has that ID.']

@@ -50,7 +50,13 @@ def test_the_check_lets_a_task_in_for_data_only_and_only_lately():
     counted as the portal's, and fifteen minutes is the limit.  (Its behavior was tried in CloudFront itself.)"""
     text = (ROOT / "deploy" / "fargate" / "stack.yaml").read_text()
     code = text[text.index("async function handler(event)"):text.index("  Distribution:")]
-    task = code[code.index("if (event.request.uri.indexOf('/data/') === 0)"):]
+    task = code[code.index("if (/^\\/data\\/"):]
+    # Only a path of plain file names:  "/data/../firefly/x" starts with /data/ and is routed elsewhere.
+    gate = re.search(r"if \((/\^.*?/)\.test\(event\.request\.uri\) && event\.request\.uri\.indexOf\('\.\.'\) < 0\)", task).group(1)
+    pattern = re.compile(gate[1:-1].replace('\\/', '/'))
+    assert pattern.match('/data/hops/20261211T000000Z/sub/a+b.fits.gz')
+    for bad in ('/data/%2e%2e/firefly/x', '/data/', '/data/.hidden', '/data/a b', '/datax/a', '/data/a?b', '/data/a\\b'):
+        assert not pattern.match(bad), bad
     assert "cf.kvs().get(event.viewer.ip.replace(/\\./g, '-'))" in task and "< 900" in task
     assert "value: '127.0.0.1'" in task and task.count("return event.request") == 1
     assert code.count("cf.kvs()") == 1                        # nowhere but under the /data/ test

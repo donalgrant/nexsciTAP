@@ -509,6 +509,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
             address, s_region, hdu = row
 
+            if cutout._BAD_IN_URL.search(address or ''):
+                return refuse('The image has no address this service can give.', 404)
             if region is None:                      # the whole image:  it has an address already
                 self.send_response(303)
                 self.send_header('Location', address)
@@ -518,10 +520,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             from TAP import footprint
             corners = footprint.corners_of(s_region)
+            read = None
             try:
                 if corners and not cutout.meets(region, corners):
                     raise cutout.Nothing()
-                read, _ = cutout.reader(address, self.own_hosts)
+                read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
+                self._out_of_time('/soda/sync', client, started, asked, read)
                 body, about = cutout.cut(read, int(hdu or 0), region, address)
             except cutout.Nothing:
                 self.send_response(204)             # SODA:  the region and the image have nothing in common
@@ -532,6 +536,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return refuse(str(e), e.status)
             except MemoryError:
                 return refuse('This cutout needs more memory than a request may have.  Ask for a smaller region.', 413)
+            finally:
+                # What the service read to answer counts as volume too, sent or not:  a strip one pixel
+                # wide reads its rows whole, and without this a client could have the service read
+                # without end from the archive that holds the images.
+                self._sent(client, getattr(read, 'count', 0))
 
             name = re.sub(r'[^A-Za-z0-9._-]', '_', address.rsplit('/', 1)[-1])[:80] or 'image.fits'
             name = re.sub(r'\.(fits|fit|fts)$', '', name, flags=re.I) + '_cutout.fits'
@@ -687,13 +696,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             path = preview.kept_path(self.workdir, ident, address, int(hdu or 0), size)
             body, note = preview.kept(path), {'q': asked}
             if body is None:
+                read = None
                 try:
-                    read, _ = cutout.reader(address, self.own_hosts)
+                    read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
+                    self._out_of_time('/preview/image', client, started, asked, read)
                     body, about = preview.render(read, int(hdu or 0), size)
                 except cutout.CutoutError as e:
                     return refuse(str(e), e.status)
                 except MemoryError:
                     return refuse('This preview needs more memory than a request may have.', 413)
+                finally:
+                    self._sent(client, getattr(read, 'count', 0))      # what was read counts as volume, as for a cutout
                 preview.keep(path, body)
                 note['read'] = about['read']
                 if about.get('sampled'):
@@ -715,6 +728,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log_query(self.command, '/preview/image', client, started, 0, None, False, sent=sent, note=note)
         finally:
             self._release()
+
+    def _table_served(self, table):
+        from TAP import datafiles
+        return datafiles.is_served(table, self.workdir)
+
+    def _out_of_time(self, path, client, started, asked, read):
+        """
+        From here on, the alarm that ends this request says so in the record
+        and counts what was read.  (Unhandled, it ended the process with no
+        line at all.)  The reader's own deadline comes first for an archive
+        that is slow;  this is for whatever else holds a request.
+        """
+        def ended(signum, frame):
+            try:
+                self._sent(client, getattr(read, 'count', 0))
+                log_query(self.command, path, client, started, 0, None, False, sent=0,
+                          note={'q': asked, 'err': 'The request ran out of time and was ended.'})
+            finally:
+                os._exit(1)
+        try:
+            signal.signal(signal.SIGALRM, ended)
+        except (ValueError, OSError):
+            pass
+
+    def _is_listed(self, rel):
+        """Is /data/<rel> on this service the access_url of an image of ivoa.obscore?"""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return False
+        addresses = [f'{scheme}://{host}/data/{rel}' for host in self.own_hosts for scheme in ('https', 'http')]
+        if not addresses:
+            return False
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa' AND view_name = 'obscore'")
+            if not cursor.fetchone()[0]:
+                return False
+            marks = ', '.join('?' for _ in addresses)
+            cursor.execute(f'SELECT count(*) FROM ivoa.obscore WHERE access_url IN ({marks})', addresses)
+            return bool(cursor.fetchone()[0])
+        finally:
+            conn.close()
 
     def _images(self, idents, columns):
         """{obs_publisher_did: row} of the images of ivoa.obscore with these IDs, each row these columns."""
@@ -773,7 +831,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         client = self._client()
         try:
             table, key = datafiles.key_of(rel)
-            size = datafiles.size_of(key) if datafiles.is_served(table, self.workdir) else None
+            # Only a file that a served image table names:  not an earlier ingest's, not one staged and
+            # unpublished, not one a removed table left behind (all of which lie under the same folder).
+            size = datafiles.size_of(key) if datafiles.is_served(table, self.workdir) and self._is_listed(rel) else None
         except ValueError:
             size = None
         except Exception as e:
@@ -796,7 +856,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             # Counted when the address is given out:  the bytes themselves go from the bucket.
-            self._sent(client, count)
+            # A small range counts as the least the count writes down, or a file could be had in pieces for nothing.
+            self._sent(client, max(count, _volume.SMALL))
             log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=count)
 
     def _static(self, rel, body=True):

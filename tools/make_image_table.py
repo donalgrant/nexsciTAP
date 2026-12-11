@@ -28,7 +28,9 @@ MAPPING.json may give, all optional:
      "constants": {"facility_name": "Herschel", ...},        a value for every row
      "bands": [{"match": "PACS70", "em_min": 6.0e-5, "em_max": 8.5e-5, "s_resolution": 5.6}, ...]}
 
-"match" is looked for in the file's name and in its filter keyword.
+"match" is looked for in the file's name (with its folders) and in its filter keyword;  the first
+entry that matches is used.  An entry may also give facility_name, instrument_name, filter and bunit,
+for a collection of several missions.
 """
 
 import argparse
@@ -39,6 +41,7 @@ import math
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 import warnings
 
@@ -113,6 +116,10 @@ COLUMNS = [   # name, unit, ucd, description
 ]
 REQUIRED = ('obs_publisher_did', 'obs_collection', 'obs_id', 'dataproduct_type', 'calib_level',
             'access_url', 'access_format', 's_ra', 's_dec', 's_fov', 's_region')
+# What an entry of a mapping's "bands" may set for the files it matches.  The wavelengths first, which no
+# header gives reliably;  and the telescope and instrument, for a collection of several missions whose
+# files do not all say (a mosaic made from many exposures often says neither).
+BAND_SETS = ('em_min', 'em_max', 's_resolution', 'em_res_power', 'facility_name', 'instrument_name', 'filter', 'bunit')
 FITS_NAME = re.compile(r'\.(fits|fit|fts)(\.gz|\.fz)?$', re.I)
 
 
@@ -148,23 +155,67 @@ class LocalSource:
         return (base.rstrip('/') + '/' + f['name']) if base else 'file://' + os.path.abspath(os.path.join(self.root, f['name']))
 
 
+_checked_hosts = {}
+
+
+def public_host(url):
+    """
+    Is the address at a host on the public Internet?  A list of addresses is
+    somebody's text, and this task runs inside the deployment:  it reads
+    nothing from an inside address (the same rule as the service's reader,
+    TAP/cutout.py).  IMAGE_HOSTS_PRIVATE=1 turns the test off, for the tests.
+    """
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+    if os.environ.get('IMAGE_HOSTS_PRIVATE') == '1':
+        return True
+    parts = urlsplit(url)
+    host = parts.hostname or ''
+    if parts.scheme not in ('http', 'https') or not host or parts.username is not None:
+        return False
+    if host not in _checked_hosts:
+        try:
+            found = [ipaddress.ip_address(i[4][0].split('%')[0]) for i in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
+            found = [getattr(ip, 'ipv4_mapped', None) or ip for ip in found]
+            _checked_hosts[host] = bool(found) and all(ip.is_global for ip in found)
+        except (OSError, ValueError):
+            _checked_hosts[host] = False
+    return _checked_hosts[host]
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_host(newurl):
+            raise urllib.error.HTTPError(newurl, code, 'redirected to an address that is not public', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class UrlSource:
     """Files that stay where they are:  a list of http or https addresses."""
 
     def __init__(self, urls):
         self.urls = urls
+        self.opener = urllib.request.build_opener(_CheckedRedirects)
 
     def files(self):
-        out = []
         for u in self.urls:
             if not re.match(r'https?://[^\s/]+/\S+$', u):
                 raise SystemExit(f'Not an http or https address of a file: {u[:200]}')
-            out.append({'name': u.rsplit('/', 1)[-1], 'size': None, 'etag': '', 'address': u})
-        return out
+        # A file's name is its address below the folder all the addresses share, so that two files of one
+        # name in two folders are two files (acis_img.fits.gz in each of a survey's observations).
+        folders = [u.rsplit('/', 1)[0].split('/') for u in self.urls]
+        shared = 0
+        while folders and all(len(f) > shared and f[shared] == folders[0][shared] for f in folders):
+            shared += 1
+        shared = max(shared, 2)                     # never into the scheme;  two hosts keep their host names
+        return [{'name': '/'.join(u.split('/')[shared:]), 'size': None, 'etag': '', 'address': u} for u in self.urls]
 
     def read(self, f, a, b):
         r = urllib.request.Request(f['address'], headers={'Range': f'bytes={a}-{b}', 'User-Agent': 'aiab-image-ingest'})
-        with urllib.request.urlopen(r, timeout=120) as h:
+        if not public_host(f['address']):
+            raise Problem('fits', 'Its address is not one on the public Internet, and is not read.')
+        with self.opener.open(r, timeout=120) as h:
             total = h.headers.get('Content-Range', '').rsplit('/', 1)[-1]
             if total.isdigit():
                 f['size'] = int(total)
@@ -413,7 +464,7 @@ def rows_of(source, f, settings):
         if t1 is None and t0 is not None:
             t1 = t0 + (exptime or 0) / 86400
         filt = _first(kw['filter'], h, primary)
-        stem = re.sub(FITS_NAME, '', os.path.basename(f['name']))
+        stem = re.sub(FITS_NAME, '', f['name'])       # with its folders, which tell like-named files apart
         row = {
             'obs_collection': settings['collection'], 'obs_id': str(_first(kw['obs_id'], primary, h) or stem),
             'dataproduct_type': 'image', 'calib_level': settings['calib_level'],
@@ -434,7 +485,7 @@ def rows_of(source, f, settings):
         where = (f['name'] + ' ' + str(filt or '')).lower()
         for band in settings['bands']:
             if str(band.get('match', '')).lower() in where:
-                for k in ('em_min', 'em_max', 's_resolution', 'em_res_power'):
+                for k in BAND_SETS:
                     if band.get(k) is not None:
                         row[k] = band[k]
                 break

@@ -143,7 +143,7 @@ def test_previews_through_the_service(service):  # noqa: F811
     assert r.status_code == 404 and 'has that ID' in r.text
     assert ask(ID='ivo://t/a#0', SIZE='9').status_code == 400 and ask().status_code == 400
     r = ask(ID='ivo://t/gone#0')
-    assert r.status_code == 502 and 'answered 404' in r.text
+    assert r.status_code == 502 and 'did not give the file' in r.text
     assert requests.get(base + '/preview/other', timeout=30).status_code == 404
 
 

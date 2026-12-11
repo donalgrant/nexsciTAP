@@ -45,12 +45,13 @@ def test_a_path_names_its_table_and_key():
         ('hops_obscore', 'hops_obscore/20261210T235730Z/PACS/Group_015_HPF_PACS70.fits')
 
 
-def test_only_a_served_table_has_files_and_the_answer_is_kept_a_minute(env):
+def test_only_a_served_table_has_files_and_a_yes_is_kept_a_minute(env):
     s3 = FakeS3(catalogs={'catalogs/hops/'})
     assert datafiles.is_served('hops', str(env), s3) is True
     assert datafiles.is_served('hidden_one', str(env), s3) is False
     assert datafiles.is_served('hops', str(env), s3) is True and datafiles.is_served('hidden_one', str(env), s3) is False
-    assert len(s3.calls) == 2                                   # the second pair came from the note
+    assert len(s3.calls) == 3                                   # the second yes came from the note;  a no is not kept,
+    assert not (env / 'TAP' / '.served' / 'hidden_one').exists()   # or anyone could fill the work area with names
 
 
 def test_the_size_of_a_file_and_of_one_that_is_not_there(env):
@@ -70,7 +71,7 @@ def test_a_range_is_counted_as_its_bytes_and_anything_else_as_the_whole_file(hea
 def test_the_address_is_for_one_method_one_range_and_a_minute(env):
     s3 = FakeS3()
     assert datafiles.signed('hops/t/a.fits', 'GET', 'bytes=0-99', s3) == \
-        'https://bucket.example/images/hops/t/a.fits?op=get_object&range=bytes=0-99&for=60'
+        'https://bucket.example/images/hops/t/a.fits?op=get_object&range=bytes=0-99&for=15'
     assert 'op=head_object&range=&' in datafiles.signed('hops/t/a.fits', 'HEAD', 'bytes=0-99', s3)
 
 
@@ -82,7 +83,7 @@ def test_a_real_signature_carries_the_range(env, monkeypatch):
     monkeypatch.setenv('AWS_DEFAULT_REGION', 'us-west-2')
     monkeypatch.setattr(datafiles, '_client', None)
     url = datafiles.signed('hops/t/a.fits', 'GET', 'bytes=0-99')
-    assert 'X-Amz-SignedHeaders=host%3Brange' in url and 'X-Amz-Expires=60' in url and '/images/hops/t/a.fits?' in url
+    assert 'X-Amz-SignedHeaders=host%3Brange' in url and 'X-Amz-Expires=15' in url and '/images/hops/t/a.fits?' in url
     assert 'range' not in datafiles.signed('hops/t/a.fits', 'GET').split('X-Amz-SignedHeaders=')[1].split('&')[0]
     monkeypatch.setattr(datafiles, '_client', None)
 

@@ -107,6 +107,15 @@ const TABS = ['Status', 'Activity', 'Load', 'Datasets', 'Cost', 'Components', 'W
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const num = (v) => v == null ? '' : Number(v).toLocaleString('en-US');
+const imagesCard = (im) => {
+  if (!im || !im.kinds.some((k) => k.n)) return '';
+  let h = '<div class="card gap"><h2>Images</h2><div class="scroll"><table><tr><th>Asked for</th><th class="num">Requests</th><th class="num">Failed</th><th class="num">Sent</th><th class="num">Read to answer</th><th class="num">Median time</th></tr>' +
+    im.kinds.map((k) => `<tr><td>${esc(k.what)}</td><td class="num">${num(k.n)}</td><td class="num">${num(k.failed)}</td><td class="num">${k.what === 'Files' ? 'by the bucket' : bytes(k.bytes)}</td><td class="num">${k.read ? bytes(k.read) : ''}</td><td class="num">${k.medianMs == null ? '' : ms(k.medianMs)}</td></tr>`).join('') +
+    '</table></div><p class="note">Requests that are not queries.  A file is handed out by a redirect to the bucket, which sends it;  its size counts toward the client\'s volume.  "Read to answer" is what the service itself read, from the bucket or from the archive that holds the image, to make a cutout or a preview;  a preview already made is not read again.  A search for images is a query, counted above.</p>';
+  if (im.failed.length) h += '<h3>Latest that failed</h3><div class="scroll"><table><tr><th>When</th><th>Client</th><th>Asked</th><th>Answer</th></tr>' +
+    im.failed.map((r) => `<tr><td class="note" style="white-space:nowrap">${when(r.t)}</td><td class="mono">${esc(r.client)}</td><td class="mono q">${esc(r.path)} ${esc(r.q || '')}</td><td>${esc(r.err)}</td></tr>`).join('') + '</table></div>';
+  return h + '</div>';
+};
 const bytes = (b) => { if (b == null) return ''; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } return (b >= 100 || i === 0 ? b.toFixed(0) : b.toFixed(1)) + ' ' + u[i]; };
 const money = (v) => v == null ? '' : '$' + Number(v).toFixed(2);
 const ms = (v) => v == null ? '' : v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + ' s' : v + ' ms';
@@ -330,6 +339,7 @@ const VIEW = {
     h += '<div class="card gap"><h2>Clients</h2><div class="scroll"><table><tr><th>Client</th><th class="num">Requests</th><th class="num">Queries</th><th class="num">Failed</th><th class="num">Rows returned</th><th class="num">Query time</th></tr>' +
       a.clients.map((c) => `<tr><td class="mono">${esc(c.client)}</td><td class="num">${num(c.requests)}</td><td class="num">${num(c.queries)}</td><td class="num">${num(c.failed)}</td><td class="num">${num(c.rows)}</td><td class="num">${ms(c.ms)}</td></tr>`).join('') +
       '</table></div><p class="note">"panel" is this panel\'s canary.  127.0.0.1 is Firefly, on behalf of all of its users.</p></div>';
+    h += imagesCard(a.images);
     h += queryCard('Failed queries', a.failed, true) + queryCard('Slowest queries', a.slow) + queryCard('Most recent queries', a.recent);
     return h;
   },

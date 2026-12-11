@@ -256,6 +256,7 @@ def service(tmp_path_factory):
     ENCODING=BASE10
 """)
     env = os.environ.copy()
+    env['FETCH_PRIVATE_FOR_TESTS'] = '1'               # the archive of these tests is a server on this machine
     env['PYTHONPATH'] = os.pathsep.join([str(TESTS_DIR.parent), str(STUBS)] + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else []))
     log = open(tmp / 'server.log', 'w')
     proc = subprocess.Popen([sys.executable, '-m', 'TAP.forkserver', '--conf', str(conf), '--port', str(port)], env=env, cwd=str(tmp),
@@ -308,7 +309,7 @@ def test_what_the_service_answers_when_there_is_no_cutout(service):
     r = ask(ID='ivo://t/a#0')                                                               # the whole image:  where it is
     assert r.status_code == 303 and r.headers['Location'].endswith('/a.fits')
     r = ask(ID='ivo://t/gone#0', CIRCLE='150 20 0.01')                                      # the archive has no such file
-    assert r.status_code == 502 and 'answered 404' in r.text
+    assert r.status_code == 502 and 'did not give the file' in r.text
     r = ask(ID='ivo://t/whole#0', CIRCLE='150 20 0.01')                                     # an archive that gives no parts of a file
     assert r.status_code == 502 and 'does not give parts' in r.text
     assert requests.delete(base + '/soda/sync', timeout=30).status_code == 404
@@ -323,7 +324,8 @@ def test_cutouts_count_against_the_days_volume(service):
         if r.status_code != 200:
             break
         sent += len(r.content)
-    assert r.status_code == 429 and 'at most 1 MB in a day' in r.text and 1_000_000 <= sent < 1_600_000
+    # What the service read to make each cutout counts as well as what it sent, so the megabyte is spent sooner.
+    assert r.status_code == 429 and 'at most 1 MB in a day' in r.text and 0 < sent < 1_000_000
     assert requests.get(base + '/soda/sync', params={'ID': 'ivo://t/a#0', 'CIRCLE': '150 20 0.01'}, timeout=30).status_code == 200   # another client
 
 
@@ -332,3 +334,119 @@ def test_capabilities_name_the_cutout_endpoint(service):
     text = requests.get(base + '/soda/capabilities', timeout=30).text
     assert 'standardID="ivo://ivoa.net/std/SODA#sync-1.0"' in text and '/soda/sync</accessURL>' in text
     assert 'available>true' in requests.get(base + '/soda/availability', timeout=30).text
+
+
+# ---------------------------------------------------------------- what is read from elsewhere (security review, 11 December 2026)
+
+@pytest.mark.parametrize('address', ['http://127.0.0.1:8081/TAP/sync?QUERY=x', 'http://169.254.170.2/v2/metadata', 'http://10.0.0.5/a.fits',
+                                     'http://[::1]/a.fits', 'http://localhost/a.fits', 'https://user:pw@irsa.ipac.caltech.edu/a.fits'])
+def test_an_inside_address_is_never_read(address, monkeypatch):
+    monkeypatch.delenv('FETCH_PRIVATE_FOR_TESTS', raising=False)
+    read, ours = cutout.reader(address)
+    with pytest.raises(cutout.CutoutError):
+        read(0, 99)
+
+
+@pytest.mark.parametrize('address', ['https://a.example/x.fits\r\nSet-Cookie: a=b', 'https://a.example/x y.fits', 'https://a.example/x\\y'])
+def test_an_address_with_white_space_or_control_characters_is_refused(address):
+    with pytest.raises(cutout.CutoutError):
+        cutout.reader(address)
+
+
+class _Archive(http.server.BaseHTTPRequestHandler):
+    """An archive that misbehaves as told:  mode is 'redirect' (to an inside address), 'whole' (200 for a range),
+    'other' (a part that is not the one asked for), or 'slow' (a byte at a time)."""
+    mode = ''
+    seen: list = []
+
+    def do_GET(self):
+        type(self).seen.append((self.path, self.headers.get('Range')))
+        if self.path == '/inside':
+            body = b'{"secret": "of the inside"}' * 10
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes 0-{len(body) - 1}/{len(body)}')
+        elif self.mode == 'redirect':
+            self.send_response(302)
+            self.send_header('Location', 'http://127.0.0.1:%d/inside' % self.server.server_address[1])
+            body = b''
+        elif self.mode == 'whole':
+            body = b'x' * 500
+            self.send_response(200)
+        elif self.mode == 'other':
+            body = b'y' * 100
+            self.send_response(206)
+            self.send_header('Content-Range', 'bytes 0-99/500')
+        else:
+            self.send_response(206)
+            self.send_header('Content-Range', 'bytes 100-199/500')
+            self.send_header('Content-Length', '100')
+            self.end_headers()
+            for _ in range(100):
+                self.wfile.write(b'z')
+                self.wfile.flush()
+                time.sleep(0.2)
+            return
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def archive(monkeypatch):
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Archive)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _Archive.seen = []
+    yield f'http://localhost:{server.server_address[1]}'
+    server.shutdown()
+
+
+def test_a_redirect_to_an_inside_address_is_not_followed(archive, monkeypatch):
+    # The archive itself is let in (as a public one would be), and what it redirects to is checked again.
+    from TAP import tapupload
+    real = tapupload._public_addresses
+    monkeypatch.setattr(tapupload, '_public_addresses', lambda host, port: ['127.0.0.1'] if host == 'localhost' else real(host, port))
+    monkeypatch.delenv('FETCH_PRIVATE_FOR_TESTS', raising=False)
+    _Archive.mode = 'redirect'
+    read, _ = cutout.reader(archive + '/image.fits')
+    with pytest.raises(cutout.CutoutError) as e:
+        read(100, 199)
+    assert 'not a public one' in str(e.value) and not any(path == '/inside' for path, _ in _Archive.seen)
+
+
+@pytest.mark.parametrize('mode', ['whole', 'other'])
+def test_only_the_part_asked_for_is_taken(mode, archive, monkeypatch):
+    monkeypatch.setenv('FETCH_PRIVATE_FOR_TESTS', '1')
+    _Archive.mode = mode
+    read, _ = cutout.reader(archive + '/image.fits')
+    with pytest.raises(cutout.CutoutError):
+        read(0 if mode == 'whole' else 100, 199)
+
+
+def test_a_slow_archive_is_given_up_on_at_the_deadline(archive, monkeypatch):
+    monkeypatch.setenv('FETCH_PRIVATE_FOR_TESTS', '1')
+    _Archive.mode = 'slow'
+    read, _ = cutout.reader(archive + '/image.fits', deadline=time.monotonic() + 1.0)
+    began = time.monotonic()
+    with pytest.raises(cutout.CutoutError) as e:
+        read(100, 199)
+    assert e.value.status == 504 and time.monotonic() - began < 5
+
+
+@pytest.mark.parametrize('card', ['NAXIS1  =                -5760', 'PCOUNT  =                -2880', 'GCOUNT  =                   -1'])
+def test_a_size_below_zero_is_no_fits_file(card):
+    from astropy.io import fits
+    h = fits.Header.fromstring('SIMPLE  =                    T' + ' ' * 50 + 'BITPIX  =                    8' + ' ' * 50
+                               + 'NAXIS   =                    1' + ' ' * 50 + 'NAXIS1  =                 2880' + ' ' * 50)
+    h[card.split('=')[0].strip()] = int(card.split('=')[1])
+    with pytest.raises(ValueError):
+        cutout._data_bytes(h)
+
+
+def test_the_deployment_never_sets_the_tests_switch():
+    root = Path(__file__).resolve().parent.parent
+    for path in list((root / 'deploy').rglob('*')) + list((root / 'tools').rglob('*')):
+        if path.is_file() and path.suffix in ('.yaml', '.yml', '.sh', '.py', '.template', '.json', ''):
+            assert 'FETCH_PRIVATE_FOR_TESTS' not in path.read_text(errors='replace'), path

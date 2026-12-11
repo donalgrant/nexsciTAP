@@ -20,7 +20,9 @@ import os
 import re
 import time
 
-EXPIRES = 60                        # seconds a signed address is good for
+EXPIRES = 15                        # seconds a signed address is good for:  long enough to follow a redirect, and
+                                    # short, because the bucket sends the file to whoever holds the address, as often
+                                    # as asked, and only the first sending is counted
 SERVED_FOR = 60                     # seconds an answer to "is this table served?" is kept
 _PATH = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.\-]*(/[A-Za-z0-9_][A-Za-z0-9_.+\-]*)+')
 _TABLE = re.compile(r'[a-z_][a-z0-9_]{0,62}')
@@ -72,10 +74,12 @@ def is_served(table, workdir, s3=None, catalogs=None):
         pass
     prefix = (m.group(2) + '/' if m.group(2) else '') + table + '/'
     found = bool((s3 or client()).list_objects_v2(Bucket=m.group(1), Prefix=prefix, MaxKeys=1).get('Contents'))
+    if not found:
+        return False                                    # not remembered:  anyone can ask after any name
     try:
         os.makedirs(os.path.dirname(note), exist_ok=True)
         with open(note + f'.{os.getpid()}', 'w') as f:
-            f.write('1' if found else '0')
+            f.write('1')
         os.replace(note + f'.{os.getpid()}', note)
     except OSError:
         pass

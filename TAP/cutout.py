@@ -24,8 +24,7 @@ Not for a tile-compressed or gzipped image, which cannot be read in part.
 import math
 import os
 import re
-import urllib.error
-import urllib.request
+import time
 import warnings
 from urllib.parse import unquote, urlsplit
 
@@ -170,63 +169,205 @@ def outline(region, steps=48):
 
 # ---------------------------------------------------------------------------------------- reading a file
 
-def _opener():
-    # HTTP and HTTPS and nothing else, redirects included.
-    opener = urllib.request.OpenerDirector()
-    for handler in (urllib.request.HTTPHandler, urllib.request.HTTPSHandler, urllib.request.HTTPRedirectHandler,
-                    urllib.request.HTTPDefaultErrorHandler, urllib.request.HTTPErrorProcessor):
-        opener.add_handler(handler())
-    return opener
+# A file at another archive is read with the guards an upload by URL has (TAP/tapupload.py), because
+# the address comes from a table and the answers from a server that is not ours:
+#   - http or https, no user:password@, no white space or control characters;
+#   - the host is resolved once, every address must be publicly routable, and the connection is made
+#     to that address, so neither a name that resolves inside nor a second DNS answer gets in;
+#   - a redirect is followed by hand, its target checked the same way, at most REDIRECTS times;
+#   - a part of a file is taken only from an answer that says it is that part (206 and Content-Range);
+#   - every read of one request shares one deadline and one count of bytes.
+
+REDIRECTS = 3
+_BAD_IN_URL = re.compile(r'[\x00-\x20\x7f\\]')
 
 
-def reader(access_url, own_hosts=(), s3=None):
+def seconds():
+    """Seconds one request may spend reading from elsewhere (FETCH_SECONDS;  default 300)."""
+    try:
+        return max(5.0, float(os.environ.get('FETCH_SECONDS', '') or 300))
+    except ValueError:
+        return 300.0
+
+
+def _target(url):
+    """(scheme, host, port, path and query, checked address) of an address this service may read, or CutoutError."""
+    from TAP import tapupload
+    if _BAD_IN_URL.search(url or ''):
+        raise CutoutError('The image has no address this service can read.', 404)
+    parts = urlsplit(url)
+    scheme = (parts.scheme or '').lower()
+    try:
+        host, port = parts.hostname, parts.port or (443 if scheme == 'https' else 80)
+    except ValueError:
+        host = None
+    if scheme not in ('http', 'https') or not host or parts.username is not None or parts.password is not None:
+        raise CutoutError('The image has no address this service can read.', 404)
+    try:
+        if os.environ.get('FETCH_PRIVATE_FOR_TESTS') == '1':     # the tests' archive is on this machine;  never set in a deployment
+            import socket
+            address = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
+        else:
+            address = tapupload._public_addresses(host, port)[0]
+    except OSError:
+        raise CutoutError('The archive that holds this image did not answer.', 502)
+    except tapupload.UploadError as e:
+        if 'resolve' in str(e):
+            raise CutoutError('The archive that holds this image did not answer.', 502)
+        raise CutoutError('The image is at an address this service does not read from (not a public one).', 502)
+    return scheme, host, port, (parts.path or '/') + ('?' + parts.query if parts.query else ''), address
+
+
+class _Remote:
+    """Parts of one file at another archive.  One connection for each thread that reads, kept between reads."""
+
+    def __init__(self, url, deadline=None):
+        import threading
+        self.url = url
+        self.deadline = deadline if deadline is not None else time.monotonic() + seconds()
+        self.count = 0
+        self._local = threading.local()
+
+    def _left(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise CutoutError('The archive that holds this image was too slow to answer.', 504)
+        return left
+
+    def _connect(self, scheme, host, port, address):
+        import http.client
+        import socket
+        import ssl
+        wait = min(TIMEOUT, self._left())
+        sock = socket.create_connection((address, port), timeout=wait)
+        if scheme == 'https':
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            conn = http.client.HTTPSConnection(host, port, timeout=wait)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=wait)
+        conn.sock = sock
+        return conn
+
+    def _drop(self):
+        conn = getattr(self._local, 'conn', None)
+        self._local.conn = self._local.key = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _ask(self, url, first, last):
+        """The answer to a request for bytes first to last of url, on this thread's connection if it has one there."""
+        scheme, host, port, path, address = _target(url)
+        key = (scheme, host, port)
+        for fresh in (False, True):
+            if fresh or getattr(self._local, 'key', None) != key:
+                self._drop()
+                self._local.conn, self._local.key = self._connect(scheme, host, port, address), key
+            try:
+                self._local.conn.sock.settimeout(min(TIMEOUT, self._left()))
+                self._local.conn.request('GET', path, headers={'Range': f'bytes={first}-{last}', 'Accept': '*/*',
+                                                               'User-Agent': 'archive-in-a-box-cutout'})
+                return self._local.conn.getresponse()
+            except CutoutError:
+                raise
+            except Exception:
+                if fresh:                           # a kept connection the other end has closed is tried once more
+                    raise
+        raise CutoutError('The archive that holds this image did not answer.', 502)
+
+    def __call__(self, first, last):
+        from urllib.parse import urljoin
+        if first < 0 or last < first:
+            raise CutoutError('The image file is not as its table describes it.', 502)
+        want = last - first + 1
+        url = self.url
+        try:
+            for _ in range(REDIRECTS + 1):
+                answer = self._ask(url, first, last)
+                if answer.status in (301, 302, 303, 307, 308):
+                    where = answer.getheader('Location')
+                    answer.read(65536)
+                    self._drop()
+                    if not where:
+                        raise CutoutError('The archive that holds this image did not answer.', 502)
+                    url = urljoin(url, where)
+                    continue
+                if answer.status == 416:
+                    self._drop()
+                    return b''
+                if answer.status != 206:
+                    self._drop()
+                    if answer.status == 200:
+                        raise CutoutError('The archive that holds this image does not give parts of a file, '
+                                          'so neither a cutout nor a preview can be made of it.', 502)
+                    raise CutoutError('The archive that holds this image did not give the file.', 502)
+                m = re.match(r'bytes (\d+)-(\d+)/', answer.getheader('Content-Range') or '')
+                if not m or int(m.group(1)) != first or int(m.group(2)) > last:
+                    self._drop()
+                    raise CutoutError('The archive that holds this image did not give the part asked for.', 502)
+                there = int(m.group(2)) - first + 1
+                parts, got = [], 0
+                while got < there:
+                    self._left()                    # one deadline for the whole request, however the bytes dribble in
+                    piece = answer.read1(min(1024 * 1024, there - got))
+                    if not piece:
+                        break
+                    parts.append(piece)
+                    got += len(piece)
+                if got < there or answer.will_close:
+                    self._drop()                    # short, or the other end is closing:  the connection is not reused
+                self.count += got
+                return b''.join(parts)[:want]
+            raise CutoutError('The archive that holds this image redirects too many times.', 502)
+        except CutoutError:
+            raise
+        except Exception:
+            self._drop()
+            raise CutoutError('The archive that holds this image did not answer.', 502)
+
+
+def reader(access_url, own_hosts=(), s3=None, served=None, deadline=None):
     """
     read(first, last) -> bytes for the file at access_url, and whether it is one of ours.
     A file of this service (its address is /data/... on one of own_hosts) is
-    read from the bucket;  any other from its address.
+    read from the bucket, if served(table) says its table is served (None:
+    not asked);  any other from its address, as _Remote reads.  read.count
+    is the bytes read so far.
     """
+    if _BAD_IN_URL.search(access_url or ''):
+        raise CutoutError('The image has no address this service can read.', 404)
     parts = urlsplit(access_url)
     if parts.scheme not in ('http', 'https') or not parts.netloc:
         raise CutoutError('The image has no address this service can read.', 404)
 
     if parts.path.startswith('/data/') and parts.hostname in own_hosts and datafiles.configured():
         try:
-            _, key = datafiles.key_of(unquote(parts.path[len('/data/'):]))
+            table, key = datafiles.key_of(unquote(parts.path[len('/data/'):]))
         except ValueError:
+            raise CutoutError('The image has no address this service can read.', 404)
+        if served is not None and not served(table):
             raise CutoutError('The image has no address this service can read.', 404)
         bucket, prefix = datafiles.configured()
         client = s3 or datafiles.client()
 
         def read(first, last):
+            if first < 0 or last < first:
+                raise CutoutError('The image file is not as its table describes it.', 502)
             try:
-                return client.get_object(Bucket=bucket, Key=prefix + key, Range=f'bytes={first}-{last}')['Body'].read()
+                got = client.get_object(Bucket=bucket, Key=prefix + key, Range=f'bytes={first}-{last}')['Body'].read()
             except Exception as e:
                 code = getattr(e, 'response', {}).get('Error', {}).get('Code', '')
                 if code == 'InvalidRange':
                     return b''
                 raise CutoutError('The image file could not be read.', 502 if code not in ('NoSuchKey', '404') else 404)
+            read.count += len(got)
+            return got
+        read.count = 0
         return read, True
 
-    opener = _opener()
-
-    def read(first, last):
-        ask = urllib.request.Request(access_url, headers={'Range': f'bytes={first}-{last}', 'User-Agent': 'archive-in-a-box-cutout'})
-        try:
-            with opener.open(ask, timeout=TIMEOUT) as answer:
-                if answer.status == 200 and first > 0:
-                    raise CutoutError('The archive that holds this image does not give parts of a file, so no cutout can be made of it.', 502)
-                want = last - first + 1
-                got = answer.read(want + 1)
-                return got[:want]
-        except urllib.error.HTTPError as e:
-            if e.code == 416:
-                return b''
-            raise CutoutError(f'The archive that holds this image answered {e.code}.', 502)
-        except CutoutError:
-            raise
-        except Exception:
-            raise CutoutError('The archive that holds this image did not answer.', 502)
-    return read, False
+    return _Remote(access_url, deadline), False
 
 
 def _header_at(read, offset):
@@ -249,13 +390,18 @@ def _header_at(read, offset):
 
 
 def _data_bytes(h):
+    """Bytes of data after this header, in whole blocks.  A size below zero is no FITS file's (ValueError)."""
     naxis = int(h.get('NAXIS', 0))
+    sizes = [int(h[f'NAXIS{i}']) for i in range(1, naxis + 1)]
+    bitpix, gcount, pcount = int(h.get('BITPIX', 8)), int(h.get('GCOUNT', 1)), int(h.get('PCOUNT', 0))
+    if not 0 <= naxis <= 999 or min(sizes + [gcount, pcount]) < 0:
+        raise ValueError('a size below zero')
     n = 0
     if naxis:
         n = 1
-        for i in range(1, naxis + 1):
-            n *= int(h[f'NAXIS{i}'])
-    n = abs(int(h.get('BITPIX', 8))) // 8 * int(h.get('GCOUNT', 1)) * (int(h.get('PCOUNT', 0)) + n)
+        for size in sizes:
+            n *= size
+    n = abs(bitpix) // 8 * gcount * (pcount + n)
     return -(-n // BLOCK) * BLOCK
 
 
@@ -370,12 +516,18 @@ def cut(read, hdu, region, source=''):
             raise CutoutError('This image is stored compressed, and a cutout cannot be made of it.  Fetch the file by its access_url.')
         naxis, bitpix = int(h['NAXIS']), int(h['BITPIX'])
         dims = [int(h[f'NAXIS{i}']) for i in range(1, naxis + 1)]
-        if naxis < 2 or any(d != 1 for d in dims[2:]) or bitpix not in (8, 16, 32, 64, -32, -64):
+        if naxis < 2 or any(d != 1 for d in dims[2:]) or bitpix not in (8, 16, 32, 64, -32, -64) or min(dims[:2]) < 1:
             raise CutoutError('A cutout is made of a two-dimensional image, and this is not one.')
     except (KeyError, ValueError, TypeError):
         raise CutoutError('The image file is not as its table describes it.', 502)
     nx, ny = dims[0], dims[1]
     x0, x1, y0, y1 = (0, nx - 1, 0, ny - 1) if region is None else box(h, region)
+    try:
+        head = header_for(h, x0, x1, y0, y1, source)
+    except CutoutError:
+        raise
+    except Exception:                               # a header value that is not what its keyword promises
+        raise CutoutError('The image file\'s header could not be used.', 502)
 
     step = abs(bitpix) // 8
     rows = y1 - y0 + 1
@@ -387,9 +539,10 @@ def cut(read, hdu, region, source=''):
     got = read(first, first + want - 1)
     if len(got) != want:
         raise CutoutError('The image file is shorter than its header says.', 502)
-    pixels = np.frombuffer(got, dtype=np.dtype(f'V{step}')).reshape(rows, nx)[:, x0:x1 + 1].tobytes()
-    out = header_for(h, x0, x1, y0, y1, source) + pixels
-    out += b'\0' * (-len(out) % BLOCK)
+    # The fewest copies:  a cutout near the size limit is otherwise held four times over.
+    if x0 > 0 or x1 < nx - 1:
+        got = np.frombuffer(got, dtype=np.dtype(f'V{step}')).reshape(rows, nx)[:, x0:x1 + 1].tobytes()
+    out = b''.join((head, got, b'\0' * (-(len(head) + len(got)) % BLOCK)))
     return out, {'box': (x0, x1, y0, y1), 'read': want}
 
 
