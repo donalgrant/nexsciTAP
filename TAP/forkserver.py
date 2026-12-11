@@ -535,11 +535,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Disposition', f'attachment; filename="{name}"')
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
+            # In pieces, so that the time allowed is for each piece and not for the whole:  a large cutout
+            # to a slow reader takes minutes (seen 10 December 2026:  207 MB cut off after two).
             self.connection.settimeout(120)
-            self.wfile.write(body)
-            self._sent(client, len(body))
-            log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=len(body),
-                      note={'q': asked, 'read': about['read']})
+            sent, view = 0, memoryview(body)
+            try:
+                for i in range(0, len(body), 1 << 20):
+                    self.wfile.write(view[i:i + (1 << 20)])
+                    sent = min(i + (1 << 20), len(body))
+            except OSError:
+                self.close_connection = True        # the reader went away, or stopped reading
+            finally:
+                # What went out is counted, whether or not all of it did.
+                self._sent(client, sent)
+                note = {'q': asked, 'read': about['read']}
+                if sent < len(body):
+                    note['err'] = f'The reader took {sent} of {len(body)} bytes.'
+                log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=sent, note=note)
         finally:
             self._release()
 
