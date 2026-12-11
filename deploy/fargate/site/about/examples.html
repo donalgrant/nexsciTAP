@@ -113,6 +113,12 @@ from astropy.io import fits
 hdus = fits.open(images[0].access_url)</pre>
 <pre>curl -s "https://aiab.ipac.caltech.edu/sia/query?POS=CIRCLE+85.4+-2.3+0.1&amp;INSTRUMENT=PACS"</pre>
     <p>The image protocol takes <code>POS</code> as <code>CIRCLE longitude latitude radius</code>, <code>RANGE longitude1 longitude2 latitude1 latitude2</code> or a convex <code>POLYGON longitude1 latitude1 longitude2 latitude2 ...</code> (degrees), <code>BAND</code> (meters), <code>TIME</code> (MJD), <code>COLLECTION</code>, <code>INSTRUMENT</code>, <code>FACILITY</code>, <code>TARGET</code>, <code>CALIB</code>, <code>FOV</code>, <code>EXPTIME</code>, <code>ID</code> and <code>MAXREC</code>, and answers with a VOTable.  In ADQL a polygon is <code>INTERSECTS(POLYGON('ICRS', 85.3, -2.4, 85.5, -2.4, 85.5, -2.2, 85.3, -2.2), s_region) = 1</code>.</p>
+    <p>A cutout is a piece of one image:  the smallest rectangle of its pixels that holds a region, as a FITS file with the original's header and pixel values.  It is asked for by the image's <code>obs_publisher_did</code>, with <code>CIRCLE</code>, <code>POLYGON</code> or <code>POS</code> (the IVOA SODA protocol).  Only the part of the file that is needed is read, so a cutout of a large mosaic takes seconds.</p>
+<pre>import io, requests
+image = images[0]
+cut = requests.get("https://aiab.ipac.caltech.edu/soda/sync",
+                   params={"ID": image.obs_publisher_did, "CIRCLE": "85.4 -2.3 0.02"})
+hdus = fits.open(io.BytesIO(cut.content))        <span class="c"># status 204 and no content:  the region is not on this image</span></pre>
   </section>
 
   <section id="async">

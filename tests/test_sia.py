@@ -158,7 +158,7 @@ def test_the_image_tables_are_one_view_in_the_standards_columns(catalog):
     con = duckdb.connect(str(db), read_only=True)
     cols = con.execute('DESCRIBE ivoa.obscore').fetchall()
     assert [c[0] for c in cols][:30] == sia.columns()
-    assert [c[0] for c in cols][30:] == ['ra', 'dec', 'aiab_x', 'aiab_y', 'aiab_z']
+    assert [c[0] for c in cols][30:] == ['ra', 'dec', 'aiab_x', 'aiab_y', 'aiab_z']        # (and hdu, where the tables have it)
     types = {c[0]: c[1] for c in cols}
     assert types['calib_level'] == 'INTEGER' and types['em_res_power'] == 'DOUBLE' and types['access_estsize'] == 'BIGINT'
 

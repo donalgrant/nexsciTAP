@@ -155,9 +155,10 @@ def obscore_view(con, ts, members, ra, dec, index, tindex):
     Beside the standard's columns the view carries the ones the service
     searches by (the center as it is indexed, the index, the unit vector),
     so that a cone search and a search by footprint (TAP/footprint.py) work
-    on it as on the tables themselves.  They are not principal columns.
+    on it as on the tables themselves, and which header-data unit of its
+    file an image is (hdu), which a cutout needs.  They are not principal columns.
     """
-    extras = [c for c in [ra, dec] + ([index] if index else []) + list(UNIT_VECTOR)
+    extras = [c for c in [ra, dec] + ([index] if index else []) + list(UNIT_VECTOR) + ['hdu']      # (hdu:  for cutouts)
               if all(c in have for _, have in members)]
 
     def select(table, have):
@@ -361,7 +362,7 @@ def main():
 
     listing = [(name, path, files_of(path), footers_of(path)) for name, path, _ in tables]
     # (and what this tool makes of them:  raise the number when that changes.)
-    signature = hashlib.sha256((repr(listing) + ' made:2').encode()).hexdigest()
+    signature = hashlib.sha256((repr(listing) + ' made:3').encode()).hexdigest()
     signature_file = args.db + '.files'
 
     if (args.if_changed and os.path.exists(args.db) and os.path.exists(signature_file)

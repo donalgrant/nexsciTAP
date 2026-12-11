@@ -22,7 +22,7 @@ from ADQL.adql import ADQL
 from bs4 import BeautifulSoup
 from spatial_index import SpatialIndex
 
-from TAP import compat, duckdbsupport, footprint, jobworker, sia, tapupload
+from TAP import compat, cutout, duckdbsupport, footprint, jobworker, sia, tapupload
 from TAP.configparam import configParam
 from TAP.propfilter import _require_filterable, propFilter
 from TAP.tablenames import TableNames
@@ -3647,6 +3647,7 @@ class Tap:
         print ('')
         if images:
             print (sia.capability(self.httpurl))
+            print (cutout.capability(self.httpurl))
         print ('</vosi:capabilities>')
 
         sys.stdout.write(compat.vosi_tail(self.compat))

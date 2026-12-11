@@ -156,6 +156,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     conf = ''
     workdir = ''
     workurl = '/workspace'
+    own_hosts = ()          # the names this service is reached by:  a file addressed there under /data/ is ours
 
     # Seconds a request may take to arrive; large uploads over slow links.
     timeout = 900
@@ -397,6 +398,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/sia/'):
             return self._sia(path[len('/sia'):].rstrip('/'), parts.query)
 
+        if path.startswith('/soda/'):
+            return self._soda(path[len('/soda'):].rstrip('/'), parts.query)
+
         self.send_error(404)
 
     def _sia(self, what, query):
@@ -411,21 +415,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if what != '/query' or self.command not in ('GET', 'POST'):
             return self.send_error(404)
 
-        pairs = parse_qsl(query, keep_blank_values=True)
-
-        if self.command == 'POST':
-            try:
-                length = int(self.headers.get('Content-Length', '0') or '0')
-            except ValueError:
-                return self.send_error(400)
-            if not 0 <= length <= SIA_MOST:
-                self.close_connection = True
-                return self.send_error(413, 'An image request may be at most %d bytes' % SIA_MOST)
-            sent = self.rfile.read(length) if length else b''
-            if 'application/x-www-form-urlencoded' not in (self.headers.get('Content-Type') or '').lower():
-                return self._refuse('An image request is sent as a query string or as a form (application/x-www-form-urlencoded).',
-                                    None, status=400)
-            pairs += parse_qsl(sent.decode('utf-8', 'replace'), keep_blank_values=True)
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
 
         from TAP import sia as _sia
 
@@ -436,6 +428,140 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         self.command = 'GET'
         return self._tap('/sync', urlencode(asked), length=0)
+
+    def _pairs(self, query):
+        """The parameters of a small request, from its query string and its form.  None if it was answered here."""
+        pairs = parse_qsl(query, keep_blank_values=True)
+        if self.command == 'POST':
+            try:
+                length = int(self.headers.get('Content-Length', '0') or '0')
+            except ValueError:
+                self.send_error(400)
+                return None
+            if not 0 <= length <= SIA_MOST:
+                self.close_connection = True
+                self.send_error(413, 'Such a request may be at most %d bytes' % SIA_MOST)
+                return None
+            sent = self.rfile.read(length) if length else b''
+            if 'application/x-www-form-urlencoded' not in (self.headers.get('Content-Type') or '').lower():
+                self._refuse('The request is sent as a query string or as a form (application/x-www-form-urlencoded).',
+                             None, status=400)
+                return None
+            pairs += parse_qsl(sent.decode('utf-8', 'replace'), keep_blank_values=True)
+        return pairs
+
+    def _soda(self, what, query):
+        """
+        A cutout of an image (TAP/cutout.py).  The limits on requests in
+        progress and on volume apply as to a query, and what is sent is
+        counted and recorded.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+        if what != '/sync' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import cutout
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        try:
+            ident, region = cutout.request(pairs)
+        except cutout.CutoutError as e:
+            return refuse(str(e), e.status)
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if PROCESS_MEMORY > 0:
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_DATA, (PROCESS_MEMORY, PROCESS_MEMORY))
+            except (ImportError, ValueError, OSError) as e:
+                sys.stderr.write(f'no memory limit set for the request: {e!r}\n')
+
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+
+            try:
+                row = self._image(ident)
+            except Exception as e:
+                sys.stderr.write(f'cutout: the image was not looked up: {e!r}\n')
+                return refuse('The image could not be looked up.  Try again shortly.', 503)
+            if row is None:
+                return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
+            address, s_region, hdu = row
+
+            if region is None:                      # the whole image:  it has an address already
+                self.send_response(303)
+                self.send_header('Location', address)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked})
+
+            from TAP import footprint
+            corners = footprint.corners_of(s_region)
+            try:
+                if corners and not cutout.meets(region, corners):
+                    raise cutout.Nothing()
+                read, _ = cutout.reader(address, self.own_hosts)
+                body, about = cutout.cut(read, int(hdu or 0), region, address)
+            except cutout.Nothing:
+                self.send_response(204)             # SODA:  the region and the image have nothing in common
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked})
+            except cutout.CutoutError as e:
+                return refuse(str(e), e.status)
+            except MemoryError:
+                return refuse('This cutout needs more memory than a request may have.  Ask for a smaller region.', 413)
+
+            name = re.sub(r'[^A-Za-z0-9._-]', '_', address.rsplit('/', 1)[-1])[:80] or 'image.fits'
+            name = re.sub(r'\.(fits|fit|fts)$', '', name, flags=re.I) + '_cutout.fits'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/fits')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.connection.settimeout(120)
+            self.wfile.write(body)
+            self._sent(client, len(body))
+            log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=len(body),
+                      note={'q': asked, 'read': about['read']})
+        finally:
+            self._release()
+
+    def _image(self, ident):
+        """(access_url, s_region, hdu) of the image with this obs_publisher_did in ivoa.obscore, or None."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return None
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa' AND view_name = 'obscore'")
+            if not cursor.fetchone()[0]:
+                return None
+            cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore' AND column_name = 'hdu'")
+            hdu = 'hdu' if cursor.fetchone()[0] else '0'
+            cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident])
+            return cursor.fetchone()
+        finally:
+            conn.close()
 
     def _data(self, rel, body=True):
         """
@@ -832,7 +958,7 @@ VERSION_RECORD = 'TAPV'
 QUERY_TEXT_LIMIT = 4000
 
 
-def log_query(method, path_info, client, started, status, tap, is_job, asked='', sent=None):
+def log_query(method, path_info, client, started, status, tap, is_job, asked='', sent=None, note=None):
     """
     One line on standard error for each request the service handled, as JSON
     after the word TAPQ, for whoever counts queries from the log:
@@ -860,6 +986,10 @@ def log_query(method, path_info, client, started, status, tap, is_job, asked='',
 
     if sent is not None:
         rec['bytes'] = int(sent)
+
+    # What a request that is not a query has to say of itself (a cutout:  what was asked, what was read).
+    for key, value in (note or {}).items():
+        rec[key] = value if isinstance(value, (int, float)) else ' '.join(str(value).split())[:QUERY_TEXT_LIMIT]
 
     if status:
         rec['phase'] = 'ERROR'
@@ -1027,6 +1157,8 @@ def main():
     Handler.conf = os.path.abspath(args.conf)
     Handler.workdir = os.path.abspath(web['TAP_WORKDIR'])
     Handler.workurl = web.get('TAP_WORKURL', '/workspace')
+    names = [str(web.get('HTTP_URL', ''))] + [h for h in str(web.get('HTTP_HOSTS', '')).replace(' ', '').split(',') if h]
+    Handler.own_hosts = tuple(sorted({urlsplit(n if '://' in n else '//' + n).hostname or '' for n in names} - {''}))
 
     Handler.client_header = str(web.get('CLIENT_HEADER', '')).strip()
     Handler.client_limit = int(str(web.get('CLIENT_LIMIT', '') or 0).strip() or 0)
