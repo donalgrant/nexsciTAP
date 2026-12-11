@@ -16,12 +16,13 @@ Values of one parameter are alternatives;  different parameters must all
 hold.  POS is answered by footprint (TAP/footprint.py):  an image is
 returned when the circle touches it, wherever its center is.
 
-Of the three shapes POS may have, CIRCLE is answered.  RANGE and POLYGON
-are refused with a message, not answered approximately.
+POS may be a CIRCLE, a RANGE of longitude and latitude, or a convex POLYGON.
 """
 
 import math
 from decimal import Decimal
+
+from TAP import footprint
 
 STANDARD_ID = 'ivo://ivoa.net/std/SIA#query-2.0'
 TABLE = 'ivoa.obscore'
@@ -103,16 +104,28 @@ def _text(value, name):
 def _pos(text):
     parts = text.split()
     shape = parts[0].upper() if parts else ''
-    if shape in ('RANGE', 'POLYGON'):
-        raise SiaError(f'POS={shape} is not answered by this service yet.  Use POS=CIRCLE longitude latitude radius, in degrees.')
-    if shape != 'CIRCLE' or len(parts) != 4:
-        raise SiaError(f'POS is CIRCLE longitude latitude radius, in degrees:  "{text}".')
-    lon, lat, radius = (_number(p, 'POS') for p in parts[1:])
-    if not (0 <= lon <= 360 and -90 <= lat <= 90):
-        raise SiaError(f'POS:  longitude is 0 to 360 and latitude -90 to 90:  "{text}".')
-    if not 0 <= radius <= 60:
-        raise SiaError('POS:  the radius is between 0 and 60 degrees.')
-    return f"INTERSECTS(CIRCLE('ICRS', {_literal(lon)}, {_literal(lat)}, {_literal(radius)}), s_region) = 1"
+    try:
+        if shape == 'CIRCLE' and len(parts) == 4:
+            lon, lat, radius = (_number(p, 'POS') for p in parts[1:])
+            if not (0 <= lon <= 360 and -90 <= lat <= 90):
+                raise SiaError(f'POS:  longitude is 0 to 360 and latitude -90 to 90:  "{text}".')
+            if not 0 <= radius <= footprint.MAX_RADIUS:
+                raise SiaError(f'POS:  the radius is between 0 and {footprint.MAX_RADIUS:g} degrees.')
+            return f"INTERSECTS(CIRCLE('ICRS', {_literal(lon)}, {_literal(lat)}, {_literal(radius)}), s_region) = 1"
+        if shape == 'RANGE' and len(parts) == 5:
+            # An open side (-Inf, +Inf) is the edge of the sky.
+            edges = (0.0, 360.0, -90.0, 90.0)
+            values = [edge if math.isinf(v) else v for v, edge in zip((_number(p, 'POS') for p in parts[1:]), edges)]
+            footprint.range_of(values)
+            return 'INTERSECTS(RANGE(' + ', '.join(_literal(v) for v in values) + '), s_region) = 1'
+        if shape == 'POLYGON' and len(parts) >= 7:
+            values = [_number(p, 'POS') for p in parts[1:]]
+            footprint.polygon_of(values)
+            return "INTERSECTS(POLYGON('ICRS', " + ', '.join(_literal(v) for v in values) + '), s_region) = 1'
+    except footprint.FootprintError as e:
+        raise SiaError('POS:  ' + str(e).replace(' for a search on s_region', '').replace(' on s_region', ''))
+    raise SiaError('POS is CIRCLE longitude latitude radius, RANGE longitude1 longitude2 latitude1 latitude2, '
+                   f'or POLYGON longitude1 latitude1 longitude2 latitude2 ..., in degrees:  "{text}".')
 
 
 def _pol(value):

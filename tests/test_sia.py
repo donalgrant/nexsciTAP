@@ -46,14 +46,25 @@ def test_intervals_open_closed_and_single():
     assert _query(BAND='-Inf +Inf').endswith('WHERE em_min IS NOT NULL')
 
 
+def test_a_range_and_a_polygon_are_searches_by_footprint_too():
+    assert "INTERSECTS(RANGE(10.0, 11.0, -1.0, 1.0), s_region) = 1" in _query(POS='RANGE 10 11 -1 1')
+    assert "INTERSECTS(RANGE(0.0, 360.0, 80.0, 90.0), s_region) = 1" in _query(POS='RANGE -Inf +Inf 80 +Inf')
+    assert "INTERSECTS(POLYGON('ICRS', 10.0, 10.0, 11.0, 10.0, 10.5, 11.0), s_region) = 1" in _query(POS='POLYGON 10 10 11 10 10.5 11')
+
+
 def test_no_parameters_is_every_image_and_unknown_ones_are_ignored():
     asked = sia.request([('SOMETHING', 'else'), ('MAXREC', '5'), ('RESPONSEFORMAT', 'votable'), ('POS', '')])
     assert asked['QUERY'].endswith('FROM ivoa.obscore') and asked['MAXREC'] == '5' and asked['FORMAT'] == 'votable'
 
 
 @pytest.mark.parametrize('pairs, says', [
-    ([('POS', 'RANGE 1 2 3 4')], 'not answered by this service yet'),
-    ([('POS', 'POLYGON 1 2 3 4 5 6')], 'not answered by this service yet'),
+    ([('POS', 'RANGE 3 2 3 4')], 'the smaller first'),
+    ([('POS', 'RANGE 1 2 3')], 'POS is CIRCLE'),
+    ([('POS', 'POLYGON 1 2 3 4')], 'POS is CIRCLE'),
+    ([('POS', 'POLYGON 0 0 2 0 1 0.5 2 2 0 2')], 'convex'),
+    ([('POS', 'POLYGON 0 0 2 0 1 0 0 2')], 'convex'),
+    ([('POS', 'POLYGON 0 20 120 20 240 20')], 'fits in a circle'),
+    ([('POS', 'POLYGON 0 0 2 0 2 95')], 'latitude'),
     ([('POS', 'CIRCLE 1 2')], 'CIRCLE longitude latitude radius'),
     ([('POS', 'CIRCLE 1 2 x')], 'not a number'),
     ([('POS', 'CIRCLE 1 95 1')], 'latitude'),
@@ -242,6 +253,19 @@ def test_images_are_found_by_footprint_through_the_image_endpoint(service):
     assert _ids(requests.get(service + '/sia/query', params={'POS': 'CIRCLE 200.5 45.5 0.01'}, timeout=30))[0] == ['b1']
 
 
+def test_a_range_and_a_polygon_find_images_through_the_image_endpoint(service):
+    def ids(pos):
+        return _ids(requests.get(service + '/sia/query', params={'POS': pos}, timeout=30))[0]
+    # A sliver between the centers of a1 and a2, inside both and holding no corner of either.
+    assert ids('RANGE 10.44 10.46 9.9 10.1') == ['a1', 'a2']
+    assert ids('POLYGON 10.44 9.9 10.46 9.9 10.46 10.1 10.44 10.1') == ['a1', 'a2']
+    # A strip across the wide image that holds none of its corners, nor it any of the strip's.
+    assert ids('RANGE 30 50 -30.1 -29.9') == ['a3']
+    assert ids('POLYGON 40.1 -40 40.1 -20 39.9 -20 39.9 -40') == ['a3']             # clockwise, as some write it
+    assert ids('RANGE 0 360 44.9 45.1') == ['b1'] and ids('RANGE 0 360 60 90') == []
+    assert ids('RANGE 100 300 -90 90') == ['b1']
+
+
 def test_the_other_parameters_narrow_it_and_a_form_is_read(service):
     every = _ids(requests.get(service + '/sia/query', timeout=30))[0]
     assert every == ['a1', 'a2', 'a3', 'b1']
@@ -253,9 +277,9 @@ def test_the_other_parameters_narrow_it_and_a_form_is_read(service):
 
 
 def test_a_request_it_cannot_answer_is_an_error_document(service):
-    r = requests.get(service + '/sia/query', params={'POS': 'RANGE 1 2 3 4'}, timeout=30)
+    r = requests.get(service + '/sia/query', params={'POS': 'POLYGON 0 0 2 0 1 0.5 2 2 0 2'}, timeout=30)
     assert r.status_code == 400 and 'QUERY_STATUS' in r.text and 'value="ERROR"' in r.text
-    assert 'not answered by this service yet' in r.text and 'votable' in r.headers['Content-Type']
+    assert 'convex' in r.text and 'votable' in r.headers['Content-Type']
     assert requests.get(service + '/sia/nothing', timeout=30).status_code == 404
     assert requests.delete(service + '/sia/query', timeout=30).status_code == 404
 

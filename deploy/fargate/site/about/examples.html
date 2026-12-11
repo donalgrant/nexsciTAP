@@ -112,7 +112,7 @@ for image in images:
 from astropy.io import fits
 hdus = fits.open(images[0].access_url)</pre>
 <pre>curl -s "https://aiab.ipac.caltech.edu/sia/query?POS=CIRCLE+85.4+-2.3+0.1&amp;INSTRUMENT=PACS"</pre>
-    <p>The image protocol takes <code>POS=CIRCLE longitude latitude radius</code> (degrees), <code>BAND</code> (meters), <code>TIME</code> (MJD), <code>COLLECTION</code>, <code>INSTRUMENT</code>, <code>FACILITY</code>, <code>TARGET</code>, <code>CALIB</code>, <code>FOV</code>, <code>EXPTIME</code>, <code>ID</code> and <code>MAXREC</code>, and answers with a VOTable.  <code>POS=RANGE</code> and <code>POS=POLYGON</code> are not answered yet.</p>
+    <p>The image protocol takes <code>POS</code> as <code>CIRCLE longitude latitude radius</code>, <code>RANGE longitude1 longitude2 latitude1 latitude2</code> or a convex <code>POLYGON longitude1 latitude1 longitude2 latitude2 ...</code> (degrees), <code>BAND</code> (meters), <code>TIME</code> (MJD), <code>COLLECTION</code>, <code>INSTRUMENT</code>, <code>FACILITY</code>, <code>TARGET</code>, <code>CALIB</code>, <code>FOV</code>, <code>EXPTIME</code>, <code>ID</code> and <code>MAXREC</code>, and answers with a VOTable.  In ADQL a polygon is <code>INTERSECTS(POLYGON('ICRS', 85.3, -2.4, 85.5, -2.4, 85.5, -2.2, 85.3, -2.2), s_region) = 1</code>.</p>
   </section>
 
   <section id="async">
