@@ -20,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_NAME = {'bs4': 'beautifulsoup4'}
 
 # Database drivers are imported only for the DBMS a deployment configures.
-OPTIONAL = {'cx_Oracle', 'psycopg2', 'mysql', 'duckdb', 'pyarrow', 'astropy_healpix'}
+# boto3 and botocore:  only TAP/datafiles.py, and only when DATA_FILES names a bucket (a deployment with image files).
+OPTIONAL = {'cx_Oracle', 'psycopg2', 'mysql', 'duckdb', 'pyarrow', 'astropy_healpix', 'boto3', 'botocore'}
 
 # Not imported, but named as a parser: BeautifulSoup(data, 'lxml').
 NAMED_ONLY = {'lxml'}
