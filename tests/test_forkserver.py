@@ -755,3 +755,66 @@ def test_a_result_has_a_size(fixture_root: Path):
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def _fake_s3(tables, files):
+    """A stand-in for S3:  lists a catalog folder if the table is served, and answers HEAD for the files it has."""
+    import http.server
+    import threading
+    from urllib.parse import parse_qs, urlsplit
+
+    class S3(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            prefix = parse_qs(urlsplit(self.path).query).get('prefix', [''])[0]
+            found = prefix.rstrip('/').rsplit('/', 1)[-1] in tables
+            body = ('<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    f'<Name>b</Name><Prefix>{prefix}</Prefix><KeyCount>{int(found)}</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>'
+                    + (f'<Contents><Key>{prefix}part-00.parquet</Key><Size>5</Size></Contents>' if found else '')
+                    + '</ListBucketResult>').encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/xml')
+            self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+
+        def do_HEAD(self):
+            key = urlsplit(self.path).path.split('/', 2)[-1]
+            if key in files:
+                self.send_response(200); self.send_header('Content-Length', str(files[key]))
+            else:
+                self.send_response(404)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), S3)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_a_file_of_a_served_table_is_a_redirect_counted_against_the_volume(fixture_root: Path):
+    """/data/<table>/<path>:  302 to a signed address for a served table's file, 404 for anything else,
+    its size counted against the client's volume for the day, and a refusal once the volume is spent."""
+    pytest.importorskip("boto3")
+    s3 = _fake_s3({'hops'}, {'images/hops/t/a.fits': 600_000, 'images/hidden/t/a.fits': 10})
+    environ = {'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
+               'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2',
+               'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
+    proc, base, workdir = _serve(fixture_root, "datafiles", web_extra="CLIENT_HEADER=X-Viewer-IP\nVOLUME_LIMIT=1MB\n", environ=environ)
+    try:
+        who = {'X-Viewer-IP': '10.1.2.3'}
+        r = requests.get(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20)
+        assert r.status_code == 302 and '/images/hops/t/a.fits?' in r.headers['Location']
+        assert 'X-Amz-Expires=60' in r.headers['Location'] and r.headers['Cache-Control'] == 'no-store'
+        ranged = requests.get(base + "/data/hops/t/a.fits", headers=dict(who, Range='bytes=0-99'), allow_redirects=False, timeout=20)
+        assert ranged.status_code == 302 and 'range' in ranged.headers['Location'].split('X-Amz-SignedHeaders=')[1].split('&')[0]
+        head = requests.head(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20)
+        assert head.status_code == 302
+        for missing in ("/data/hops/t/none.fits", "/data/hidden/t/a.fits", "/data/hops/../catalogs/x", "/data/hops"):
+            assert requests.get(base + missing, headers=who, allow_redirects=False, timeout=20).status_code == 404, missing
+        assert requests.post(base + "/data/hops/t/a.fits", headers=who, timeout=20).status_code == 404
+        # 600,000 and 100 bytes are counted;  the next whole file passes 1 MB, and the one after is refused
+        assert requests.get(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20).status_code == 302
+        over = requests.get(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20)
+        assert over.status_code == 429 and 'in a day' in over.text
+        assert requests.get(base + "/data/hops/t/a.fits", headers={'X-Viewer-IP': '10.9.9.9'}, allow_redirects=False, timeout=20).status_code == 302
+    finally:
+        proc.terminate(); proc.wait(timeout=10); s3.shutdown()

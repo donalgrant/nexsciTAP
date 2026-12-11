@@ -357,6 +357,12 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub arn:aws:s3:::${CatalogBucket}/${CatalogPrefix}*
+              # The files of image collections, which the service hands out by a signed
+              # address (TAP/datafiles.py).  The query engine cannot name them:  it is
+              # held to the catalogs' folder.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
         - PolicyName: use-work-area
           PolicyDocument:
             Version: '2012-10-17'
@@ -725,6 +731,7 @@ Resources:
             - {Name: HTTP_HOSTS, Value: 'http://localhost'}
             - {Name: TAP_PORT, Value: '8081'}
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
+            - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
             - {Name: TABLES, Value: !Ref Tables}
             - {Name: DISCOVER, Value: !Ref DiscoverTables}
             - {Name: DISCOVER_INTERVAL, Value: !Ref DiscoverInterval}

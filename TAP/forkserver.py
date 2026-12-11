@@ -96,6 +96,13 @@ def preload():
 
     from TAP import tap, volume
 
+    from TAP import datafiles
+    if datafiles.configured():
+        try:
+            datafiles.client()          # made here, so that no request pays for the import
+        except Exception as e:
+            sys.stderr.write(f'data files: no client: {e!r}\n')
+
     _tap, _cgi, _volume = tap, cgi, volume
 
     for name in PRELOAD:
@@ -363,6 +370,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path.startswith(self.workurl + '/'):
             return self._static(unquote(path[len(self.workurl) + 1:]), body=False)
+        if path.startswith('/data/'):
+            return self._data(unquote(path[len('/data/'):]), body=False)
         self.send_error(405)
 
     def log_message(self, fmt, *args):
@@ -380,7 +389,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/TAP' or path.startswith('/TAP/'):
             return self._tap(path[len('/TAP'):], parts.query)
 
+        if path.startswith('/data/') and self.command == 'GET':
+            return self._data(unquote(path[len('/data/'):]))
+
         self.send_error(404)
+
+    def _data(self, rel, body=True):
+        """
+        A file of a served table (TAP/datafiles.py):  answered with a redirect
+        to a signed address in the bucket, after the limits have had their
+        say and the file's size has been counted against the client's volume.
+        """
+        from TAP import datafiles
+        started = time.time()
+        if not datafiles.configured():
+            return self.send_error(404)
+        client = self._client()
+        try:
+            table, key = datafiles.key_of(rel)
+            size = datafiles.size_of(key) if datafiles.is_served(table, self.workdir) else None
+        except ValueError:
+            size = None
+        except Exception as e:
+            sys.stderr.write(f'data file not looked up: {e!r}\n')
+            return self.send_error(503, 'The file store did not answer.  Try again shortly.')
+        if size is None:
+            return self.send_error(404)
+        if body and self._over_volume(client):
+            return
+        byte_range, count = datafiles.asked(self.headers.get('Range'), size) if body else (None, 0)
+        try:
+            where = datafiles.signed(key, 'GET' if body else 'HEAD', byte_range)
+        except Exception as e:
+            sys.stderr.write(f'data file not signed: {e!r}\n')
+            return self.send_error(503, 'The file store did not answer.  Try again shortly.')
+        self.send_response(302)
+        self.send_header('Location', where)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+        if body:
+            # Counted when the address is given out:  the bytes themselves go from the bucket.
+            self._sent(client, count)
+            log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=count)
 
     def _static(self, rel, body=True):
         root = os.path.realpath(self.workdir)
