@@ -98,6 +98,20 @@ def _sql(kind, prefix, lon, lat, radius, xcol, ycol, zcol):
     return f'(({dot}) >= {reach} AND {exact})'
 
 
+# ObsCore's names for the center of an image.  The service indexes a table by
+# its position columns (ra, dec), which an image table has beside these with
+# the same values, so a cone search written the standard's way,
+# POINT('ICRS', s_ra, s_dec), is one on the indexed columns.
+_CENTER = re.compile(r'(POINT\s*\(\s*' + r"(?:'[^']*'\s*,\s*)?" + r')((?:' + _NAME + r'\.)*)"?s_ra"?(\s*,\s*)((?:'
+                     + _NAME + r'\.)*)"?s_dec"?(\s*\))', re.I)
+
+
+def centers(adql, adqlparam):
+    """POINT(s_ra, s_dec) written as a point of the indexed position columns."""
+    racol, deccol = (adqlparam.get(k) or d for k, d in (('racol', 'ra'), ('deccol', 'dec')))
+    return _CENTER.sub(lambda m: m.group(1) + m.group(2) + racol + m.group(3) + m.group(4) + deccol + m.group(5), adql)
+
+
 def prepare(adql, adqlparam):
     """
     Take the conditions on footprints out of an ADQL query, before it is
@@ -106,6 +120,7 @@ def prepare(adql, adqlparam):
     """
     context = {'sql': {}}
     xcol, ycol, zcol = (adqlparam.get(k) or k[0] for k in ('xcol', 'ycol', 'zcol'))
+    adql = centers(adql, adqlparam)
 
     for kind, pattern in _PATTERNS:
         while True:

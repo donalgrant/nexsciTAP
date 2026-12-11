@@ -74,7 +74,7 @@ COLUMNS = [   # name, unit, ucd, description
     ('obs_publisher_did', '', 'meta.ref.ivoid', 'Identifier of this image in this service'),
     ('obs_collection', '', 'meta.id', 'Data collection'),
     ('obs_id', '', 'meta.id', 'Observation identifier:  from the header, or the file name'),
-    ('dataproduct_type', '', 'meta.id', 'Type of product'),
+    ('dataproduct_type', '', 'meta.code.class', 'Type of product'),
     ('calib_level', '', 'meta.code;obs.calib', 'Calibration level, 0 to 4'),
     ('target_name', '', 'meta.id;src', 'Target or field name'),
     ('ra', 'deg', 'pos.eq.ra', 'Right ascension of the image center (ICRS), as the service indexes it'),

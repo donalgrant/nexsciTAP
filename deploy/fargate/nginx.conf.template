@@ -107,6 +107,17 @@ server {
         proxy_set_header Host $http_host;
     }
 
+    # The image protocol (TAP/sia.py):  a request for images, answered by
+    # the TAP server as a query.
+    location /sia/ {
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header Host $http_host;
+        proxy_buffering off;
+        proxy_read_timeout 900s;
+    }
+
     # Files of an image collection.  The server answers with a redirect to
     # the bucket (TAP/datafiles.py);  no file passes through here.
     location /data/ {

@@ -22,7 +22,7 @@ from ADQL.adql import ADQL
 from bs4 import BeautifulSoup
 from spatial_index import SpatialIndex
 
-from TAP import compat, duckdbsupport, footprint, jobworker, tapupload
+from TAP import compat, duckdbsupport, footprint, jobworker, sia, tapupload
 from TAP.configparam import configParam
 from TAP.propfilter import _require_filterable, propFilter
 from TAP.tablenames import TableNames
@@ -3544,6 +3544,15 @@ class Tap:
 
         print ('    </interface>')
         print ('')
+
+        # The image collections as ivoa.obscore, where the service has any.
+        images = (str(self.config.connectInfo.get('dbms', '')).lower() == 'duckdb'
+                  and sia.served(self.config.connectInfo))
+        if images:
+            print ('    <!-- ivoa.obscore:  the image collections in the ObsCore data model -->')
+            print (sia.DATA_MODEL)
+            print ('')
+
         print ('    <!-- the ADQL geometry functions in TAP -->')
         print ('    <language>')
         print ('      <name>ADQL</name>')
@@ -3565,6 +3574,10 @@ class Tap:
         print ('        <feature>')
         print ('          <form>CONTAINS</form>')
         print ('        </feature>')
+        if images:
+            print ('        <feature>')
+            print ('          <form>INTERSECTS</form>')
+            print ('        </feature>')
         print ('      </languageFeatures>')
         print ('    </language>')
         print ('')
@@ -3632,6 +3645,8 @@ class Tap:
         print ('    </interface>')
         print ('  </capability>')
         print ('')
+        if images:
+            print (sia.capability(self.httpurl))
         print ('</vosi:capabilities>')
 
         sys.stdout.write(compat.vosi_tail(self.compat))

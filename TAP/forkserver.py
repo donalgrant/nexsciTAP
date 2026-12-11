@@ -67,7 +67,7 @@ import struct
 import sys
 import tempfile
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from xml.sax.saxutils import escape as _xml_escape
 
 PRIVATE_FILES = ('upload_*.vot', 'worker', 'abort')
@@ -129,6 +129,7 @@ def preload():
 JOB_STATUS = re.compile(r'/async/[A-Za-z0-9_.-]+(/(phase|error|quote|executionduration|destruction|owner|parameters|results))?/?$')
 
 
+SIA_MOST = 64 * 1024                # bytes of an image request sent as a form
 FORM_MOST = 2 * 1024 * 1024         # bytes of a request body that is not a multipart upload
 FORM_FIELDS = 100                   # fields in one request
 HARD_LIMIT = int(os.environ.get('TAP_HARD_LIMIT', '3600') or 0)     # seconds one request's process may live; 0: no limit
@@ -332,7 +333,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 + _xml_escape(message.strip()) +
                 '\n</INFO>\n</RESOURCE>\n</VOTABLE>\n').encode()
         self.send_response(status)
-        self.send_header('Retry-After', str(wait))
+        if wait is not None:
+            self.send_header('Retry-After', str(wait))
         self.send_header('Content-Type', 'application/x-votable+xml')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -392,7 +394,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/data/') and self.command == 'GET':
             return self._data(unquote(path[len('/data/'):]))
 
+        if path.startswith('/sia/'):
+            return self._sia(path[len('/sia'):].rstrip('/'), parts.query)
+
         self.send_error(404)
+
+    def _sia(self, what, query):
+        """
+        The image protocol (TAP/sia.py):  a request for images is turned
+        into a query on ivoa.obscore and answered as a synchronous TAP
+        query is, so every limit and the record apply to it unchanged.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+
+        if what != '/query' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+
+        pairs = parse_qsl(query, keep_blank_values=True)
+
+        if self.command == 'POST':
+            try:
+                length = int(self.headers.get('Content-Length', '0') or '0')
+            except ValueError:
+                return self.send_error(400)
+            if not 0 <= length <= SIA_MOST:
+                self.close_connection = True
+                return self.send_error(413, 'An image request may be at most %d bytes' % SIA_MOST)
+            sent = self.rfile.read(length) if length else b''
+            if 'application/x-www-form-urlencoded' not in (self.headers.get('Content-Type') or '').lower():
+                return self._refuse('An image request is sent as a query string or as a form (application/x-www-form-urlencoded).',
+                                    None, status=400)
+            pairs += parse_qsl(sent.decode('utf-8', 'replace'), keep_blank_values=True)
+
+        from TAP import sia as _sia
+
+        try:
+            asked = _sia.request(pairs)
+        except _sia.SiaError as e:
+            return self._refuse(str(e), None, status=400)
+
+        self.command = 'GET'
+        return self._tap('/sync', urlencode(asked), length=0)
 
     def _data(self, rel, body=True):
         """
@@ -482,11 +525,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             self._release()
 
-    def _tap(self, path_info, query):
+    def _tap(self, path_info, query, length=None):
         """Run the CGI entry point in this (already forked) process."""
 
         try:
-            length = int(self.headers.get('Content-Length', '0') or '0')
+            if length is None:          # (given by a caller that has read the body itself)
+                length = int(self.headers.get('Content-Length', '0') or '0')
         except ValueError:
             return self.send_error(400)
 

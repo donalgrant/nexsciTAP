@@ -96,6 +96,106 @@ TAP_SCHEMA_COLUMNS = {
 UNIT_VECTOR = ('aiab_x', 'aiab_y', 'aiab_z')
 
 
+# ObsCore 1.1's columns (IVOA ObsCore, table 6), in its order:  name, type
+# here, unit, utype, UCD, and what it is.  ivoa.obscore has every one of
+# them;  one that an image table lacks is null there.
+OBSCORE = [
+    ('dataproduct_type', 'VARCHAR', '', 'ObsDataset.dataProductType', 'meta.code.class', 'Type of product:  image'),
+    ('calib_level', 'INTEGER', '', 'ObsDataset.calibLevel', 'meta.code;obs.calib', 'Calibration level, 0 to 4'),
+    ('obs_collection', 'VARCHAR', '', 'DataID.collection', 'meta.id', 'Data collection'),
+    ('obs_id', 'VARCHAR', '', 'DataID.observationID', 'meta.id', 'Observation identifier'),
+    ('obs_publisher_did', 'VARCHAR', '', 'Curation.publisherDID', 'meta.ref.ivoid', 'Identifier of this product in this service'),
+    ('access_url', 'VARCHAR', '', 'Access.reference', 'meta.ref.url', 'Address of the file'),
+    ('access_format', 'VARCHAR', '', 'Access.format', 'meta.code.mime', 'File format'),
+    ('access_estsize', 'BIGINT', 'kbyte', 'Access.size', 'phys.size;meta.file', 'File size'),
+    ('target_name', 'VARCHAR', '', 'Target.name', 'meta.id;src', 'Target or field name'),
+    ('s_ra', 'DOUBLE', 'deg', 'Char.SpatialAxis.Coverage.Location.Coord.Position2D.Value2.C1', 'pos.eq.ra',
+     'Right ascension of the center (ICRS)'),
+    ('s_dec', 'DOUBLE', 'deg', 'Char.SpatialAxis.Coverage.Location.Coord.Position2D.Value2.C2', 'pos.eq.dec',
+     'Declination of the center (ICRS)'),
+    ('s_fov', 'DOUBLE', 'deg', 'Char.SpatialAxis.Coverage.Bounds.Extent.diameter', 'phys.angSize;instr.fov',
+     'Diameter of the circle that bounds the product'),
+    ('s_region', 'VARCHAR', '', 'Char.SpatialAxis.Coverage.Support.Area', 'pos.outline;obs.field',
+     'Footprint:  the four corners (ICRS)'),
+    ('s_resolution', 'DOUBLE', 'arcsec', 'Char.SpatialAxis.Resolution.Refval.value', 'pos.angResolution', 'Angular resolution'),
+    ('s_xel1', 'BIGINT', '', 'Char.SpatialAxis.numBins1', 'meta.number', 'Pixels along the first axis'),
+    ('s_xel2', 'BIGINT', '', 'Char.SpatialAxis.numBins2', 'meta.number', 'Pixels along the second axis'),
+    ('t_min', 'DOUBLE', 'd', 'Char.TimeAxis.Coverage.Bounds.Limits.StartTime', 'time.start;obs.exposure',
+     'Start of the observation, MJD'),
+    ('t_max', 'DOUBLE', 'd', 'Char.TimeAxis.Coverage.Bounds.Limits.StopTime', 'time.end;obs.exposure',
+     'End of the observation, MJD'),
+    ('t_exptime', 'DOUBLE', 's', 'Char.TimeAxis.Coverage.Support.Extent', 'time.duration;obs.exposure', 'Exposure time'),
+    ('t_resolution', 'DOUBLE', 's', 'Char.TimeAxis.Resolution.Refval.value', 'time.resolution', 'Time resolution'),
+    ('t_xel', 'BIGINT', '', 'Char.TimeAxis.numBins', 'meta.number', 'Elements along the time axis'),
+    ('em_min', 'DOUBLE', 'm', 'Char.SpectralAxis.Coverage.Bounds.Limits.LoLimit', 'em.wl;stat.min', 'Shortest wavelength'),
+    ('em_max', 'DOUBLE', 'm', 'Char.SpectralAxis.Coverage.Bounds.Limits.HiLimit', 'em.wl;stat.max', 'Longest wavelength'),
+    ('em_res_power', 'DOUBLE', '', 'Char.SpectralAxis.Resolution.ResolPower.refVal', 'spect.resolution',
+     'Spectral resolving power'),
+    ('em_xel', 'BIGINT', '', 'Char.SpectralAxis.numBins', 'meta.number', 'Elements along the spectral axis'),
+    ('o_ucd', 'VARCHAR', '', 'Char.ObservableAxis.ucd', 'meta.ucd', 'What the values measure'),
+    ('pol_states', 'VARCHAR', '', 'Char.PolarizationAxis.stateList', 'meta.code;phys.polarization', 'Polarization states'),
+    ('pol_xel', 'BIGINT', '', 'Char.PolarizationAxis.numBins', 'meta.number', 'Elements along the polarization axis'),
+    ('facility_name', 'VARCHAR', '', 'Provenance.ObsConfig.Facility.name', 'meta.id;instr.tel', 'Telescope'),
+    ('instrument_name', 'VARCHAR', '', 'Provenance.ObsConfig.Instrument.name', 'meta.id;instr', 'Instrument'),
+]
+
+# A served table is part of ivoa.obscore when it has these.
+OBSCORE_NEEDS = ('obs_publisher_did', 'obs_collection', 'obs_id', 'dataproduct_type', 'calib_level',
+                 'access_url', 'access_format', 's_ra', 's_dec', 's_fov', 's_region')
+
+OBSCORE_ABOUT = ('The image collections of this service as one table, in the columns of the IVOA '
+                 'Observation Core data model (ObsCore 1.1).  One row for each image.')
+
+
+def obscore_view(con, ts, members, ra, dec, index, tindex):
+    """
+    ivoa.obscore:  every image table's ObsCore columns as one view, and its
+    entries in TAP_SCHEMA.  `members` is [(table, its column names)].
+
+    Beside the standard's columns the view carries the ones the service
+    searches by (the center as it is indexed, the index, the unit vector),
+    so that a cone search and a search by footprint (TAP/footprint.py) work
+    on it as on the tables themselves.  They are not principal columns.
+    """
+    extras = [c for c in [ra, dec] + ([index] if index else []) + list(UNIT_VECTOR)
+              if all(c in have for _, have in members)]
+
+    def select(table, have):
+        cols = [(f'CAST("{n}" AS {t})' if n in have else f'CAST(NULL AS {t})') + f' AS "{n}"' for n, t, *_ in OBSCORE]
+        return 'SELECT ' + ', '.join(cols + [f'"{c}"' for c in extras]) + f' FROM main."{table}"'
+
+    con.execute('CREATE SCHEMA ivoa')
+    con.execute('CREATE VIEW ivoa.obscore AS ' + ' UNION ALL '.join(select(t, have) for t, have in members))
+
+    con.execute(f"INSERT INTO {ts}.schemas VALUES ('ivoa', NULL, 'Tables of the IVOA data models.', 3)")
+    con.execute(f'INSERT INTO {ts}.tables VALUES (?, ?, ?, ?, ?, ?)',
+                ['ivoa', 'ivoa.obscore', 'view', 'obscore:ObsDataset',
+                 OBSCORE_ABOUT + '  From:  ' + ', '.join(t for t, _ in members) + '.', tindex])
+
+    standard = {n: rest for n, *rest in OBSCORE}
+    names = [t for t, _ in members]
+    marks = ', '.join('?' for _ in names)
+
+    for i, (cname, ctype) in enumerate((r[0], r[1]) for r in con.execute('DESCRIBE ivoa.obscore').fetchall()):
+        dtype, fmt = tap_type(ctype)
+        if dtype == 'char':
+            # As wide as the widest of the tables it is made of.
+            wide = con.execute(f"SELECT max(TRY_CAST(replace(format, 's', '') AS INTEGER)) FROM {ts}.columns "
+                               f"WHERE column_name = ? AND datatype = 'char' AND table_name IN ({marks})",
+                               [cname] + names).fetchone()[0]
+            fmt = f'{wide or 32}s'
+        if cname in (ra, dec, 's_ra', 's_dec'):
+            fmt = '14.8f'
+        if cname in standard:
+            _, unit, utype, ucd, description = standard[cname]
+            row = [description, 'obscore:' + utype, unit, ucd, 1, 1]
+        else:
+            row = con.execute(f'SELECT description, utype, unit, ucd, 0, 0 FROM {ts}.columns '
+                              f'WHERE table_name = ? AND column_name = ?', [names[0], cname]).fetchone()
+        con.execute(f'INSERT INTO {ts}.columns VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
+                    ['ivoa.obscore', cname, dtype] + list(row) + [fmt, i + 1])
+
+
 def tap_type(duck_type):
     """(TAP_SCHEMA datatype, output format) for a DuckDB column type."""
 
@@ -260,7 +360,8 @@ def main():
             return str(e)
 
     listing = [(name, path, files_of(path), footers_of(path)) for name, path, _ in tables]
-    signature = hashlib.sha256(repr(listing).encode()).hexdigest()
+    # (and what this tool makes of them:  raise the number when that changes.)
+    signature = hashlib.sha256((repr(listing) + ' made:2').encode()).hexdigest()
     signature_file = args.db + '.files'
 
     if (args.if_changed and os.path.exists(args.db) and os.path.exists(signature_file)
@@ -292,6 +393,7 @@ def main():
 
     tindex = 0
     ra, dec = args.racol, args.deccol
+    images = []         # the tables that are image collections
 
     for name, path, discovered in tables:
 
@@ -371,8 +473,26 @@ def main():
                         [name, cname, dtype, known.get('description', ''), known.get('utype'),
                          known.get('unit', ''), known.get('ucd'), 0, principal, fmt, i + 1])
 
+        if all(c in have for c in OBSCORE_NEEDS):
+            images.append((name, {c[0] for c in cols}))
+
         print(f'{name}: {len(cols)} columns from {path}' + ('  (discovered)' if discovered else ''))
         say(name, path, True, '', warnings)
+
+    # The image collections together, under the name a client looks for.
+    if images:
+        try:
+            tindex += 1
+            obscore_view(con, ts, images, ra, dec, (args.require_column or [None])[0], tindex)
+            print('ivoa.obscore: ' + ', '.join(t for t, _ in images))
+        except Exception as e:
+            # The tables themselves are served all the same.
+            con.execute('DROP SCHEMA IF EXISTS ivoa CASCADE')
+            for t in ('schemas', 'tables', 'columns'):
+                key = 'schema_name' if t == 'schemas' else 'table_name'
+                con.execute(f"DELETE FROM {ts}.{t} WHERE {key} IN ('ivoa', 'ivoa.obscore')")
+            images = []
+            print(f'no ivoa.obscore: {e}', file=sys.stderr)
 
     for i, t in enumerate(['schemas', 'tables', 'columns', 'keys', 'key_columns']):
         con.execute(f'INSERT INTO {ts}.tables VALUES (?, ?, ?, NULL, ?, ?)',
@@ -395,6 +515,16 @@ def main():
         os.remove(tmp + '.wal')
     with open(signature_file, 'w') as f:
         f.write(signature + '\n')
+
+    # Whether the service has ivoa.obscore, for the capabilities document,
+    # which is written without opening the database (TAP/obscore.py).
+    marker = args.db + '.obscore'
+    if images:
+        with open(marker + '.new', 'w') as f:
+            f.write('\n'.join(t for t, _ in images) + '\n')
+        os.replace(marker + '.new', marker)
+    elif os.path.exists(marker):
+        os.remove(marker)
 
     print(f'wrote {args.db}')
 
