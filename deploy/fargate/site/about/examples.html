@@ -17,7 +17,7 @@
   <h1>Using the TAP service</h1>
   <p class="lede">The service speaks the IVOA Table Access Protocol, so any TAP client works with it.  Queries are written in ADQL.</p>
   <div class="addr"><code class="tapurl">https://aiab.ipac.caltech.edu/TAP</code><button class="copy" type="button">Copy</button></div>
-  <p class="toc"><a href="#pyvo">pyvo</a><a href="#upload">Your own table</a><a href="#astroquery">astroquery</a><a href="#curl">curl</a><a href="#topcat">TOPCAT</a><a href="#async">Sync and async</a><a href="#refused">Refusals</a><a href="#know">Worth knowing</a></p>
+  <p class="toc"><a href="#pyvo">pyvo</a><a href="#upload">Your own table</a><a href="#astroquery">astroquery</a><a href="#curl">curl</a><a href="#topcat">TOPCAT</a><a href="#images">Images</a><a href="#async">Sync and async</a><a href="#refused">Refusals</a><a href="#know">Worth knowing</a></p>
 
   <section id="pyvo">
     <h2>pyvo</h2>
@@ -89,6 +89,30 @@ curl -s https://aiab.ipac.caltech.edu/TAP/capabilities</pre>
   <section id="topcat">
     <h2>TOPCAT</h2>
     <p>In the VO menu choose "Table Access Protocol (TAP) Query", enter the address above as the TAP URL and press "Use Service".  The tables and their columns appear on the left;  type ADQL below and press "Run Query".  A table already loaded in TOPCAT can be used in a query as <code>TAP_UPLOAD.t1</code>.</p>
+  </section>
+
+  <section id="images">
+    <h2>Images</h2>
+    <p>An image collection is a table with one row for each image, in the columns of the IVOA ObsCore data model:  where the image is, what it covers (<code>s_region</code>, its four corners), and the address of its FITS file (<code>access_url</code>).  All the collections together are the table <code>ivoa.obscore</code>.</p>
+    <p>An image is found by what it covers, not by its center.  Two conditions do it, with numbers for the position:</p>
+<pre><span class="c">-- the images that cover a position</span>
+SELECT obs_id, instrument_name, access_url FROM ivoa.obscore
+WHERE CONTAINS(POINT('ICRS', 85.4, -2.3), s_region) = 1
+
+<span class="c">-- the images that a circle of 0.1 degrees touches</span>
+SELECT obs_id, instrument_name, access_url FROM ivoa.obscore
+WHERE INTERSECTS(CIRCLE('ICRS', 85.4, -2.3, 0.1), s_region) = 1</pre>
+    <p>The same search without ADQL, by the IVOA image protocol (Simple Image Access 2), from pyvo or curl:</p>
+<pre>import pyvo
+images = pyvo.dal.SIA2Service("https://aiab.ipac.caltech.edu/sia").search(pos=(85.4, -2.3, 0.1))
+for image in images:
+    print(image.obs_id, image.instrument_name, image.access_url)
+
+<span class="c"># the first image, opened from its address</span>
+from astropy.io import fits
+hdus = fits.open(images[0].access_url)</pre>
+<pre>curl -s "https://aiab.ipac.caltech.edu/sia/query?POS=CIRCLE+85.4+-2.3+0.1&amp;INSTRUMENT=PACS"</pre>
+    <p>The image protocol takes <code>POS=CIRCLE longitude latitude radius</code> (degrees), <code>BAND</code> (meters), <code>TIME</code> (MJD), <code>COLLECTION</code>, <code>INSTRUMENT</code>, <code>FACILITY</code>, <code>TARGET</code>, <code>CALIB</code>, <code>FOV</code>, <code>EXPTIME</code>, <code>ID</code> and <code>MAXREC</code>, and answers with a VOTable.  <code>POS=RANGE</code> and <code>POS=POLYGON</code> are not answered yet.</p>
   </section>
 
   <section id="async">
