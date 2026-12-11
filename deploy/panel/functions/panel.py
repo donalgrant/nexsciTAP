@@ -515,7 +515,7 @@ def view_load(params):
             'limits': {k: params_now.get(k) for k in
                        ('ClientLimit', 'AsyncLimit', 'AsyncClientLimit', 'TotalLimit', 'FireflyLimit', 'FireflyAsyncLimit',
                         'QueryMemory', 'QueryTimeout', 'MaxRecLimit', 'DownloadLimit', 'FireflyDownloadLimit',
-                        'TotalDownloadLimit', 'ResultSize', 'ProcessMemory', 'WorkAreaAlarmGB')}}
+                        'TotalDownloadLimit', 'ResultSize', 'ProcessMemory', 'WorkAreaAlarmGB', 'CutoutSize', 'PreviewSize')}}
 
 
 SHARED_CLIENT = '127.0.0.1'         # Firefly, asking from inside the task for all of its users
@@ -1624,6 +1624,14 @@ def _result_size(v):
     return t
 
 
+def _image_size(v):
+    """What is read of an image for one cutout or preview: 1MB to 16GB."""
+    t = _volume(v)
+    if t == '0' or t.endswith('TB') or not 1 <= float(t[:-2]) * (1000 if t.endswith('GB') else 1) <= 16000:
+        raise ValueError('a size from 1MB to 16GB')
+    return t
+
+
 BLOCKED_MOST = 50
 
 
@@ -1699,6 +1707,8 @@ LIMITS = {
     'FireflyDownloadLimit': ('service', _volume, "volume sent to all of Firefly's users in a day"),
     'TotalDownloadLimit': ('service', _volume, 'volume sent to all clients together in a day'),
     'ResultSize': ('service', _result_size, 'the most one result may be'),
+    'CutoutSize': ('service', _image_size, 'the most of an image read for one cutout'),
+    'PreviewSize': ('service', _image_size, 'the most of an image read for one preview'),
     'ProcessMemory': ('service', _process_memory, "memory, one request's process"),
     'WorkAreaAlarmGB': ('service', _whole(1, 1000), 'gigabytes in the work area that raise an alarm'),
     'RateLimit': ('firewall', _whole(10, 1000000), 'requests in five minutes, one address'),

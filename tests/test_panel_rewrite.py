@@ -677,3 +677,11 @@ def test_image_requests_are_counted_by_kind_and_their_failures_listed(panel):
     assert kinds['Cutouts']['medianMs'] == 900 and kinds['Links']['medianMs'] is None
     assert kinds['Files']['n'] == 1 and kinds['Previews']['bytes'] == 300
     assert [f['err'] for f in got['failed']] == ['No image has that ID.']
+
+
+def test_the_image_limits_are_sizes_within_bounds(panel):
+    assert panel.limit_changes({'CutoutSize': '512mb', 'PreviewSize': '4GB'}, {'service': {'CutoutSize': '256MB', 'PreviewSize': '2GB'}}) \
+        == {'service': {'CutoutSize': ('256MB', '512MB'), 'PreviewSize': ('2GB', '4GB')}}
+    for bad in ('0', '100GB', '1TB', 'lots', '0.5MB'):
+        with pytest.raises(panel.Refused):
+            panel.limit_changes({'CutoutSize': bad}, {'service': {'CutoutSize': '256MB'}})

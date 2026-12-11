@@ -39,10 +39,18 @@ TIMEOUT = 30                        # seconds for one read from another server
 
 def most():
     """Bytes of an image that one cutout may read (the rows its box spans)."""
+    return _size(os.environ.get('CUTOUT_BYTES', ''), 256 * 1024 * 1024)
+
+
+def _size(text, otherwise):
+    """A number of bytes, written as a number or like 256MB;  otherwise if it is neither or is nothing."""
+    from TAP import volume
+    text = (text or '').strip()
     try:
-        return int(os.environ.get('CUTOUT_BYTES', '') or 256 * 1024 * 1024)
-    except ValueError:
-        return 256 * 1024 * 1024
+        n = int(text) if text.isdigit() else volume.parse_size(text)
+    except (ValueError, TypeError):
+        n = 0
+    return n if n and n > 0 else otherwise
 
 
 class CutoutError(Exception):
@@ -328,6 +336,12 @@ class _Remote:
             raise CutoutError('The archive that holds this image did not answer.', 502)
 
 
+def packed(access_url, access_format=''):
+    """Is the file compressed whole (gzip and the like), by its name or its format?  Such a file cannot be read in part."""
+    path = urlsplit(access_url or '').path.lower()
+    return path.endswith(('.gz', '.fz', '.bz2', '.z', '.zip')) or (access_format or '').lower() in ('application/gzip', 'application/x-gzip')
+
+
 def reader(access_url, own_hosts=(), s3=None, served=None, deadline=None):
     """
     read(first, last) -> bytes for the file at access_url, and whether it is one of ours.
@@ -341,6 +355,9 @@ def reader(access_url, own_hosts=(), s3=None, served=None, deadline=None):
     parts = urlsplit(access_url)
     if parts.scheme not in ('http', 'https') or not parts.netloc:
         raise CutoutError('The image has no address this service can read.', 404)
+    if packed(access_url):
+        raise CutoutError('This image file is stored compressed, which cannot be read in part, so neither a cutout nor a '
+                          'preview is made of it.  Fetch the file by its access_url.')
 
     if parts.path.startswith('/data/') and parts.hostname in own_hosts and datafiles.configured():
         try:

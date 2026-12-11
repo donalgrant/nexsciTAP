@@ -182,3 +182,10 @@ def test_a_portal_is_given_the_pictures_by_the_public_address():
     body = datalink.links('http://localhost', [ROW[0]], {ROW[0]: ROW}, public='https://service.example').decode()
     assert body.count('https://service.example/preview/image?ID=') == 2 and 'http://localhost/preview' not in body
     assert 'value="http://localhost/soda/sync"' in body
+
+
+def test_a_file_compressed_whole_has_its_file_and_nothing_made_from_it():
+    row = ('ivo://t/z#0', 'https://irsa.example/obs1/acis_img.fits.gz', 'application/gzip', 12, 150.0, 2.0,
+           'POLYGON ICRS 150.1 1.9 150.1 2.1 149.9 2.1 149.9 1.9')
+    text = datalink.links('https://aiab.example', ['ivo://t/z#0'], {'ivo://t/z#0': row}).decode()
+    assert text.count('<TR>') == 1 and '#this' in text and '#cutout' not in text and '#preview' not in text

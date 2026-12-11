@@ -450,3 +450,21 @@ def test_the_deployment_never_sets_the_tests_switch():
     for path in list((root / 'deploy').rglob('*')) + list((root / 'tools').rglob('*')):
         if path.is_file() and path.suffix in ('.yaml', '.yml', '.sh', '.py', '.template', '.json', ''):
             assert 'FETCH_PRIVATE_FOR_TESTS' not in path.read_text(errors='replace'), path
+
+
+def test_a_file_compressed_whole_is_refused_with_the_reason():
+    for address in ('https://irsa.example/obs1/acis_img.fits.gz', 'https://irsa.example/a.fits.fz'):
+        with pytest.raises(cutout.CutoutError, match='compressed') as e:
+            cutout.reader(address)
+        assert e.value.status == 400
+    assert cutout.packed('https://x.example/a.fits', 'application/gzip') and not cutout.packed('https://x.example/a.fits', 'image/fits')
+
+
+def test_the_size_limits_are_written_as_a_number_or_like_256MB(monkeypatch):
+    from TAP import preview
+    for text, n in (('', 256 * 1024 ** 2), ('1000', 1000), ('512MB', cutout._size('512MB', 1)), ('junk', 256 * 1024 ** 2), ('0', 256 * 1024 ** 2)):
+        monkeypatch.setenv('CUTOUT_BYTES', text)
+        assert cutout.most() == n, text
+    assert cutout._size('512MB', 1) in (512 * 1000 ** 2, 512 * 1024 ** 2)
+    monkeypatch.setenv('PREVIEW_BYTES', '1GB')
+    assert preview.most() == cutout._size('1GB', 1) > 900_000_000

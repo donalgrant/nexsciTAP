@@ -233,6 +233,23 @@ Parameters:
       The most one query's result may be (0 = no limit).  MaxRecLimit bounds
       its rows, not its width, and results are written to the work area,
       which bills by the gigabyte.  A query over it fails with a message.
+  CutoutSize:
+    Type: String
+    Default: '256MB'
+    AllowedPattern: '^[0-9]+(\.[0-9]+)?(MB|GB)$'
+    Description: >
+      The most of an image the service reads to make one cutout:  the rows
+      the region spans, at the image's full width.  What is read is read from
+      the bucket or from the archive that holds the image, and counts toward
+      the client's volume for the day.
+  PreviewSize:
+    Type: String
+    Default: '2GB'
+    AllowedPattern: '^[0-9]+(\.[0-9]+)?(MB|GB)$'
+    Description: >
+      The most of an image the service reads to make one preview.  An image
+      over 64 MB is pictured from one row in each block, so this bounds very
+      large images only.
   WorkAreaAlarmGB:
     Type: Number
     Default: 20
@@ -792,6 +809,8 @@ Resources:
             - {Name: SHARED_VOLUME_LIMIT, Value: !Ref FireflyDownloadLimit}
             - {Name: TOTAL_VOLUME_LIMIT, Value: !Ref TotalDownloadLimit}
             - {Name: TAP_RESULT_BYTES, Value: !Ref ResultSize}
+            - {Name: CUTOUT_BYTES, Value: !Ref CutoutSize}
+            - {Name: PREVIEW_BYTES, Value: !Ref PreviewSize}
             - {Name: CLIENT_LIMIT, Value: !Ref ClientLimit}
             - {Name: TOTAL_LIMIT, Value: !Ref TotalLimit}
             - {Name: MAX_REQUESTS, Value: '16'}

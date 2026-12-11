@@ -41,11 +41,8 @@ KEEP_DAYS = 30                      # a kept preview older than this is made aga
 
 
 def most():
-    """The most bytes of an image read for one preview (PREVIEW_BYTES;  default 2 GB)."""
-    try:
-        return max(1, int(os.environ.get('PREVIEW_BYTES', str(2 * 1024 ** 3))))
-    except ValueError:
-        return 2 * 1024 ** 3
+    """The most bytes of an image read for one preview (PREVIEW_BYTES, a number or like 2GB;  default 2 GB)."""
+    return cutout._size(os.environ.get('PREVIEW_BYTES', ''), 2 * 1024 ** 3)
 
 
 def request(pairs):
@@ -122,17 +119,18 @@ def render(read, hdu, size=DEFAULT_SIZE):
         raise cutout.CutoutError('The image file is not as its table describes it.', 502)
     nx, ny = dims[0], dims[1]
     step = abs(bitpix) // 8
-    if nx * ny * step > most():
-        raise cutout.CutoutError(f'This image is {nx * ny * step / 1e6:,.0f} MB, and a preview is made of at most '
-                                 f'{most() / 1e6:,.0f} MB.', 413)
     kind = np.dtype({8: 'u1', 16: '>i2', 32: '>i4', 64: '>i8', -32: '>f4', -64: '>f8'}[bitpix])
 
     k = max(1, -(-max(nx, ny) // size))             # image pixels to a side of one of the picture's
     px, py = -(-nx // k), -(-ny // k)
     total = np.zeros((py, px), dtype=np.float64)
     count = np.zeros((py, px), dtype=np.int64)
-    if nx * ny * step > SAMPLE_OVER and k > 1 and nx * step > ROW_MOST:
-        raise cutout.CutoutError('This image is too wide for a preview to be made of it.', 413)
+    # The limit is on what is read:  the whole image, or for a large one a row of each block (py rows).
+    sampled = nx * ny * step > SAMPLE_OVER and k > 1
+    reads = py * nx * step if sampled else nx * ny * step
+    if reads > most() or (sampled and nx * step > ROW_MOST):
+        raise cutout.CutoutError(f'A preview of this image would read {reads / 1e6:,.0f} MB of it, and at most '
+                                 f'{most() / 1e6:,.0f} MB is read for one.', 413)
     if nx * ny * step > SAMPLE_OVER and k > 1:
         return _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py)
     rows_at_once = max(k, (PIECE // (nx * step)) // k * k)

@@ -124,6 +124,8 @@ def links(base, idents, found, overflow=False, public=None):
         size = int(row[3]) * 1024 if row[3] is not None else None
         rows.append(_row((ident, row[1], None, None, 'The image file', '#this', None,
                           row[2] or 'application/fits', size, '#image', 'false', 'true')))
+        if cutout.packed(row[1], row[2]):           # a file compressed whole:  the file itself, and nothing made from it
+            continue
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
                                    ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
                                     % preview.THUMBNAIL_SIZE)):
