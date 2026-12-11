@@ -25,10 +25,10 @@ def test_the_links_of_an_image_are_its_file_and_its_cutouts():
     body = datalink.links('http://here', ['ivo://t/a#0', 'ivo://t/none'], {'ivo://t/a#0': ROW})
     doc = _table(body)
     rows = doc.get_first_table().to_table()
-    assert list(rows['semantics']) == ['#this', '#cutout', '#this']
+    assert list(rows['semantics']) == ['#this', '#preview', '#thumbnail', '#cutout', '#this']
     assert rows['access_url'][0] == ROW[1] and rows['content_length'][0] == 12 * 1024 and rows['content_type'][0] == 'image/fits'
-    assert rows['service_def'][1] == 'cutout1' and not rows['access_url'][1]
-    assert rows['error_message'][2].startswith('NotFoundFault') and rows['ID'][2] == 'ivo://t/none'
+    assert rows['service_def'][3] == 'cutout1' and not rows['access_url'][3] and rows['access_url'][1] == 'http://here/preview/image?ID=ivo%3A%2F%2Ft%2Fa%230'
+    assert rows['error_message'][4].startswith('NotFoundFault') and rows['ID'][4] == 'ivo://t/none'
     # Each row is a link, a service or an error, and never two of them.
     for r in rows:
         assert sum(bool(r[c]) for c in ('access_url', 'service_def', 'error_message')) == 1
@@ -81,11 +81,11 @@ def test_links_through_the_service(service):  # noqa: F811
     r = requests.get(base + '/datalink/links', params=[('ID', 'ivo://t/a#1'), ('ID', 'ivo://t/nothing')], timeout=30)
     assert r.status_code == 200 and r.headers['Content-Type'] == datalink.CONTENT_TYPE
     rows = _table(r.content).get_first_table().to_table()
-    assert list(rows['semantics']) == ['#this', '#cutout', '#this']
-    assert rows['access_url'][0].endswith('/a.fits') and rows['error_message'][2].startswith('NotFoundFault')
+    assert list(rows['semantics']) == ['#this', '#preview', '#thumbnail', '#cutout', '#this']
+    assert rows['access_url'][0].endswith('/a.fits') and rows['error_message'][4].startswith('NotFoundFault')
     assert f'value="{base}/soda/sync"' in r.text
     # As a form;  with no image named, the table and no rows.
-    assert requests.post(base + '/datalink/links', data={'ID': 'ivo://t/a#1'}, timeout=30).text.count('<TR>') == 2
+    assert requests.post(base + '/datalink/links', data={'ID': 'ivo://t/a#1'}, timeout=30).text.count('<TR>') == 4
     assert requests.get(base + '/datalink/links', timeout=30).text.count('<TR>') == 0
     assert requests.get(base + '/datalink/links', params={'ID': 'x', 'RESPONSEFORMAT': 'text/csv'}, timeout=30).status_code == 400
     assert requests.delete(base + '/datalink/links', timeout=30).status_code == 404
@@ -103,7 +103,7 @@ def test_a_search_leads_a_client_to_the_cutout(service):  # noqa: F811
         result = pyvo.dal.TAPService(base + '/TAP').search("SELECT obs_publisher_did, obs_id FROM ivoa.obscore WHERE obs_id = 'ivo://t/a#1'")
         assert len(result) == 1
         links = next(result.iter_datalinks())
-        assert sorted(row.semantics for row in links) == ['#cutout', '#this']
+        assert sorted(row.semantics for row in links) == ['#cutout', '#preview', '#this', '#thumbnail']
         proc = links.get_first_proc()
         got = proc.process(circle=(150.05, 20.03, 0.02)).read()
     direct = requests.get(base + '/soda/sync', params={'ID': 'ivo://t/a#1', 'CIRCLE': '150.05 20.03 0.02'}, timeout=30).content
@@ -170,6 +170,6 @@ def test_only_a_portals_requests_get_the_links_form(service, monkeypatch):  # no
     rows = _table(portal.content).get_first_table().to_table()
     assert rows['access_format'][0] == datalink.CONTENT_TYPE and rows['access_url'][0].startswith(base + '/datalink/links?ID=ivo%3A')
     links = _table(requests.get(rows['access_url'][0], timeout=30).content).get_first_table().to_table()     # and that address answers
-    assert sorted(links['semantics']) == ['#cutout', '#this'] and 'fits' in links['content_type'][list(links['semantics']).index('#this')]
+    assert sorted(links['semantics']) == ['#cutout', '#preview', '#this', '#thumbnail'] and 'fits' in links['content_type'][list(links['semantics']).index('#this')]
     # In CSV the portal gets what everyone gets.
     assert '/a.fits' in requests.get(base + '/TAP/sync', params={**q, 'FORMAT': 'csv'}, headers={'X-Client': 'portal'}, timeout=30).text

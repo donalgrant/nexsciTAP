@@ -1,0 +1,190 @@
+"""
+A picture of an image:  a PNG a browser shows, for choosing among images
+without fetching any.
+
+    /preview/image?ID=<obs_publisher_did>[&SIZE=512]
+
+SIZE is the longer side in pixels, 32 to 1024.  The picture is the whole
+image, each of its pixels the mean of a block of the image's, north as
+the image has it (the first row of the FITS image at the bottom), in
+shades of gray between the image's 0.5th and 99.5th percentiles on a
+curve that lifts the faint end.  Pixels with no value are transparent.
+
+A preview is made when it is first asked for and kept in the work area,
+so the second asking costs nothing.  Making one reads the image's pixels
+once, in pieces, from where the table says the file is (the bucket, or
+another archive):  a few megabytes for most images, hundreds for a large
+mosaic, which then takes some seconds the first time.  Nothing is added
+to the ingest and no table changes:  a collection already served has
+previews at once.
+
+The links of an image (TAP/datalink.py) name its preview and a smaller
+thumbnail, so a client finds them as it finds the cutout.
+"""
+import hashlib
+import os
+import struct
+import time
+import zlib
+
+from TAP import cutout
+
+SIZES = (32, 1024)
+DEFAULT_SIZE = 512
+THUMBNAIL_SIZE = 128
+PIECE = 16 * 1024 * 1024            # bytes of the image read at a time
+KEEP_DAYS = 30                      # a kept preview older than this is made again
+
+
+def most():
+    """The most bytes of an image read for one preview (PREVIEW_BYTES;  default 2 GB)."""
+    try:
+        return max(1, int(os.environ.get('PREVIEW_BYTES', str(2 * 1024 ** 3))))
+    except ValueError:
+        return 2 * 1024 ** 3
+
+
+def request(pairs):
+    """(ID, size) from a request's parameters;  CutoutError(400) if it cannot be answered."""
+    ids, size = [], DEFAULT_SIZE
+    for name, value in pairs:
+        name = name.upper()
+        if name == 'ID':
+            ids.append(value.strip())
+        elif name == 'SIZE':
+            try:
+                size = int(value)
+            except ValueError:
+                size = -1
+            if not SIZES[0] <= size <= SIZES[1]:
+                raise cutout.CutoutError(f'SIZE is the longer side of the picture in pixels, {SIZES[0]} to {SIZES[1]}.')
+        elif name == 'RESPONSEFORMAT':
+            if value.split(';')[0].strip().lower() not in ('', 'png', 'image/png'):
+                raise cutout.CutoutError('A preview is a PNG picture (image/png).')
+    if len(ids) != 1 or not ids[0]:
+        raise cutout.CutoutError('Give one ID:  the obs_publisher_did of the image.')
+    return ids[0], size
+
+
+def png(gray, alpha):
+    """A PNG file of 8-bit gray with transparency:  two arrays of the same shape, rows from the top."""
+    import numpy as np
+    ny, nx = gray.shape
+    rows = np.empty((ny, 1 + 2 * nx), dtype=np.uint8)
+    rows[:, 0] = 0                                  # each row unfiltered
+    rows[:, 1::2] = gray
+    rows[:, 2::2] = alpha
+
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
+
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', nx, ny, 8, 4, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(rows.tobytes(), 6)) + chunk(b'IEND', b''))
+
+
+def shades(values):
+    """(gray, alpha) for an array of values, NaN where there is none:  rows from the top."""
+    import numpy as np
+    have = np.isfinite(values)
+    out = np.zeros(values.shape, dtype=np.float64)
+    if have.any():
+        lo, hi = np.percentile(values[have], (0.5, 99.5))
+        if hi > lo:
+            x = np.clip((values[have] - lo) / (hi - lo), 0.0, 1.0)
+            out[have] = np.arcsinh(10.0 * x) / np.arcsinh(10.0)
+        else:
+            out[have] = 0.5                         # every pixel the same
+    gray = np.round(out * 255).astype(np.uint8)
+    return gray[::-1], np.where(have, 255, 0).astype(np.uint8)[::-1]
+
+
+def render(read, hdu, size=DEFAULT_SIZE):
+    """
+    The preview of header-data unit `hdu` of the file `read` reads, as
+    (PNG bytes, {'read': bytes of the image read, 'shape': (nx, ny) of the picture}).
+    """
+    import numpy as np
+    h, start = cutout.find_hdu(read, hdu)
+    try:
+        if h.get('ZIMAGE') or str(h.get('XTENSION', 'IMAGE')).strip() != 'IMAGE':
+            raise cutout.CutoutError('This image is stored compressed, and no preview is made of it.')
+        naxis, bitpix = int(h['NAXIS']), int(h['BITPIX'])
+        dims = [int(h[f'NAXIS{i}']) for i in range(1, naxis + 1)]
+        if naxis < 2 or any(d != 1 for d in dims[2:]) or bitpix not in (8, 16, 32, 64, -32, -64) or min(dims[:2]) < 1:
+            raise cutout.CutoutError('A preview is made of a two-dimensional image, and this is not one.')
+        blank = h.get('BLANK') if bitpix > 0 else None
+    except (KeyError, ValueError, TypeError):
+        raise cutout.CutoutError('The image file is not as its table describes it.', 502)
+    nx, ny = dims[0], dims[1]
+    step = abs(bitpix) // 8
+    if nx * ny * step > most():
+        raise cutout.CutoutError(f'This image is {nx * ny * step / 1e6:,.0f} MB, and a preview is made of at most '
+                                 f'{most() / 1e6:,.0f} MB.', 413)
+    kind = np.dtype({8: 'u1', 16: '>i2', 32: '>i4', 64: '>i8', -32: '>f4', -64: '>f8'}[bitpix])
+
+    k = max(1, -(-max(nx, ny) // size))             # image pixels to a side of one of the picture's
+    px, py = -(-nx // k), -(-ny // k)
+    total = np.zeros((py, px), dtype=np.float64)
+    count = np.zeros((py, px), dtype=np.int64)
+    rows_at_once = max(k, (PIECE // (nx * step)) // k * k)
+    got_bytes = 0
+    for y in range(0, ny, rows_at_once):
+        rows = min(rows_at_once, ny - y)
+        first = start + y * nx * step
+        got = read(first, first + rows * nx * step - 1)
+        if len(got) != rows * nx * step:
+            raise cutout.CutoutError('The image file is shorter than its header says.', 502)
+        got_bytes += len(got)
+        part = np.frombuffer(got, dtype=kind).reshape(rows, nx)
+        good = np.isfinite(part) if bitpix < 0 else (part != blank if blank is not None else np.ones(part.shape, dtype=bool))
+        values = np.where(good, part, 0).astype(np.float64)
+        # Whole blocks of k by k are summed by reshaping;  the rows and columns left over are padded with nothing.
+        pad_y, pad_x = -rows % k, -nx % k
+        if pad_y or pad_x:
+            values = np.pad(values, ((0, pad_y), (0, pad_x)))
+            good = np.pad(good, ((0, pad_y), (0, pad_x)))
+        by, bx = values.shape[0] // k, values.shape[1] // k
+        at = y // k
+        total[at:at + by] += values.reshape(by, k, bx, k).sum(axis=(1, 3))
+        count[at:at + by] += good.reshape(by, k, bx, k).sum(axis=(1, 3))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        mean = np.where(count > 0, total / count, np.nan)
+    return png(*shades(mean)), {'read': got_bytes, 'shape': (px, py)}
+
+
+# ------------------------------------------------------------------------------- kept previews
+
+def kept_path(workdir, ident, address, hdu, size):
+    """Where the preview of this image at this size is kept.  The file's address is part of the name:  a table ingested again
+    with other files gets new previews."""
+    name = hashlib.sha256('\n'.join((ident, address or '', str(hdu), str(size))).encode('utf-8', 'replace')).hexdigest()
+    return os.path.join(workdir, 'TAP', '.previews', name[:2], name + '.png')
+
+
+def kept(path):
+    """The kept preview, or None if there is none or it is old."""
+    try:
+        if time.time() - os.path.getmtime(path) > KEEP_DAYS * 86400:
+            return None
+        with open(path, 'rb') as f:
+            body = f.read()
+        return body if body.startswith(b'\x89PNG') else None
+    except OSError:
+        return None
+
+
+def keep(path, body):
+    """Keep a preview, whole or not at all.  A preview that cannot be kept is only made again next time."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        other = f'{path}.{os.getpid()}'
+        with open(other, 'wb') as f:
+            f.write(body)
+        os.replace(other, path)
+    except OSError:
+        pass
+
+
+def address(base, ident, size=None):
+    from urllib.parse import quote
+    return f'{base}/preview/image?ID={quote(ident, safe="")}' + (f'&SIZE={size}' if size else '')

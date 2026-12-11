@@ -138,6 +138,8 @@ if [ "$WORK_RETENTION_DAYS" -gt 0 ]; then
           # own spill directory behind.  No request lives two hours.
           as_tap find /var/lib/tap/tmp -mindepth 1 -maxdepth 1 -type d -name 'q[0-9]*' \
                  -mmin +120 -exec rm -rf {} + 2>/dev/null || true
+          # Pictures of images kept by TAP/preview.py are made again when asked for.
+          as_tap find /work/TAP/.previews -type f -mtime +30 -delete 2>/dev/null || true
           sleep 3600
       done ) &
 fi

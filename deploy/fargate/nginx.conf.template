@@ -136,6 +136,15 @@ server {
         proxy_set_header Host $http_host;
     }
 
+    # Pictures of images (TAP/preview.py), made by the TAP server and kept in its work area.
+    location /preview/ {
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 600s;
+    }
+
     # Files of an image collection.  The server answers with a redirect to
     # the bucket (TAP/datafiles.py);  no file passes through here.
     location /data/ {

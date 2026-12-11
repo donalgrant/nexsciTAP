@@ -404,6 +404,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/datalink/'):
             return self._datalink(path[len('/datalink'):].rstrip('/'), parts.query)
 
+        if path.startswith('/preview/'):
+            return self._preview(path[len('/preview'):].rstrip('/'), parts.query)
+
         self.send_error(404)
 
     def _sia(self, what, query):
@@ -627,6 +630,85 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 self._sent(client, sent)
                 log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=sent, note={'q': asked, 'n': len(found)})
+        finally:
+            self._release()
+
+    def _preview(self, what, query):
+        """
+        A picture of an image (TAP/preview.py):  made on the first asking
+        and kept in the work area.  The limits apply as to a cutout, and
+        what is sent is counted and recorded.
+        """
+        if what != '/image' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import cutout, preview
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/preview/image', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        try:
+            ident, size = preview.request(pairs)
+        except cutout.CutoutError as e:
+            return refuse(str(e), e.status)
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if PROCESS_MEMORY > 0:
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_DATA, (PROCESS_MEMORY, PROCESS_MEMORY))
+            except (ImportError, ValueError, OSError) as e:
+                sys.stderr.write(f'no memory limit set for the request: {e!r}\n')
+
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                row = self._images([ident], ('obs_publisher_did', 'access_url', 'hdu')).get(ident)
+            except Exception as e:
+                sys.stderr.write(f'preview: the image was not looked up: {e!r}\n')
+                return refuse('The image could not be looked up.  Try again shortly.', 503)
+            if row is None:
+                return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
+            _, address, hdu = row
+
+            path = preview.kept_path(self.workdir, ident, address, int(hdu or 0), size)
+            body, note = preview.kept(path), {'q': asked}
+            if body is None:
+                try:
+                    read, _ = cutout.reader(address, self.own_hosts)
+                    body, about = preview.render(read, int(hdu or 0), size)
+                except cutout.CutoutError as e:
+                    return refuse(str(e), e.status)
+                except MemoryError:
+                    return refuse('This preview needs more memory than a request may have.', 413)
+                preview.keep(path, body)
+                note['read'] = about['read']
+
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'private, max-age=3600')
+            self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent)
+                log_query(self.command, '/preview/image', client, started, 0, None, False, sent=sent, note=note)
         finally:
             self._release()
 

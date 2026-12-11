@@ -23,7 +23,7 @@ import re
 from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
 
-from TAP import cutout, footprint
+from TAP import cutout, footprint, preview
 
 STANDARD_ID = 'ivo://ivoa.net/std/DataLink#links-1.1'
 CONTENT_TYPE = 'application/x-votable+xml;content=datalink'
@@ -122,6 +122,11 @@ def links(base, idents, found, overflow=False):
         size = int(row[3]) * 1024 if row[3] is not None else None
         rows.append(_row((ident, row[1], None, None, 'The image file', '#this', None,
                           row[2] or 'application/fits', size, '#image', 'false', 'true')))
+        for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
+                                   ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
+                                    % preview.THUMBNAIL_SIZE)):
+            rows.append(_row((ident, preview.address(base, ident, size), None, None, about, local, None,
+                              'image/png', None, None, 'false', 'true')))
         name = 'cutout%d' % (len(services) + 1)
         services.append(_cutout_service(name, base, ident, row))
         rows.append(_row((ident, None, name, None, 'A part of the image, in its own pixels', '#cutout', None,

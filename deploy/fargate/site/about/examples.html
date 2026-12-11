@@ -123,6 +123,9 @@ hdus = fits.open(io.BytesIO(cut.content))        <span class="c"># status 204 an
 <pre>links = next(images.iter_datalinks())            <span class="c"># the links of the first image</span>
 cut = links.get_first_proc().process(circle=(85.4, -2.3, 0.02))
 hdus = fits.open(io.BytesIO(cut.read()))</pre>
+    <p>The links also name a picture of each image, to look at before fetching anything:  <code>/preview/image?ID=...</code> answers with a PNG of the whole image (up to 512 pixels a side;  <code>SIZE=</code> 32 to 1024).  The first asking for a large mosaic takes some seconds;  after that the picture is kept.</p>
+<pre>https://aiab.ipac.caltech.edu/preview/image?ID=ivo%3A%2F%2Faiab%2FHOPS%3FGroup_081_HPF_PACS70.fits%231&amp;SIZE=256
+<span class="c"># an address a browser shows, or the source of an image in a page</span></pre>
   </section>
 
   <section id="async">
