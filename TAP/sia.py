@@ -20,6 +20,8 @@ POS may be a CIRCLE, a RANGE of longitude and latitude, or a convex POLYGON.
 """
 
 import math
+import os
+import re
 from decimal import Decimal
 
 from TAP import footprint
@@ -208,6 +210,82 @@ def request(pairs):
     if maxrec is not None:
         out['MAXREC'] = str(maxrec)
     return out
+
+
+# What a client may send, for the service's description of itself (DALI's "self-describing service"):
+# (name, datatype, arraysize, xtype, unit, what it is, the column whose values are its choices).
+_PARAMS = (
+    ('POS', 'char', '*', None, None, 'A region the images must touch:  CIRCLE lon lat radius, RANGE lon1 lon2 lat1 lat2, '
+     'or POLYGON lon1 lat1 lon2 lat2 ..., in degrees (ICRS)', None),
+    ('BAND', 'double', '2', 'interval', 'm', 'Wavelengths the images must overlap', None),
+    ('TIME', 'double', '2', 'interval', 'd', 'Times (MJD) the images must overlap', None),
+    ('POL', 'char', '*', None, None, 'A polarization state the images must have', None),
+    ('FOV', 'double', '2', 'interval', 'deg', 'The size of the field of view', None),
+    ('SPATRES', 'double', '2', 'interval', 'arcsec', 'The spatial resolution', None),
+    ('SPECRP', 'double', '2', 'interval', None, 'The spectral resolving power', None),
+    ('EXPTIME', 'double', '2', 'interval', 's', 'The exposure time', None),
+    ('TIMERES', 'double', '2', 'interval', 's', 'The time resolution', None),
+    ('ID', 'char', '*', None, None, 'The identifier of an image (obs_publisher_did)', None),
+    ('COLLECTION', 'char', '*', None, None, 'The collection', 'obs_collection'),
+    ('FACILITY', 'char', '*', None, None, 'The telescope or facility', 'facility_name'),
+    ('INSTRUMENT', 'char', '*', None, None, 'The instrument', 'instrument_name'),
+    ('DPTYPE', 'char', '*', None, None, 'The kind of data product', 'dataproduct_type'),
+    ('CALIB', 'int', '*', None, None, 'The calibration level, 0 to 4', 'calib_level'),
+    ('TARGET', 'char', '*', None, None, 'The name of the target', None),
+    ('FORMAT', 'char', '*', None, None, 'The format of the file', 'access_format'),
+    ('MAXREC', 'int', None, None, None, 'The most rows to return', None),
+    ('RESPONSEFORMAT', 'char', '*', None, None, 'The format of the answer:  votable', None),
+)
+CHOICE_COLUMNS = tuple(p[6] for p in _PARAMS if p[6])
+MOST_CHOICES = 200
+
+
+def self_description(base, choices=None):
+    """
+    The resource in which the service says what may be asked of it, for
+    the end of an answer with no rows (MAXREC=0).  A portal builds its
+    search form from it (Firefly's image-search panel).  `choices` is
+    {column: [values]} for the parameters that have a list to choose from.
+    """
+    from xml.sax.saxutils import escape, quoteattr
+    out = ['  <RESOURCE type="meta" utype="adhoc:this">',
+           '    <DESCRIPTION>What may be asked of this image search (IVOA Simple Image Access 2.0)</DESCRIPTION>',
+           f'    <PARAM name="standardID" datatype="char" arraysize="*" value={quoteattr(STANDARD_ID)}/>',
+           f'    <PARAM name="accessURL" datatype="char" arraysize="*" value={quoteattr(base + "/sia/query")}/>',
+           '    <GROUP name="inputParams">']
+    for name, datatype, arraysize, xtype, unit, about, column in _PARAMS:
+        attrs = f'name="{name}" datatype="{datatype}"' + (f' arraysize="{arraysize}"' if arraysize else '') \
+            + (f' xtype="{xtype}"' if xtype else '') + (f' unit="{unit}"' if unit else '') + ' value=""'
+        out.append(f'      <PARAM {attrs}>')
+        out.append(f'        <DESCRIPTION>{escape(about)}</DESCRIPTION>')
+        values = [str(v) for v in (choices or {}).get(column, []) if v is not None and not re.search(r'[\x00-\x1f]', str(v))]
+        if values:
+            out.append('        <VALUES type="actual">')
+            out += [f'          <OPTION value={quoteattr(v)}/>' for v in values[:MOST_CHOICES]]
+            out.append('        </VALUES>')
+        out.append('      </PARAM>')
+    out += ['    </GROUP>', '  </RESOURCE>', '']
+    return '\n'.join(out)
+
+
+def describe_self(path, base, choices=None):
+    """Add the self-description to a finished VOTable answer.  True if it was added;  any other file is left as it is."""
+    end = b'</VOTABLE>\n'
+    try:
+        with open(path, 'r+b') as f:
+            size = f.seek(0, os.SEEK_END)
+            if size < len(end) or size > 4 * 1024 * 1024:
+                return False
+            f.seek(0)
+            body = f.read()
+            if not body.endswith(end) or b'<VOTABLE' not in body[:2000]:
+                return False
+            f.seek(size - len(end))
+            f.truncate()
+            f.write(self_description(base, choices).encode('utf-8') + end)
+            return True
+    except OSError:
+        return False
 
 
 def capability(base):

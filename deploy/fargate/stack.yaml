@@ -840,10 +840,11 @@ Resources:
           Secrets:
             - {Name: ADMIN_PASSWORD, ValueFrom: !Ref FireflyAdminSecret}
           Environment:
-            # Lists the TAP service in Firefly's own menu, by the name
-            # Firefly's server can reach it under.
+            # Lists the TAP service and the image search in Firefly's own
+            # menus, by the name Firefly's server can reach them under.
+            # (SIAv2.additional.services:  Firefly's SiaUtil.js, 2026.4.1.)
             - Name: PROPS_FIREFLY_OPTIONS
-              Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]}}}'
+              Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]}},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}}}'
           LogConfiguration:
             LogDriver: awslogs
             Options:

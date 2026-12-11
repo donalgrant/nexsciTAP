@@ -46,6 +46,7 @@ removed ones disappear, without a restart.
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import sys
@@ -398,6 +399,19 @@ def main():
     ra, dec = args.racol, args.deccol
     images = []         # the tables that are image collections
 
+    # What was found of each table last time, kept beside the catalog and used again while the table's
+    # files are the same:  the check of its index and the widths of its text columns, which read the
+    # files and are most of the time a catalog takes to make (17 of 25 s for eleven tables, seen 11
+    # December 2026).  So when one table comes or goes, the others cost a listing and no more.
+    kept_file = args.db + '.checked'
+    same = {name: hashlib.sha256(repr((path, files, footers, ra, dec, args.require_column, args.no_index_check, 'made:1'))
+                                 .encode()).hexdigest() for name, path, files, footers in listing}
+    try:
+        kept = json.load(open(kept_file))
+    except (OSError, ValueError):
+        kept = {}
+    keep = {}
+
     for name, path, discovered in tables:
 
         try:
@@ -422,7 +436,12 @@ def main():
 
             # The index is checked only where the service is told which column it is.
             warnings = []
-            if args.require_column and not args.no_index_check:
+            known = kept.get(name) if isinstance(kept.get(name), dict) and kept[name].get('same') == same.get(name) else None
+            if known:
+                warnings = list(known.get('warnings') or [])
+                for w in warnings:
+                    print(f'warning: {path}: {w}', file=sys.stderr)
+            elif args.require_column and not args.no_index_check:
                 try:
                     warnings = check_index(con, path, ra, dec, args.require_column[0])
                 except ValueError:
@@ -442,7 +461,9 @@ def main():
             # String widths from a sample, so fixed-width (IPAC) output has room.
             strcols = [c[0] for c in cols if tap_type(c[1])[0] == 'char']
             widths = {}
-            if strcols:
+            if known and set(known.get('widths') or {}) == set(strcols):
+                widths = {c: int(w) for c, w in known['widths'].items()}
+            elif strcols:
                 exprs = ', '.join(f'max(length(CAST("{c}" AS VARCHAR)))' for c in strcols)
                 row = con.execute(f'SELECT {exprs} FROM (SELECT * FROM {name} LIMIT 20000)').fetchone()
                 widths = {c: int((w or 1) * 1.5) + 2 for c, w in zip(strcols, row)}
@@ -457,6 +478,7 @@ def main():
             say(name, path, False, str(e))
             continue
 
+        keep[name] = {'same': same.get(name), 'warnings': warnings, 'widths': widths}
         tindex += 1
         con.execute(f'INSERT INTO {ts}.tables VALUES (?, ?, ?, NULL, ?, ?)',
                     ['main', name, 'table', descriptions.get(name, about_table), tindex])
@@ -516,6 +538,12 @@ def main():
     os.replace(tmp, args.db)
     if os.path.exists(tmp + '.wal'):
         os.remove(tmp + '.wal')
+    try:
+        with open(kept_file + '.tmp', 'w') as f:
+            json.dump(keep, f)
+        os.replace(kept_file + '.tmp', kept_file)
+    except OSError:
+        pass                            # only the next run's time is lost
     with open(signature_file, 'w') as f:
         f.write(signature + '\n')
 

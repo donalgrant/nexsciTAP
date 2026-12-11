@@ -1855,6 +1855,15 @@ class Tap:
                     # the files:  it offers cutouts only then.
                     if datalink.for_portal(os.environ.get('TAP_CLIENT', ''), getattr(self.config, 'shared_clients', ())):
                         datalink.as_links(dbquery.outpath, self.httpurl)
+                    # An image search that asked for no rows is told what may
+                    # be asked (TAP/sia.py;  the fork server sets SIA_SELF).
+                    if os.environ.get('SIA_SELF'):
+                        import json
+                        try:
+                            choices = json.loads(os.environ['SIA_SELF'])
+                        except ValueError:
+                            choices = {}
+                        sia.describe_self(dbquery.outpath, self.httpurl, choices if isinstance(choices, dict) else {})
 
                 self.phase = 'COMPLETED'
                 self.ntot = dbquery.ntot

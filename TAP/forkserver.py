@@ -353,7 +353,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:                      # a count, never a reason to fail
             sys.stderr.write(f'volume not written: {e!r}\n')
 
+    def _admit_image(self):
+        """
+        Take one of the few places for a cutout or a preview being made, all
+        clients together (IMAGE_LIMIT;  default 4, 0 for no limit).  Each
+        holds up to twice the bytes it reads and a connection to the archive
+        that has the image, so a dozen at once, which the limit on requests
+        allows, is more than the task's memory and more than is fair to that
+        archive (security review, 11 December 2026).  False if none is free.
+        """
+        try:
+            limit = int(os.environ.get('IMAGE_LIMIT', '') or 4)
+        except ValueError:
+            limit = 4
+        if limit <= 0 or not self.rundir:
+            return True
+        places = self.rundir.rstrip(os.sep) + '-images'
+        os.makedirs(places, exist_ok=True)
+        mine = os.path.join(places, str(os.getpid()))
+        with open(mine, 'w'):
+            pass
+        held = 0
+        for name in os.listdir(places):
+            try:
+                os.kill(int(name), 0)
+                held += 1
+            except (OSError, ValueError):
+                try:                                # that request is over
+                    os.remove(os.path.join(places, name))
+                except OSError:
+                    pass
+        if held > limit:
+            os.remove(mine)
+            return False
+        self._image_place = mine
+        return True
+
     def _release(self):
+        if getattr(self, '_image_place', None):
+            try:
+                os.remove(self._image_place)
+            except OSError:
+                pass
         if self._place:
             try:
                 os.remove(self._place)
@@ -436,6 +477,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._refuse(message, None, status=400)
             return log_query(self.command, '/sia/query', self._client(), started, 0, None, False, sent=0,
                              note={'q': ' '.join(f'{k}={v}' for k, v in pairs)[:500], 'err': message})
+
+        # Asked for no rows, the service says what may be asked of it, with the collections,
+        # telescopes and instruments it has, and a portal builds its search form from that.
+        if asked.get('MAXREC') == '0':
+            try:
+                os.environ['SIA_SELF'] = json.dumps(self._choices(_sia.CHOICE_COLUMNS, _sia.MOST_CHOICES))
+            except Exception as e:                  # the description then has no lists to choose from
+                sys.stderr.write(f'image search: the choices were not looked up: {e!r}\n')
+                os.environ['SIA_SELF'] = '{}'
 
         self.command = 'GET'
         return self._tap('/sync', urlencode(asked), length=0)
@@ -529,6 +579,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 if corners and not cutout.meets(region, corners):
                     raise cutout.Nothing()
+                if not self._admit_image():
+                    raise cutout.CutoutError('This service is making as many cutouts and previews as it makes at once.  Try again shortly.', 503)
                 read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
                 self._out_of_time('/soda/sync', client, started, asked, read)
                 body, about = cutout.cut(read, int(hdu or 0), region, address)
@@ -705,6 +757,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if body is None:
                 read = None
                 try:
+                    if not self._admit_image():
+                        raise cutout.CutoutError('This service is making as many cutouts and previews as it makes at once.  Try again shortly.', 503)
                     read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
                     self._out_of_time('/preview/image', client, started, asked, read)
                     body, about = preview.render(read, int(hdu or 0), size)
@@ -778,6 +832,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             marks = ', '.join('?' for _ in addresses)
             cursor.execute(f'SELECT count(*) FROM ivoa.obscore WHERE access_url IN ({marks})', addresses)
             return bool(cursor.fetchone()[0])
+        finally:
+            conn.close()
+
+    def _choices(self, columns, most):
+        """{column: its distinct values in ivoa.obscore, at most `most`}, for the image search's description of itself."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return {}
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore'")
+            has = {r[0] for r in cursor.fetchall()}
+            out = {}
+            for column in columns:
+                if column in has:
+                    cursor.execute(f'SELECT DISTINCT "{column}" FROM ivoa.obscore WHERE "{column}" IS NOT NULL ORDER BY 1 LIMIT {int(most)}')
+                    out[column] = [str(r[0]) for r in cursor.fetchall()]
+            return out
         finally:
             conn.close()
 

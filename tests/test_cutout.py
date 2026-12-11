@@ -468,3 +468,22 @@ def test_the_size_limits_are_written_as_a_number_or_like_256MB(monkeypatch):
     assert cutout._size('512MB', 1) in (512 * 1000 ** 2, 512 * 1024 ** 2)
     monkeypatch.setenv('PREVIEW_BYTES', '1GB')
     assert preview.most() == cutout._size('1GB', 1) > 900_000_000
+
+
+def test_few_cutouts_and_previews_are_made_at_once(tmp_path, monkeypatch):
+    from TAP import forkserver
+
+    class Request:
+        rundir = str(tmp_path / 'clients')
+    places = tmp_path / 'clients-images'
+    places.mkdir()
+    monkeypatch.setenv('IMAGE_LIMIT', '2')
+    (places / str(os.getppid())).write_text('')          # one being made by a process that lives
+    (places / '999999999').write_text('')                # and one left by a process that is gone
+    first = Request()
+    assert forkserver.Handler._admit_image(first) and not (places / '999999999').exists()
+    # This process holds the second place;  a third asker (the same process number here) is over the limit of one more.
+    monkeypatch.setenv('IMAGE_LIMIT', '1')
+    assert not forkserver.Handler._admit_image(Request())
+    monkeypatch.setenv('IMAGE_LIMIT', '0')
+    assert forkserver.Handler._admit_image(Request())    # no limit

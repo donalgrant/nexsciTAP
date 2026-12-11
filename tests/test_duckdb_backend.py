@@ -364,6 +364,34 @@ def test_discover_notices_a_file_replaced_under_the_same_name(tmp_path):
     assert datatype('flux') == ('double',)
 
 
+def test_what_was_found_of_a_table_is_kept_while_its_files_are_the_same(tmp_path):
+    """The check of the index and the text widths read the files;  a table whose files have not changed is not read again."""
+    import json
+    duckdb = pytest.importorskip('duckdb')
+    cat = tmp_path / 'cat'
+    f = cat / 'first' / 'part-00.parquet'
+    _make_parquet(duckdb, f, columns="a.ra, a.dec, a.hpx29, 'text' AS name")
+    assert _catalog(tmp_path).returncode == 0
+    kept_file = tmp_path / 'c.duckdb.checked'
+    kept = json.loads(kept_file.read_text())
+    assert set(kept) == {'first'} and kept['first']['widths']['name'] > 4
+
+    # Mark what was kept, and add a table:  the first is taken from what was kept, the second is looked at.
+    kept['first']['warnings'] = ['kept from last time']
+    kept_file.write_text(json.dumps(kept))
+    _make_parquet(duckdb, cat / 'second' / 'part-00.parquet')
+    out = _catalog(tmp_path, '--if-changed')
+    assert out.returncode == 0 and 'first/*.parquet: kept from last time' in out.stderr and _tables(duckdb, tmp_path) == ['first', 'second']
+    assert set(json.loads(kept_file.read_text())) == {'first', 'second'}
+
+    # Its file replaced, the first is looked at again.
+    f.unlink()
+    _make_parquet(duckdb, f, columns="a.ra, a.dec, a.hpx29, 'a longer text than before' AS name")
+    out = _catalog(tmp_path, '--if-changed')
+    assert out.returncode == 0 and 'kept from last time' not in out.stderr
+    assert json.loads(kept_file.read_text())['first']['widths']['name'] > kept['first']['widths']['name']
+
+
 # ---- BOX and POLYGON: the index constraint is rebuilt from the edge conditions ----
 
 def _triangle_sql(index_clause):

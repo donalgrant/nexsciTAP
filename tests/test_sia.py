@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import warnings
 import os
 import subprocess
 import sys
@@ -321,3 +322,17 @@ def test_what_the_security_review_sent_is_refused_with_a_reason():
                   [('POS', 'CIRCLE 1 2 3')] * (sia.MOST_POS + 1)):
         with pytest.raises(sia.SiaError):
             sia.request(pairs)
+
+
+def test_asked_for_no_rows_the_service_says_what_may_be_asked(service):
+    votable = pytest.importorskip('astropy.io.votable')
+    r = requests.get(service + '/sia/query', params={'MAXREC': '0'}, timeout=30)
+    assert r.status_code == 200 and 'utype="adhoc:this"' in r.text and '<GROUP name="inputParams">' in r.text
+    assert '<PARAM name="POS"' in r.text and '<PARAM name="BAND" datatype="double" arraysize="2" xtype="interval" unit="m"' in r.text
+    part = r.text[r.text.index('<PARAM name="COLLECTION"'):r.text.index('<PARAM name="FACILITY"')]
+    assert part.count('<OPTION') >= 2                                 # the collections served, to choose from
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        votable.parse(io.BytesIO(r.content))                           # and the document still reads
+    # An answer with rows carries none of it.
+    assert 'adhoc:this' not in requests.get(service + '/sia/query', params={'POS': 'CIRCLE 200.5 45.5 0.01'}, timeout=30).text
