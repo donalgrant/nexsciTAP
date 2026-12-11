@@ -64,6 +64,14 @@ server {
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto ${PUBLIC_SCHEME};
+        # Who the viewer is, for the services Firefly calls for them.
+        # Firefly's header adapter passes X-Forwarded-User on as a bearer
+        # credential, to its own host only, and its own host is what
+        # X-Forwarded-Host says:  "localhost", the name it reaches TAP by.
+        # Both are written here on every request, whatever the viewer
+        # sent, since the TAP server takes the name on trust.
+        proxy_set_header X-Forwarded-User $http_x_viewer_ip;
+        proxy_set_header X-Forwarded-Host localhost;
         # Firefly sees plain HTTP and writes its redirects that way.
         proxy_redirect ~^http://([^/]+)/(.*)$ ${PUBLIC_SCHEME}://$1/$2;
         proxy_set_header Upgrade $http_upgrade;

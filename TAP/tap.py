@@ -3139,7 +3139,9 @@ class Tap:
             per_client=getattr(self.config, 'async_client_limit', 0),
             exempt=getattr(self.config, 'unlimited_clients', ()),
             shared=getattr(self.config, 'shared_clients', ()),
-            shared_limit=getattr(self.config, 'shared_async_limit', 0))
+            shared_limit=getattr(self.config, 'shared_async_limit', 0),
+            user=os.environ.get('TAP_USER', ''),
+            user_limit=getattr(self.config, 'shared_user_async_limit', 0))
 
         if refused:
             self.__writeAsyncError__(refused, self.statuspath,

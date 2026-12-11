@@ -26,7 +26,8 @@
 #                   for one client (default 0 = no limit)
 #   UNLIMITED_CLIENTS  comma-separated clients the per-client limits skip
 #   SHARED_CLIENTS  comma-separated clients that stand for many users (a portal in the
-#                   same task);  SHARED_CLIENT_LIMIT and SHARED_ASYNC_LIMIT are their limits
+#                   same task);  SHARED_CLIENT_LIMIT and SHARED_ASYNC_LIMIT are their limits,
+#                   SHARED_USER_LIMIT and SHARED_USER_ASYNC_LIMIT those of one of their users
 #   UPLOAD_URLS     hosts an upload by URL may name:  none (default), any, or a list
 #   TOTAL_LIMIT     requests in progress from all clients together (default 0 = no limit);  keep it
 #                   below MAX_REQUESTS, past which requests wait unanswered
@@ -64,6 +65,7 @@ sed -e "s|__PUBLIC_URL__|${PUBLIC_URL}|" -e "s|__CATALOG_PREFIX__|${CATALOG_PREF
     -e "s|__ASYNC_LIMIT__|${ASYNC_LIMIT:-0}|" -e "s|__ASYNC_CLIENT_LIMIT__|${ASYNC_CLIENT_LIMIT:-0}|" \
     -e "s|__UNLIMITED_CLIENTS__|${UNLIMITED_CLIENTS:-}|" \
     -e "s|__SHARED_CLIENTS__|${SHARED_CLIENTS:-}|" -e "s|__SHARED_CLIENT_LIMIT__|${SHARED_CLIENT_LIMIT:-0}|" \
+    -e "s|__SHARED_USER_LIMIT__|${SHARED_USER_LIMIT:-0}|" -e "s|__SHARED_USER_ASYNC_LIMIT__|${SHARED_USER_ASYNC_LIMIT:-0}|" \
     -e "s|__SHARED_ASYNC_LIMIT__|${SHARED_ASYNC_LIMIT:-0}|" -e "s|__UPLOAD_URLS__|${UPLOAD_URLS:-none}|" \
     -e "s|__VOLUME_LIMIT__|${VOLUME_LIMIT:-0}|" -e "s|__SHARED_VOLUME_LIMIT__|${SHARED_VOLUME_LIMIT:-0}|" \
     -e "s|__TOTAL_VOLUME_LIMIT__|${TOTAL_VOLUME_LIMIT:-0}|" \

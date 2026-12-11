@@ -268,12 +268,13 @@ def fair_server(fixture_root: Path):
         proc.wait(timeout=10)
 
 
-def _stalled_request(base: str, client: str):
+def _stalled_request(base: str, client: str, user: str = ""):
     """A request that has arrived but not finished: its body never comes."""
     import socket
     host, port = base.replace("http://", "").split(":")
     s = socket.create_connection((host, int(port)))
-    s.sendall(f"POST /TAP/sync HTTP/1.1\r\nHost: {host}\r\nX-Client: {client}\r\n"
+    said = f"Authorization: Bearer {user}\r\n" if user else ""
+    s.sendall(f"POST /TAP/sync HTTP/1.1\r\nHost: {host}\r\nX-Client: {client}\r\n{said}"
               "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 50\r\n\r\n".encode())
     return s
 
@@ -324,6 +325,84 @@ def test_client_limit(fair_server):
             break
         time.sleep(0.1)
     assert r.status_code == 200
+
+
+# ---- one of a portal's users cannot take every place the portal has -----
+
+@pytest.fixture(scope="module")
+def portal_server(fixture_root: Path):
+    proc, base, workdir = _serve(fixture_root, "portal", "CLIENT_LIMIT=2\nCLIENT_HEADER=X-Client\nSHARED_CLIENTS=firefly\n"
+                                 "SHARED_CLIENT_LIMIT=4\nSHARED_USER_LIMIT=2\nVOLUME_LIMIT=12000\nSHARED_VOLUME_LIMIT=1MB")
+    try:
+        yield base, workdir
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_a_portal_user_has_a_share_of_the_portal(portal_server):
+    """The portal says which user it asks for;  one user is held to a share of its places."""
+    base, workdir = portal_server
+    ask = {"query": "select l0filename from data_l0", "format": "ipac"}
+    portal = lambda user: {"X-Client": "firefly", "Authorization": f"Bearer {user}"}
+    held = [_stalled_request(base, "firefly", "131.215.7.7"), _stalled_request(base, "firefly", "131.215.7.7")]
+    try:
+        time.sleep(0.5)
+        r = requests.post(base + "/TAP/sync", data=ask, headers=portal("131.215.7.7"))
+        assert r.status_code == 429 and "for 131.215.7.7" in r.text and "2 at once for one of its users" in r.text
+
+        # Another of the portal's users is not affected, nor one it does not name.
+        assert requests.post(base + "/TAP/sync", data=ask, headers=portal("134.4.9.9")).status_code == 200
+        assert requests.post(base + "/TAP/sync", data=ask, headers={"X-Client": "firefly"}).status_code == 200
+
+        # The portal's own limit, for all its users together, still holds.
+        more = [_stalled_request(base, "firefly", "134.4.9.9"), _stalled_request(base, "firefly", "10.9.9.9")]
+        time.sleep(0.3)
+        r = requests.post(base + "/TAP/sync", data=ask, headers=portal("10.1.1.1"))
+        assert r.status_code == 429 and "4 at once for all its users" in r.text
+        for s in more:
+            s.close()
+
+        # A name is the portal's to give and nobody else's:  from another
+        # client the header says nothing, and that client has its own limit.
+        direct = {"X-Client": "mallory", "Authorization": "Bearer 131.215.7.7"}
+        assert requests.post(base + "/TAP/sync", data=ask, headers=direct).status_code == 200
+    finally:
+        for s in held:
+            s.close()
+
+    for _ in range(50):
+        r = requests.post(base + "/TAP/sync", data=ask, headers=portal("131.215.7.7"))
+        if r.status_code == 200:
+            break
+        time.sleep(0.1)
+    assert r.status_code == 200
+
+
+def test_a_portal_user_is_named_safely(portal_server):
+    """What the portal passes on becomes a directory's name and a line of the record."""
+    base, workdir = portal_server
+    ask = {"query": "select l0filename from data_l0", "format": "ipac"}
+    for said in ("Bearer ../../etc", "Bearer firefly", "Basic abc", "Bearer ", "Bearer " + "9" * 500):
+        r = requests.post(base + "/TAP/sync", data=ask, headers={"X-Client": "firefly", "Authorization": said})
+        assert r.status_code == 200, said
+    assert not (workdir.parent / "etc").exists()
+
+
+def test_a_portal_user_has_one_clients_volume(portal_server):
+    """Through the portal or beside it, the person at an address is sent one client's volume."""
+    base, workdir = portal_server
+    ask = {"query": "select * from data_l0", "format": "ipac"}
+    portal = {"X-Client": "firefly", "Authorization": "Bearer 131.215.8.8"}
+    for _ in range(40):
+        r = requests.post(base + "/TAP/sync", data=ask, headers=portal)
+        if r.status_code == 429:
+            break
+    assert r.status_code == 429 and "131.215.8.8 has been sent" in r.text
+    # The same address beside the portal has had its volume too;  another of the portal's users has not.
+    assert requests.post(base + "/TAP/sync", data=ask, headers={"X-Client": "131.215.8.8"}).status_code == 429
+    other = {"X-Client": "firefly", "Authorization": "Bearer 131.215.8.9"}
+    assert requests.post(base + "/TAP/sync", data=ask, headers=other).status_code == 200
 
 
 # ---- one client cannot download without end ------------------------------

@@ -166,6 +166,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     unlimited_clients = ()
     shared_clients = ()
     shared_client_limit = 0
+    shared_user_limit = 0
     volume_limit = 0
     shared_volume_limit = 0
     total_limit = 0
@@ -175,6 +176,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     stop_abandoned = False
     rundir = ''
     _place = None
+    _user_place = None
     _why = ''
 
     def _client(self):
@@ -182,7 +184,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         named = self.headers.get(self.client_header, '') if self.client_header else ''
         # (Not '..' or the like:  the name becomes a directory's.)
         named = re.sub(r'[^0-9A-Za-z.:_-]', '', named.split(',')[-1])[:64].strip('.')
-        return named or self.client_address[0]
+        client = named or self.client_address[0]
+        global _FOR
+        _FOR = self._user(client)       # for the record of the request (log_query)
+        return client
+
+    def _user(self, client):
+        """
+        Which of a shared client's users this request is for, or ''.
+
+        A portal beside this service asks for all its users from one
+        address.  Firefly passes on, as a bearer credential, whatever the
+        proxy in front of it wrote in X-Forwarded-User (its bundled header
+        adapter;  tried 11 December 2026), and the proxy writes the
+        viewer's address there.  So the name is the proxy's word, as the
+        client's is, and it is read only from a shared client:  from any
+        other, an Authorization header says nothing here.
+        """
+        if client not in self.shared_clients:
+            return ''
+        said = self.headers.get('Authorization', '') or ''
+        if said[:7].lower() != 'bearer ':
+            return ''
+        # (As for a client:  the name becomes a directory's.)
+        user = re.sub(r'[^0-9A-Za-z.:_-]', '', said[7:].strip())[:64].strip('.')
+        if user in self.shared_clients or user in self.unlimited_clients or user in self.total_exempt:
+            return ''                   # a user is never one of the names that have rules of their own
+        return user
 
     def _limit(self, client):
         """Requests this client may have in progress at once (0: no limit)."""
@@ -237,6 +265,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os.remove(mine)
                 Handler._why = 'total'
                 return False
+
+        # One of a portal's users has a share of the portal's places, so
+        # that one user's searches cannot take them all from the others.
+        user = self._user(client)
+        if user and self.shared_user_limit > 0:
+            theirs = os.path.join(self.rundir.rstrip(os.sep) + '-users', user.replace(':', '_'))
+            os.makedirs(theirs, exist_ok=True)
+            second = os.path.join(theirs, str(os.getpid()))
+            with open(second, 'w'):
+                pass
+            if held_in(theirs) > self.shared_user_limit:
+                os.remove(second)
+                os.remove(mine)
+                Handler._why = 'user'
+                return False
+            Handler._user_place = second
 
         Handler._place = mine
         return True
@@ -301,6 +345,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         f'Try again in about {soon}.\n')
                 self._refuse(body, wait, status=503)
                 return True
+        # One of a portal's users is held to what any one client is, by
+        # the same count:  the person at an address is one client, through
+        # the portal or beside it.
+        user = self._user(client)
+        if user and self.volume_limit > 0:
+            try:
+                had, wait = _volume.used(self.workdir, user)
+            except Exception as e:
+                sys.stderr.write(f'volume not read: {e!r}\n')
+                had, wait = 0, 0
+            if had >= self.volume_limit:
+                soon = f'{wait // 3600 + 1} hours' if wait >= 5400 else f'{max(1, wait // 60)} minutes'
+                self._refuse(f'This service sends one client at most {_volume.show_size(self.volume_limit)} in a day, '
+                             f'and {user} has been sent {_volume.show_size(had)} in the last day.  '
+                             f'Try again in about {soon}.\n', wait)
+                return True
         limit = self._volume_limit(client)
         if limit <= 0:
             return False
@@ -348,6 +408,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if self._volume_limit(client) > 0:
                 _volume.add(self.workdir, client, sent)
+            user = self._user(client)
+            if user and self.volume_limit > 0:
+                _volume.add(self.workdir, user, sent)
             if self.total_volume_limit > 0:
                 _volume.add(self.workdir, _volume.EVERYONE, sent)
         except Exception as e:                      # a count, never a reason to fail
@@ -398,6 +461,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self._place:
             try:
                 os.remove(self._place)
+            except OSError:
+                pass
+        if self._user_place:
+            try:
+                os.remove(self._user_place)
             except OSError:
                 pass
 
@@ -1058,6 +1126,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self._why == 'total':
                 body = (f'This service is handling {self.total_limit} requests, the most it takes at once.  '
                         f'Try again shortly.\n').encode()
+            elif self._why == 'user':
+                body = (f'Too many requests in progress through this portal for {self._user(client)} '
+                        f'(this service handles {self.shared_user_limit} at once for one of its users).  '
+                        f'Try again shortly.\n').encode()
             elif client in self.shared_clients:
                 body = (f'Too many requests in progress through this portal '
                         f'(this service handles {self._limit(client)} at once for all its users).  Try again shortly.\n').encode()
@@ -1100,6 +1172,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'SCRIPT_NAME': '/TAP',
             'REMOTE_ADDR': self.client_address[0],
             'TAP_CLIENT': client,
+            'TAP_USER': self._user(client),
             'TAP_ASYNC_STDERR': 'keep',
             'CONTENT_TYPE': self.headers.get('Content-Type', ''),
             'CONTENT_LENGTH': str(length),
@@ -1298,6 +1371,9 @@ VERSION_RECORD = 'TAPV'
 QUERY_TEXT_LIMIT = 4000
 
 
+_FOR = ''        # which of a portal's users this process's request is for
+
+
 def log_query(method, path_info, client, started, status, tap, is_job, asked='', sent=None, note=None):
     """
     One line on standard error for each request the service handled, as JSON
@@ -1323,6 +1399,10 @@ def log_query(method, path_info, client, started, status, tap, is_job, asked='',
 
     rec = {'t': round(started, 3), 'ms': int((time.time() - started) * 1000),
            'client': client, 'm': method, 'path': path_info or '/', 'job': bool(is_job)}
+
+    # Which of a portal's users it was for (Handler._user).
+    if _FOR or os.environ.get('TAP_USER'):
+        rec['for'] = _FOR or os.environ['TAP_USER']
 
     if sent is not None:
         rec['bytes'] = int(sent)
@@ -1511,6 +1591,7 @@ def main():
         shared = shared.split(',')
     Handler.shared_clients = tuple(u.strip() for u in shared if u.strip())
     Handler.shared_client_limit = int(str(web.get('SHARED_CLIENT_LIMIT', '') or 0).strip() or 0)
+    Handler.shared_user_limit = int(str(web.get('SHARED_USER_LIMIT', '') or 0).strip() or 0)
 
     # Bytes one client may be sent in a day, written like 20GB (TAP/volume.py).
     from TAP.volume import parse_size

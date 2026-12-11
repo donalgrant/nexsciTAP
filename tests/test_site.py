@@ -101,3 +101,16 @@ def test_the_proxy_closes_what_the_public_has_no_use_for():
     default = conf[conf.index('listen 80 default_server;'):conf.index('server_name ${PUBLIC_HOST}')]
     assert 'add_header Cache-Control "no-store" always;' in default and 'return 301' in default
     assert 'HSTS_HEADER' in read(FARGATE, 'stack.yaml') and 'HSTS_HEADER=""' in read(FARGATE, 'Dockerfile.proxy')
+
+
+def test_the_proxy_tells_the_portal_who_its_viewer_is():
+    """Firefly passes the name on to TAP, which takes it on trust:  the proxy must write it, always."""
+    conf = read(FARGATE, 'nginx.conf.template')
+    portal = conf[conf.index('location /firefly {'):conf.index('location /TAP {')]
+    assert 'proxy_set_header X-Forwarded-User $http_x_viewer_ip;' in portal
+    assert 'proxy_set_header X-Forwarded-Host localhost;' in portal
+    # Nothing else of the proxy passes a viewer's own Authorization on as a name:  only a shared client's is read.
+    stack = read(FARGATE, 'stack.yaml')
+    assert '{Name: PROPS_sso__framework__name, Value: mod_auth_openidc}' in stack
+    assert '{Name: SHARED_USER_LIMIT, Value: !Ref FireflyUserLimit}' in stack
+    assert '{Name: SHARED_USER_ASYNC_LIMIT, Value: !Ref FireflyUserAsyncLimit}' in stack

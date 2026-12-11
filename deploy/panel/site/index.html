@@ -378,6 +378,7 @@ const VIEW = {
        ['AsyncLimit', 'Async jobs running, in all', L.AsyncLimit, '', 'service'],
        ...(L.TotalLimit != null ? [['TotalLimit', 'Requests in progress, all clients together, per task', L.TotalLimit, '', 'service']] : []),
        ...(L.FireflyLimit != null ? [['FireflyLimit', 'Requests in progress, all of Firefly\'s users together, per task', L.FireflyLimit, '', 'service'], ['FireflyAsyncLimit', 'Async jobs running, all of Firefly\'s users together', L.FireflyAsyncLimit, '', 'service']] : []),
+       ...(L.FireflyUserLimit != null ? [['FireflyUserLimit', 'Requests in progress, one of Firefly\'s users, per task', L.FireflyUserLimit, '', 'service'], ['FireflyUserAsyncLimit', 'Async jobs running, one of Firefly\'s users', L.FireflyUserAsyncLimit, '', 'service']] : []),
        ['QueryMemory', 'Memory, one query', L.QueryMemory, '', 'service'],
        ['QueryTimeout', 'Time, one query', L.QueryTimeout, ' s', 'service'], ['MaxRecLimit', 'Rows, one result', L.MaxRecLimit, '', 'service'],
        ...(L.DownloadLimit != null ? [['DownloadLimit', 'Volume sent to one client in a day', L.DownloadLimit, '', 'service'], ['FireflyDownloadLimit', 'Volume sent to all of Firefly\'s users together in a day', L.FireflyDownloadLimit, '', 'service']] : []),

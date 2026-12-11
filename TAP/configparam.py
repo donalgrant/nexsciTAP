@@ -224,6 +224,13 @@ class configParam:
         self.shared_clients = _names('SHARED_CLIENTS')
         self.shared_async_limit = _number('SHARED_ASYNC_LIMIT')
 
+        # One of such a client's users, where the client says which it asks
+        # for (TAP/forkserver.py, Handler._user):  SHARED_USER_LIMIT requests
+        # in progress and SHARED_USER_ASYNC_LIMIT async jobs running, so
+        # that one user cannot take all the portal's places.
+
+        self.shared_user_async_limit = _number('SHARED_USER_ASYNC_LIMIT')
+
         # UPLOAD_URLS: which URLs an upload may name (UPLOAD=<name>,<url>),
         # which this service then fetches.  Unset, empty or "none": no URL
         # is fetched and only inline uploads are accepted.  "any": any

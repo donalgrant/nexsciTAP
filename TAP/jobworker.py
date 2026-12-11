@@ -258,11 +258,13 @@ class _OneAtATime:
                 pass
 
 
-def admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), shared_limit=0):
+def admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), shared_limit=0,
+          user='', user_limit=0):
     """
     Counts and takes the place with nothing else doing the same meanwhile.
     """
-    if total <= 0 and (shared_limit if client in shared and client not in exempt else per_client) <= 0:
+    if total <= 0 and (max(shared_limit, user_limit if user else 0)
+                       if client in shared and client not in exempt else per_client) <= 0:
         return None                 # no limit applies: nothing to count, no register
     register = os.path.join(tapdir, RUNNING)
     try:
@@ -270,10 +272,11 @@ def admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), sh
     except OSError:
         pass
     with _OneAtATime(register):
-        return _admit(tapdir, jobid, client, total, per_client, exempt, shared, shared_limit)
+        return _admit(tapdir, jobid, client, total, per_client, exempt, shared, shared_limit, user, user_limit)
 
 
-def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), shared_limit=0):
+def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), shared_limit=0,
+           user='', user_limit=0):
     """
     Called by a job's worker before it runs the query.  Returns None and
     registers the job as running, or the message to fail the job with.
@@ -283,6 +286,8 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
     exempt      clients the per-client limit does not apply to
     shared      clients that stand for many users (a portal on the same host)
     shared_limit  most jobs such a client may have running at once (0: no limit)
+    user        which of a shared client's users the job is for, if it said
+    user_limit  most jobs one such user may have running at once (0: no limit)
     """
 
     global _registered
@@ -291,7 +296,7 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
     if is_shared:
         per_client = shared_limit
 
-    if total <= 0 and per_client <= 0:
+    if total <= 0 and per_client <= 0 and not (is_shared and user and user_limit > 0):
         return None
 
     register = os.path.join(tapdir, RUNNING)
@@ -306,14 +311,14 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
     try:
         os.makedirs(register, exist_ok=True)
         with open(entry, 'w') as f:
-            f.write(client + '\n')
+            f.write(client + '\n' + (user if is_shared else '') + '\n')
         place = (os.stat(entry).st_mtime_ns, jobid)
         names = os.listdir(register)
     except OSError as e:
         logging.error(f'Could not use {register}: {e}')
         return None                 # a limit that cannot be checked does not stop the service
 
-    everyone = mine = 0
+    everyone = mine = theirs = 0
 
     for name in names:
         if name == jobid:
@@ -331,15 +336,21 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
             if (os.stat(other).st_mtime_ns, name) > place:
                 continue            # it came after this job: it is the one to give way
             with open(other) as f:
-                whose = f.read().strip()
+                whose, _, whom = f.read().partition('\n')
+                whose, whom = whose.strip(), whom.strip()
         except OSError:
             continue
         everyone += 1
         mine += whose == client
+        theirs += bool(user) and whose == client and whom == user
 
     said = None
 
-    if per_client > 0 and is_shared and mine >= per_client:
+    if is_shared and user and user_limit > 0 and theirs >= user_limit:
+        said = (f'You have {theirs} jobs running through this portal, the most this service runs for one of its users '
+                'at once.  Submit this one again when one of them has finished.')
+
+    elif per_client > 0 and is_shared and mine >= per_client:
         said = (f'This portal has {mine} jobs running for its users, the most this service runs for it at once.  '
                 'Submit this one again when one of them has finished.')
 

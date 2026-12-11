@@ -233,3 +233,36 @@ def test_shared_client_has_its_own_limit(tmp_path, monkeypatch):
     # No shared limit set: the portal is held to the overall limit only.
     kw["shared_limit"] = 0
     assert jobworker.admit(str(tmp_path), "tap_p4", "127.0.0.1", **kw) is None
+
+
+def test_a_portal_user_has_a_share_of_its_jobs(tmp_path, monkeypatch):
+    """One of a portal's users is held to fewer jobs than the portal has, so the others keep a place."""
+    monkeypatch.setattr(jobworker, "owner", lambda path: ("host", 1, 0))
+    monkeypatch.setattr(jobworker.atexit, "register", lambda f: None)
+    kw = dict(total=8, per_client=1, shared=("127.0.0.1",), shared_limit=4, user_limit=2)
+
+    for n in range(2):
+        assert jobworker.admit(str(tmp_path), f"tap_a{n}", "127.0.0.1", user="131.215.7.7", **kw) is None
+    refused = jobworker.admit(str(tmp_path), "tap_a2", "127.0.0.1", user="131.215.7.7", **kw)
+    assert refused and "You have 2 jobs running through this portal" in refused
+
+    # Another user, and a request the portal does not name, still go in, up to the portal's own limit.
+    assert jobworker.admit(str(tmp_path), "tap_b0", "127.0.0.1", user="134.4.9.9", **kw) is None
+    assert jobworker.admit(str(tmp_path), "tap_c0", "127.0.0.1", **kw) is None
+    refused = jobworker.admit(str(tmp_path), "tap_b1", "127.0.0.1", user="134.4.9.9", **kw)
+    assert refused and "This portal has 4 jobs" in refused
+
+    # A user's name means nothing from a client that is not a portal.
+    assert jobworker.admit(str(tmp_path), "tap_d0", "alice", user="131.215.7.7", **kw) is None
+    refused = jobworker.admit(str(tmp_path), "tap_d1", "alice", user="131.215.7.7", **kw)
+    assert refused and "You have 1 jobs running, the most" in refused
+
+
+def test_a_user_limit_alone_is_counted(tmp_path, monkeypatch):
+    """With no other limit set, the limit for one of a portal's users still holds."""
+    monkeypatch.setattr(jobworker, "owner", lambda path: ("host", 1, 0))
+    monkeypatch.setattr(jobworker.atexit, "register", lambda f: None)
+    kw = dict(shared=("127.0.0.1",), user_limit=1)
+    assert jobworker.admit(str(tmp_path), "tap_a0", "127.0.0.1", user="u", **kw) is None
+    assert jobworker.admit(str(tmp_path), "tap_a1", "127.0.0.1", user="u", **kw)
+    assert jobworker.admit(str(tmp_path), "tap_b0", "127.0.0.1", user="v", **kw) is None

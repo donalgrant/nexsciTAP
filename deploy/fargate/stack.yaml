@@ -168,6 +168,20 @@ Parameters:
       Async jobs all of Firefly's users together may have running at once
       (0 = no limit).  Keep it below AsyncLimit, so that Firefly cannot take
       every place.
+  FireflyUserLimit:
+    Type: Number
+    Default: 4
+    Description: >
+      Requests one of Firefly's users may have in progress at once, per task
+      (0 = no limit of their own).  The proxy tells Firefly each viewer's
+      address and Firefly passes it on, so one user cannot take every place
+      Firefly has.
+  FireflyUserAsyncLimit:
+    Type: Number
+    Default: 3
+    Description: >
+      Async jobs one of Firefly's users may have running at once (0 = no
+      limit of their own).  Keep it below FireflyAsyncLimit.
   UploadUrls:
     Type: String
     Default: none
@@ -804,6 +818,8 @@ Resources:
             - {Name: SHARED_CLIENTS, Value: '127.0.0.1'}
             - {Name: SHARED_CLIENT_LIMIT, Value: !Ref FireflyLimit}
             - {Name: SHARED_ASYNC_LIMIT, Value: !Ref FireflyAsyncLimit}
+            - {Name: SHARED_USER_LIMIT, Value: !Ref FireflyUserLimit}
+            - {Name: SHARED_USER_ASYNC_LIMIT, Value: !Ref FireflyUserAsyncLimit}
             - {Name: UPLOAD_URLS, Value: !Ref UploadUrls}
             - {Name: VOLUME_LIMIT, Value: !Ref DownloadLimit}
             - {Name: SHARED_VOLUME_LIMIT, Value: !Ref FireflyDownloadLimit}
@@ -843,6 +859,11 @@ Resources:
             # Lists the TAP service and the image search in Firefly's own
             # menus, by the name Firefly's server can reach them under.
             # (SIAv2.additional.services:  Firefly's SiaUtil.js, 2026.4.1.)
+            # Firefly passes on to the services it calls, as a bearer
+            # credential, what the proxy writes in X-Forwarded-User (the
+            # viewer's address:  nginx.conf.template), so that each of its
+            # users has limits of their own (TAP/forkserver.py, _user).
+            - {Name: PROPS_sso__framework__name, Value: mod_auth_openidc}
             - Name: PROPS_FIREFLY_OPTIONS
               Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]}},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}}}'
           LogConfiguration:
