@@ -418,7 +418,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if what in ('/capabilities', '/availability') and self.command == 'GET':
             return self._tap(what, '')
 
-        if what != '/query' or self.command not in ('GET', 'POST'):
+        # The address itself is the query's too:  a portal given "<service>/sia" asks there (Firefly, seen 11 December 2026).
+        if what not in ('/query', '') or self.command not in ('GET', 'POST'):
             return self.send_error(404)
 
         pairs = self._pairs(query)

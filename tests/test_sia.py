@@ -251,6 +251,8 @@ def test_images_are_found_by_footprint_through_the_image_endpoint(service):
     # The wide image, 4 degrees from its center;  and the other collection.
     assert _ids(requests.get(service + '/sia/query', params={'POS': 'CIRCLE 43.5 -27.0 0.01'}, timeout=30))[0] == ['a3']
     assert _ids(requests.get(service + '/sia/query', params={'POS': 'CIRCLE 200.5 45.5 0.01'}, timeout=30))[0] == ['b1']
+    # ... and at the bare address, where a portal given "<service>/sia" asks
+    assert _ids(requests.get(service + '/sia/', params={'POS': 'CIRCLE 200.5 45.5 0.01'}, timeout=30))[0] == ['b1']
 
 
 def test_a_range_and_a_polygon_find_images_through_the_image_endpoint(service):
