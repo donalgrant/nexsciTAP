@@ -590,6 +590,7 @@ def test_the_canary_tries_the_image_endpoints_on_one_image(panel, monkeypatch):
     monkeypatch.setattr(panel, 'service_get', get)
     assert panel.image_canary('my_images') == {'ok': True, 'got': 4, 'expected': 4}
     assert 'FROM my_images' in asked[0] and 'ORDER BY access_estsize' in asked[0]               # the smallest file
+    assert "NOT LIKE '%.gz'" in asked[0]                         # ... that can be read in part
     assert asked[2] == ('/soda/sync', {'ID': 'ivo://c/a#0', 'CIRCLE': '150.5 -20.25 0.002'})
     assert asked[3][1]['SIZE'] == '64' and asked[4][1]['POS'] == 'CIRCLE 150.5 -20.25 0.002'
     # One that does not answer, and one that answers something else, are both named.
@@ -685,3 +686,19 @@ def test_the_image_limits_are_sizes_within_bounds(panel):
     for bad in ('0', '100GB', '1TB', 'lots', '0.5MB'):
         with pytest.raises(panel.Refused):
             panel.limit_changes({'CutoutSize': bad}, {'service': {'CutoutSize': '256MB'}})
+
+
+def test_a_collection_of_compressed_files_is_asked_only_what_it_can_answer(panel, monkeypatch):
+    asked = []
+
+    def tap(query, timeout=50):
+        asked.append(query)
+        return ([] if "NOT LIKE '%.gz'" in query else [{'obs_publisher_did': 'ivo://c/z#0', 's_ra': '1', 's_dec': '2', 's_fov': '0.3'}]), 0.1
+
+    def get(path, params, n=65536, timeout=40):
+        asked.append(path)
+        return {'/datalink/links': (200, b'<TD>#this</TD>'), '/sia/query': (200, b'<TR><TD>ivo://c/z#0</TD></TR>')}[path]
+    monkeypatch.setattr(panel, 'tap', tap)
+    monkeypatch.setattr(panel, 'service_get', get)
+    assert panel.image_canary('zipped') == {'ok': True, 'got': 2, 'expected': 2}
+    assert asked[2:] == ['/datalink/links', '/sia/query']

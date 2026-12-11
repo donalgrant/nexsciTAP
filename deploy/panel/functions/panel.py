@@ -277,8 +277,18 @@ def image_canary(table):
     """
     if not re.fullmatch(r'\w+', table or ''):
         raise ServiceError('not a table name')
+    # The smallest file that can be read in part.  A file compressed whole (gzip, fpack) is rightly refused a
+    # cutout and a preview, so it is no test of them:  the smallest file of COSMOS is one, and the canary
+    # failed on it (seen 11 December 2026).  A collection of nothing else is asked for its links and found.
+    part = ("AND access_url NOT LIKE '%.gz' AND access_url NOT LIKE '%.fz' "
+            "AND (access_format IS NULL OR access_format NOT IN ('application/gzip', 'application/x-fits-fpack')) ")
+    packed = False
     rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, s_ra, s_dec, s_fov FROM {table} '
-                  'WHERE s_region IS NOT NULL ORDER BY access_estsize, obs_publisher_did', timeout=40)
+                  f'WHERE s_region IS NOT NULL {part}ORDER BY access_estsize, obs_publisher_did', timeout=40)
+    if not rows:
+        packed = True
+        rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, s_ra, s_dec, s_fov FROM {table} '
+                      'WHERE s_region IS NOT NULL ORDER BY access_estsize, obs_publisher_did', timeout=40)
     if not rows:
         raise ServiceError('the table has no image with a footprint')
     ident, lon, lat = rows[0]['obs_publisher_did'], float(rows[0]['s_ra']), float(rows[0]['s_dec'])
@@ -290,6 +300,8 @@ def image_canary(table):
         ('image search', '/sia/query', {'POS': f'CIRCLE {lon!r} {lat!r} {radius!r}', 'ID': ident, 'MAXREC': '5'},
          lambda b: ident.encode() in b and b'<TR>' in b),
     )
+    if packed:
+        asked = (('links', '/datalink/links', {'ID': ident}, lambda b: b'#this' in b), asked[3])
     good, wrong = 0, []
     for name, path, params, right in asked:
         try:
