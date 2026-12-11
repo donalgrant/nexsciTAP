@@ -128,6 +128,14 @@ server {
         proxy_read_timeout 900s;
     }
 
+    # The links of an image (TAP/datalink.py):  its file and its cutouts.
+    location /datalink/ {
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header Host $http_host;
+    }
+
     # Files of an image collection.  The server answers with a redirect to
     # the bucket (TAP/datafiles.py);  no file passes through here.
     location /data/ {

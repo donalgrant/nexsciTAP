@@ -401,6 +401,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/soda/'):
             return self._soda(path[len('/soda'):].rstrip('/'), parts.query)
 
+        if path.startswith('/datalink/'):
+            return self._datalink(path[len('/datalink'):].rstrip('/'), parts.query)
+
         self.send_error(404)
 
     def _sia(self, what, query):
@@ -554,6 +557,102 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=sent, note=note)
         finally:
             self._release()
+
+    def _datalink(self, what, query):
+        """
+        The links of images (TAP/datalink.py):  for each ID, the file and
+        the service that cuts a part of it.  A small answer made from the
+        rows of ivoa.obscore;  it takes a place among the requests in
+        progress and is recorded like the others.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+        if what != '/links' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import datalink
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        idents = []
+        for name, value in pairs:
+            name = name.upper()
+            if name == 'ID':
+                if value.strip() and value.strip() not in idents:
+                    idents.append(value.strip())
+            elif name == 'RESPONSEFORMAT':
+                kind = value.split(';')[0].strip().lower()
+                if kind not in ('', 'votable', 'application/x-votable+xml', 'text/xml'):
+                    return refuse('RESPONSEFORMAT:  links are given as a VOTable (%s).' % datalink.CONTENT_TYPE, 400)
+        overflow = len(idents) > datalink.MOST
+        idents = idents[:datalink.MOST]
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 120))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                found = self._images(idents, datalink.NEEDS) if idents else {}
+                os.environ['HTTP_HOST'] = self.headers.get('Host', '')
+                from TAP.configparam import configParam
+                base = configParam(self.conf).httpurl
+            except Exception as e:
+                sys.stderr.write(f'datalink: the images were not looked up: {e!r}\n')
+                return refuse('The images could not be looked up.  Try again shortly.', 503)
+
+            body = datalink.links(base, idents, found, overflow)
+            self.send_response(200)
+            self.send_header('Content-Type', datalink.CONTENT_TYPE)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent)
+                log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=sent, note={'q': asked, 'n': len(found)})
+        finally:
+            self._release()
+
+    def _images(self, idents, columns):
+        """{obs_publisher_did: row} of the images of ivoa.obscore with these IDs, each row these columns."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return {}
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore'")
+            has = {r[0] for r in cursor.fetchall()}
+            if 'obs_publisher_did' not in has:
+                return {}
+            cols = ', '.join(c if c in has else 'NULL' for c in columns)
+            marks = ', '.join('?' for _ in idents)
+            cursor.execute(f'SELECT {cols} FROM ivoa.obscore WHERE obs_publisher_did IN ({marks})', list(idents))
+            out = {}
+            for row in cursor.fetchall():
+                out.setdefault(row[0], row)
+            return out
+        finally:
+            conn.close()
 
     def _image(self, ident):
         """(access_url, s_region, hdu) of the image with this obs_publisher_did in ivoa.obscore, or None."""

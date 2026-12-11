@@ -22,7 +22,7 @@ from ADQL.adql import ADQL
 from bs4 import BeautifulSoup
 from spatial_index import SpatialIndex
 
-from TAP import compat, cutout, duckdbsupport, footprint, jobworker, sia, tapupload
+from TAP import compat, cutout, datalink, duckdbsupport, footprint, jobworker, sia, tapupload
 from TAP.configparam import configParam
 from TAP.propfilter import _require_filterable, propFilter
 from TAP.tablenames import TableNames
@@ -1847,6 +1847,11 @@ class Tap:
                                    deccol=self.config.deccol,
                                    debug=self.debug)
 
+                # A result with images' identifiers says where their
+                # links (the file, a cutout) are had:  TAP/datalink.py.
+                if self.config.connectInfo is not None and sia.served(self.config.connectInfo):
+                    datalink.describe(dbquery.outpath, self.httpurl)
+
                 self.phase = 'COMPLETED'
                 self.ntot = dbquery.ntot
 
@@ -3648,6 +3653,7 @@ class Tap:
         if images:
             print (sia.capability(self.httpurl))
             print (cutout.capability(self.httpurl))
+            print (datalink.capability(self.httpurl))
         print ('</vosi:capabilities>')
 
         sys.stdout.write(compat.vosi_tail(self.compat))

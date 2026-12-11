@@ -119,6 +119,10 @@ image = images[0]
 cut = requests.get("https://aiab.ipac.caltech.edu/soda/sync",
                    params={"ID": image.obs_publisher_did, "CIRCLE": "85.4 -2.3 0.02"})
 hdus = fits.open(io.BytesIO(cut.content))        <span class="c"># status 204 and no content:  the region is not on this image</span></pre>
+    <p>A client need not know that address.  Every VOTable result that has the column <code>obs_publisher_did</code> says where the links of a row are had (IVOA DataLink, <code>/datalink/links?ID=...</code>):  the image file, and the cutout service with the largest region worth asking for.  pyvo follows them, and TOPCAT offers them as an activation action ("Invoke Service", or "View Datalink Table").</p>
+<pre>links = next(images.iter_datalinks())            <span class="c"># the links of the first image</span>
+cut = links.get_first_proc().process(circle=(85.4, -2.3, 0.02))
+hdus = fits.open(io.BytesIO(cut.read()))</pre>
   </section>
 
   <section id="async">

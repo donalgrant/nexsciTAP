@@ -1,0 +1,210 @@
+"""
+What can be had of an image, as a document (IVOA DataLink 1.1).
+
+    /datalink/links?ID=<obs_publisher_did>[&ID=...]
+
+answers with a table of links for each image named:  the file itself
+(semantics "#this") and a cutout of it ("#cutout"), the second by way of
+a service descriptor, which tells a client how to ask /soda/sync
+(TAP/cutout.py) for a part of that image and how large a region may be.
+
+A client finds this endpoint without being told of it:  every VOTable
+result that has a column obs_publisher_did ends with a service
+descriptor that says where the links for a row are had (describe,
+below).  That is how TOPCAT, pyvo and Firefly come to offer a cutout of
+a row of a search.
+
+Nothing here reads an image.  The links are made from the row of
+ivoa.obscore.
+"""
+import math
+import os
+from xml.sax.saxutils import escape, quoteattr
+
+from TAP import cutout, footprint
+
+STANDARD_ID = 'ivo://ivoa.net/std/DataLink#links-1.1'
+CONTENT_TYPE = 'application/x-votable+xml;content=datalink'
+MOST = 100                          # images in one request;  the rest are left out and the answer says so
+COLUMN = 'obs_publisher_did'
+
+# The columns of ivoa.obscore a link is made from, in the order `links` takes them.
+NEEDS = ('obs_publisher_did', 'access_url', 'access_format', 'access_estsize', 's_ra', 's_dec', 's_region')
+
+_FIELDS = (
+    ('ID', 'char', 'meta.id;meta.main', '', 'The image asked for'),
+    ('access_url', 'char', 'meta.ref.url', '', 'Where the linked thing is fetched'),
+    ('service_def', 'char', 'meta.ref', '', 'The service descriptor, in this document, of a link that is a service'),
+    ('error_message', 'char', 'meta.code.error', '', 'Why there is no link'),
+    ('description', 'char', 'meta.note', '', 'What the link is'),
+    ('semantics', 'char', 'meta.code', '', 'What the link is to the image, in the DataLink vocabulary'),
+    ('local_semantics', 'char', 'meta.id.assoc', '', 'A name of this service for the kind of link'),
+    ('content_type', 'char', 'meta.code.mime', '', 'The format of what is fetched'),
+    ('content_length', 'long', 'phys.size;meta.file', 'byte', 'The size of what is fetched'),
+    ('content_qualifier', 'char', '', '', 'What kind of data is fetched'),
+    ('link_auth', 'char', 'meta.code', '', 'Whether the link needs a sign-in'),
+    ('link_authorized', 'boolean', 'meta.code', '', 'Whether this caller may follow the link'),
+)
+
+
+def _param(name, value, **more):
+    extra = ''.join(f' {k}={quoteattr(str(v))}' for k, v in more.items())
+    return f'<PARAM name={quoteattr(name)} datatype="char" arraysize="*" value={quoteattr(value)}{extra}/>'
+
+
+def _numbers(values):
+    return ' '.join(f'{v:.8f}'.rstrip('0').rstrip('.') for v in values)
+
+
+def bounds(s_ra, s_dec, s_region):
+    """
+    The largest circle and polygon worth asking a cutout of this image
+    for:  ((lon, lat, radius), [lon, lat, ...]), or None if the footprint
+    is not known.
+    """
+    corners = footprint.corners_of(s_region)
+    if not corners or s_ra is None or s_dec is None:
+        return None
+    center = footprint._vec(float(s_ra), float(s_dec))
+    radius = max(math.degrees(math.acos(max(-1.0, min(1.0, footprint._dot(center, footprint._vec(*c)))))) for c in corners)
+    return (float(s_ra), float(s_dec), radius), [x for c in corners for x in c]
+
+
+def _cutout_service(ident, base, key, row):
+    """The service descriptor of the cutouts of one image."""
+    out = [f'  <RESOURCE type="meta" utype="adhoc:service" ID="{ident}" name="cutout">',
+           '    <DESCRIPTION>A part of this image, in the image\'s own pixels (IVOA SODA).  Give CIRCLE or POLYGON.</DESCRIPTION>',
+           '    ' + _param('standardID', cutout.STANDARD_ID),
+           '    ' + _param('accessURL', base + '/soda/sync'),
+           '    ' + _param('contentType', 'application/fits'),
+           '    <GROUP name="inputParams">',
+           '      ' + _param('ID', key, ucd='meta.id;meta.dataset')]
+    limit = bounds(row[4], row[5], row[6])
+    shapes = (('CIRCLE', 'circle', '3', 'A circle:  longitude, latitude and radius, ICRS', limit and _numbers(limit[0])),
+              ('POLYGON', 'polygon', '*', 'A convex polygon:  longitude and latitude of each corner, ICRS', limit and _numbers(limit[1])))
+    for name, xtype, size, about, most in shapes:
+        head = (f'      <PARAM name="{name}" ucd="obs.field" unit="deg" datatype="double" arraysize="{size}" '
+                f'xtype="{xtype}" value="">')
+        out.append(head)
+        out.append(f'        <DESCRIPTION>{escape(about)}</DESCRIPTION>')
+        if most:
+            out.append(f'        <VALUES><MAX value="{most}"/></VALUES>')
+        out.append('      </PARAM>')
+    out += ['    </GROUP>', '  </RESOURCE>']
+    return out
+
+
+def _row(cells):
+    out = ['        <TR>']
+    for cell in cells:
+        out.append('<TD/>' if cell is None or cell == '' else f'<TD>{escape(str(cell))}</TD>')
+    out.append('</TR>')
+    return ''.join(out)
+
+
+def links(base, idents, found, overflow=False):
+    """
+    The links document, as bytes.
+
+    idents    the IDs asked for, in order
+    found     {ID: row of ivoa.obscore in the order of NEEDS} for those that are images of this service
+    overflow  whether more were asked for than are answered
+    """
+    rows, services = [], []
+    for ident in idents:
+        row = found.get(ident)
+        if row is None:
+            rows.append(_row((ident, None, None, 'NotFoundFault: ' + ident + ' is not an image of this service',
+                              None, '#this', None, None, None, None, None, None)))
+            continue
+        size = int(row[3]) * 1024 if row[3] is not None else None
+        rows.append(_row((ident, row[1], None, None, 'The image file', '#this', None,
+                          row[2] or 'application/fits', size, '#image', 'false', 'true')))
+        name = 'cutout%d' % (len(services) + 1)
+        services.append(_cutout_service(name, base, ident, row))
+        rows.append(_row((ident, None, name, None, 'A part of the image, in its own pixels', '#cutout', None,
+                          'application/fits', None, '#image', 'false', 'true')))
+
+    out = ['<?xml version="1.0" encoding="utf-8"?>',
+           '<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">',
+           '  <RESOURCE type="results">',
+           f'    <INFO name="standardID" value="{STANDARD_ID}"/>',
+           '    <INFO name="QUERY_STATUS" value="OK"/>',
+           '    <TABLE>']
+    for name, kind, ucd, unit, about in _FIELDS:
+        size = ' arraysize="*"' if kind == 'char' else ''
+        unit = f' unit="{unit}"' if unit else ''
+        ucd = f' ucd="{ucd}"' if ucd else ''
+        out.append(f'      <FIELD name="{name}" ID="{name}" datatype="{kind}"{size}{ucd}{unit}>')
+        out.append(f'        <DESCRIPTION>{escape(about)}</DESCRIPTION>')
+        out.append('      </FIELD>')
+    out += ['      <DATA>', '      <TABLEDATA>'] + rows + ['      </TABLEDATA>', '      </DATA>', '    </TABLE>']
+    if overflow:
+        out.append('    <INFO name="QUERY_STATUS" value="OVERFLOW">'
+                   f'Links are given for at most {MOST} images in one request.</INFO>')
+    out.append('  </RESOURCE>')
+    for service in services:
+        out += service
+    out.append('</VOTABLE>')
+    return ('\n'.join(out) + '\n').encode('utf-8')
+
+
+def descriptor(base):
+    """The service descriptor a result with obs_publisher_did ends with:  where the links of a row are had."""
+    return '\n'.join((
+        '  <RESOURCE type="meta" utype="adhoc:service" name="links">',
+        '    <DESCRIPTION>The file of an image and a cutout of it (IVOA DataLink), by the row\'s obs_publisher_did.</DESCRIPTION>',
+        '    ' + _param('standardID', STANDARD_ID),
+        '    ' + _param('accessURL', base + '/datalink/links'),
+        '    ' + _param('contentType', CONTENT_TYPE),
+        '    <GROUP name="inputParams">',
+        '      ' + _param('ID', '', ref=COLUMN),
+        '    </GROUP>',
+        '  </RESOURCE>')) + '\n'
+
+
+_END = b'</VOTABLE>\n'
+_HEAD_MOST = 4 * 1024 * 1024
+
+
+def describe(path, base):
+    """
+    Add the service descriptor to a finished VOTable result that has a
+    column obs_publisher_did.  True if it was added.  A file that is
+    not such a result is left exactly as it is.
+    """
+    try:
+        with open(path, 'r+b') as f:
+            head, mark = b'', b'<FIELD ID="' + COLUMN.encode() + b'"'
+            while len(head) < _HEAD_MOST:
+                more = f.read(65536)
+                if not more:
+                    break
+                head += more
+                if b'<DATA>' in head or b'</TABLE>' in head:
+                    break
+            cut = min(i for i in (head.find(b'<DATA>'), head.find(b'</TABLE>'), len(head)) if i >= 0)
+            if mark not in head[:cut] or b'<VOTABLE' not in head[:cut]:
+                return False
+            size = f.seek(0, os.SEEK_END)
+            if size < len(_END):
+                return False
+            f.seek(size - len(_END))
+            if f.read() != _END:
+                return False
+            f.seek(size - len(_END))
+            f.truncate()
+            f.write(descriptor(base).encode('utf-8') + _END)
+            return True
+    except OSError:
+        return False
+
+
+def capability(base):
+    """This endpoint's entry in the capabilities document."""
+    return ('  <!-- The file and the cutouts of an image (IVOA DataLink 1.1), by the obs_publisher_did of ivoa.obscore -->\n'
+            f'  <capability standardID="{STANDARD_ID}">\n'
+            '    <interface xsi:type="vod:ParamHTTP" role="std" version="1.1">\n'
+            f'      <accessURL use="base">{base}/datalink/links</accessURL>\n'
+            '    </interface>\n'
+            '  </capability>\n')
