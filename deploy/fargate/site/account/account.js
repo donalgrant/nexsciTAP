@@ -1,6 +1,9 @@
 // The account page (TAP/account.py is its server side).  The page signs a
 // person in through the service's user pool (stack aiab-people), holds
-// Cognito's access token for this tab only, and sends it in X-Account-Token.
+// Cognito's access token in this page's memory only, and sends it in
+// X-Account-Token.  Never in the browser's storage, where any script of this
+// host, Firefly's among them, could read it (security review of 12 December
+// 2026);  a reload of the page asks Cognito again, usually without a password.
 // An authenticator app is added by asking Cognito directly, with that token.
 (function () {
   'use strict';
@@ -11,7 +14,9 @@
   const KEY = 'accountToken';
   const returnTo = location.origin + '/account/';
   let CONFIG = null;
-  const token = () => sessionStorage.getItem(KEY) || '';
+  let held = '';
+  const token = () => held;
+  sessionStorage.removeItem(KEY);                  // where an earlier version of this page kept it
   const main = (html) => { $('#main').innerHTML = html; };
 
   async function goSignIn() {
@@ -27,7 +32,7 @@
     // The browser's session at the door ends too (its cookie goes, and its key in the store).
     const id = sessionStorage.getItem('sessionId');
     if (id && token()) await ask({action: 'endsession', id}).catch(() => {});
-    sessionStorage.removeItem(KEY); sessionStorage.removeItem('sessionId'); sessionStorage.removeItem('sessionUntil');
+    held = ''; sessionStorage.removeItem('sessionId'); sessionStorage.removeItem('sessionUntil');
     location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: returnTo}));
   }
 
@@ -77,7 +82,7 @@
     sessionStorage.removeItem('pkce'); sessionStorage.removeItem('oauthState');
     history.replaceState(null, '', '/account/');
     if (t && t.access_token) {
-      sessionStorage.setItem(KEY, t.access_token);
+      held = t.access_token;
       // A session for this browser at the service's door:  the service sees the pages, Firefly and TAP
       // asked from this browser as this person's, not the address's.  Its token is a cookie no script reads.
       try {
@@ -94,7 +99,7 @@
   async function ask(asked) {
     const r = await fetch('/account/api', {method: 'POST', cache: 'no-store',
       headers: {'Content-Type': 'application/json', 'X-Account-Token': token()}, body: JSON.stringify(asked)});
-    if (r.status === 401) { sessionStorage.removeItem(KEY); sessionStorage.removeItem('sessionId'); signedOut('Your sign-in has ended.'); throw new Error('signed out'); }
+    if (r.status === 401) { held = ''; sessionStorage.removeItem('sessionId'); signedOut('Your sign-in has ended.'); throw new Error('signed out'); }
     const out = await r.json().catch(() => ({error: `The service could not answer (${r.status}).  If the service is paused, try again in its hours.`}));
     if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
     return out;

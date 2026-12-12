@@ -1,4 +1,5 @@
 """The service's own pages (deploy/fargate/site):  everything they point at is there, and the proxy serves them."""
+import json
 import os
 import re
 
@@ -135,7 +136,7 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
 
 def test_the_account_page_is_served_and_asks_the_tap_server():
     conf = read(FARGATE, 'nginx.conf.template')
-    assert 'location /account/ { try_files $uri $uri/index.html =404; }' in conf
+    assert re.search(r'location /account/ \{.*?try_files \$uri \$uri/index\.html =404;\n    \}', conf, re.S)
     block = conf[conf.index('location = /account/api {'):]
     block = block[:block.index('\n    }')]
     assert 'limit_except POST' in block and 'proxy_pass http://127.0.0.1:8081;' in block
@@ -205,3 +206,24 @@ def test_whom_the_portal_asks_for_passes_only_from_inside_the_task():
     for b in to_tap:
         assert 'proxy_set_header Authorization $inside_authorization;' in b, b[:40]
         assert 'proxy_set_header X-Portal-Groups $inside_portal_groups;' in b, b[:40]
+
+
+def test_the_account_page_keeps_its_sign_in_in_memory_and_runs_only_its_own_script():
+    # Security review of 12 December 2026:  any script of this host, Firefly's among them, can read the browser's storage.
+    js = open(os.path.join(SITE, 'account', 'account.js')).read()
+    assert 'setItem(KEY' not in js and 'getItem(KEY' not in js and 'localStorage' not in js
+    assert "let held = '';" in js and 'held = t.access_token;' in js
+    conf = open(os.path.join(FARGATE, 'nginx.conf.template')).read()
+    block = conf[conf.index('    location /account/ {'):]
+    block = block[:block.index('\n    }')]
+    csp = re.search(r'add_header Content-Security-Policy "([^"]+)" always;', block).group(1)
+    rules = dict((r.split()[0], r.split()[1:]) for r in csp.split('; '))
+    assert rules['script-src'] == ["'self'"] and rules['frame-ancestors'] == ["'none'"] and rules['default-src'] == ["'none'"]
+    host = json.load(open(os.path.join(SITE, 'account', 'config.json')))['host']
+    assert 'https://' + host in rules['connect-src'] and 'https://cognito-idp.us-west-2.amazonaws.com' in rules['connect-src']
+    for header in ('X-Frame-Options "DENY"', 'X-Content-Type-Options "nosniff"', 'Referrer-Policy "no-referrer"', 'Cache-Control "no-store"'):
+        assert f'add_header {header} always;' in block
+    assert '${HSTS_HEADER}' in block                     # a location's own headers replace the server's:  it is repeated
+    # The page has no script of its own written into it.
+    html = open(os.path.join(SITE, 'account', 'index.html')).read()
+    assert not re.search(r'<script(?![^>]*\ssrc=)[^>]*>', html) and not re.search(r'\son[a-z]+\s*=', html)
