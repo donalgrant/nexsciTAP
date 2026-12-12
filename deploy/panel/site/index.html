@@ -561,7 +561,7 @@ VIEW.Watch = async function (fresh) {
 };
 // ---- People:  the service's accounts and every access token (panel.py, view_people) ----
 const PERSON_STATE = {FORCE_CHANGE_PASSWORD: 'invited, not signed in yet', CONFIRMED: 'signed in', RESET_REQUIRED: 'must reset the password'};
-const ymd = (t) => t ? new Date(t * 1000).toISOString().slice(0, 10) : '';
+const ymd = (t) => t ? new Date(t * 1000).toLocaleDateString('en-CA') : '';     // year-month-day, local
 VIEW.People = async function (fresh) {
   const p = await get('people', null, fresh);
   if (!p.configured) return '<div class="notice">The panel is not told of the people\'s pool or the store of tokens.  Deploy the panel again after stack aiab-people exists (deploy.sh finds both).</div>';
@@ -609,7 +609,7 @@ VIEW.People = async function (fresh) {
     '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table will be opened to (not built yet).</p></div>' +
     `<div class="card gap"><h2>People (${p.people.length})</h2>${people}</div>` +
     `<div class="card gap"><h2>Access tokens (${p.tokens.filter((t) => !t.expired).length} in force)</h2>${tokens}` +
-    '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  A token outlives nothing:  removing a person revokes theirs.</p></div>';
+    '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  Removing a person revokes their tokens.</p></div>';
 };
 VIEW.Record = async function (fresh) {
   const r = await get('record', null, fresh);
