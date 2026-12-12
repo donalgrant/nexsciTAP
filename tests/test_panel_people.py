@@ -138,3 +138,24 @@ def test_any_token_is_revoked_by_the_start_of_its_hash(people):
     assert list(kvs.items) == ['t-' + 'ac' * 32]
     view = panel.view_people({})
     assert [t['user'] for t in view['tokens']] == ['bob@example.edu'] and 'ac' * 32 not in json.dumps(view)
+
+
+def test_a_persons_sessions_follow_their_groups_and_go_with_them(people):
+    panel, pool, kvs, _ = people
+    pool.users['alice@example.edu'] = 'CONFIRMED'
+    token(kvs, 'aa' * 32, 'alice@example.edu')
+    kvs.items['s-' + 'cc' * 32] = json.dumps({'user': 'alice@example.edu', 'groups': [], 'until': 4e9})
+    panel.people_control({'do': 'groups', 'email': 'alice@example.edu', 'groups': 'cosmos'}, 'me')
+    assert json.loads(kvs.items['s-' + 'cc' * 32])['groups'] == ['cosmos']
+    assert [t['id'] for t in panel.view_people({})['tokens']] == ['aa' * 6]          # sessions are not listed as tokens
+    out = panel.people_control({'do': 'remove', 'email': 'alice@example.edu', 'confirm': 'alice@example.edu'}, 'me')
+    assert out['tokens'] == 1 and not kvs.items
+
+
+def test_the_timer_clears_expired_sessions_only(people):
+    panel, _, kvs, _ = people
+    kvs.items['s-' + 'aa' * 32] = json.dumps({'user': 'a@b.edu', 'until': 10})
+    kvs.items['s-' + 'bb' * 32] = json.dumps({'user': 'a@b.edu', 'until': 4e9})
+    token(kvs, 'cc' * 32, 'a@b.edu', until=10)                # an expired token stays, to be seen in the list
+    assert panel.sweep_sessions() == 1
+    assert sorted(kvs.items) == ['s-' + 'bb' * 32, 't-' + 'cc' * 32]

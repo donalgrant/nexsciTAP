@@ -23,8 +23,11 @@
       redirect_uri: returnTo, scope: 'openid email aws.cognito.signin.user.admin', state, code_challenge: challenge, code_challenge_method: 'S256'}));
   }
 
-  function signOut() {
-    sessionStorage.removeItem(KEY);
+  async function signOut() {
+    // The browser's session at the door ends too (its cookie goes, and its key in the store).
+    const id = sessionStorage.getItem('sessionId');
+    if (id && token()) await ask({action: 'endsession', id}).catch(() => {});
+    sessionStorage.removeItem(KEY); sessionStorage.removeItem('sessionId'); sessionStorage.removeItem('sessionUntil');
     location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: returnTo}));
   }
 
@@ -48,7 +51,14 @@
     }
     sessionStorage.removeItem('pkce'); sessionStorage.removeItem('oauthState');
     history.replaceState(null, '', '/account/');
-    if (t && t.access_token) { sessionStorage.setItem(KEY, t.access_token); return true; }
+    if (t && t.access_token) {
+      sessionStorage.setItem(KEY, t.access_token);
+      // A session for this browser at the service's door:  the service sees the pages, Firefly and TAP
+      // asked from this browser as this person's, not the address's.  Its token is a cookie no script reads.
+      try { const o = await ask({action: 'session'}); sessionStorage.setItem('sessionId', o.session); sessionStorage.setItem('sessionUntil', o.until); }
+      catch (e) { /* the page works without it */ }
+      return true;
+    }
     main('<div class="notice err">Sign-in did not complete.</div><p><button class="act main" id="in">Try again</button></p>');
     $('#in').onclick = goSignIn;
     return false;
@@ -57,7 +67,7 @@
   async function ask(asked) {
     const r = await fetch('/account/api', {method: 'POST', cache: 'no-store',
       headers: {'Content-Type': 'application/json', 'X-Account-Token': token()}, body: JSON.stringify(asked)});
-    if (r.status === 401) { sessionStorage.removeItem(KEY); signedOut('Your sign-in has ended.'); throw new Error('signed out'); }
+    if (r.status === 401) { sessionStorage.removeItem(KEY); sessionStorage.removeItem('sessionId'); signedOut('Your sign-in has ended.'); throw new Error('signed out'); }
     const out = await r.json().catch(() => ({error: `The service could not answer (${r.status}).  If the service is paused, try again in its hours.`}));
     if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
     return out;
@@ -102,8 +112,13 @@ tap = pyvo.dal.TAPService('${esc(location.origin)}/TAP', session=session)</pre>
 
   async function show(state, made) {
     const n = state.tokens.filter((t) => !t.expired).length;
+    const until = +sessionStorage.getItem('sessionUntil');
+    const session = until > Date.now() / 1000
+      ? `<p class="notice">This browser is signed in to the service until ${new Date(until * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}:  what you ask of it here, in <a href="/firefly/">Firefly</a> and through TAP, is counted as yours, not your address's.  Signing out ends it.</p>`
+      : '<p class="notice">This browser is not signed in to the service itself, only to this page.  Sign out and in again to have the service know you.</p>';
     const groups = (state.groups || []).length ? `;  groups ${state.groups.map((g) => `<b>${esc(g)}</b>`).join(', ')}` : '';
     main(`<div class="who"><span>Signed in as <b>${esc(state.user)}</b>${groups}</span><button class="act" id="out">Sign out</button></div>
+      ${session}
       <section><h2>Access tokens</h2>
         <p>A token stands for you:  whoever holds it can query the service as you, until it expires or you revoke it.  Keep it out of notebooks and code you share.</p>
         ${made ? fresh(made) : ''}

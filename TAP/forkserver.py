@@ -540,7 +540,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         started = time.time()
         addr = self._client()           # the address (or the door's account), for the record
 
-        def answer(status, out, who='', note=None):
+        def answer(status, out, who='', note=None, set_cookie=None):
             global _FROM
             body = json.dumps(out).encode()
             try:
@@ -548,6 +548,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
                 self.send_header('Cache-Control', 'no-store')
+                if set_cookie:
+                    self.send_header('Set-Cookie', set_cookie)
                 self.end_headers()
                 self.wfile.write(body)
             except OSError:
@@ -582,6 +584,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             import boto3
             kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
+            if action == 'session':
+                # The browser's session:  the token goes in a cookie its pages cannot read, never in the body.
+                token, ident, until = account.start_session(kvs, arn, user, account.groups_of(signed))
+                return answer(200, {'session': ident, 'until': until}, user, {'act': action, 'id': ident},
+                              account.cookie(token, until))
+            if action == 'endsession':
+                ended = account.end_session(kvs, arn, user, asked.get('id'))
+                return answer(200, {'ended': ended}, user, {'act': action, 'id': str(asked.get('id', ''))[:12]},
+                              account.cookie(None))
             status, out = account.act(kvs, arn, user, asked, account.groups_of(signed))
         except Exception as e:
             sys.stderr.write(f'account: {action} for {user} failed: {e!r}\n')

@@ -647,21 +647,39 @@ Resources:
         // not "no token".  The store holds a token's SHA-256 under "t-", never the
         // token (tools/access_token.py).  The two documents a client reads before
         // it knows anything are answered regardless.
+        // Who holds this token, by its SHA-256 under the given key prefix:  true and the
+        // request's owner and groups named if it is good, false if not.
+        async function named(request, prefix, token) {
+            try {
+                var hash = crypto.createHash('sha256').update(token).digest('hex');
+                var text = await cf.kvs().get(prefix + hash);     // (CloudFront allows no await inside a call's arguments)
+                var held = JSON.parse(text);
+                if (held.until > Date.now() / 1000 && /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(held.user)) {
+                    request.headers['x-user'] = { value: held.user };
+                    request.headers['x-groups'] = { value: (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '') };
+                    return true;
+                }
+            } catch (e) { }
+            return false;
+        }
         async function known(request) {
+            // A browser signed in on the account page carries its session in a cookie
+            // (TAP/account.py;  "s-" in the store).  It never goes past here, whatever it
+            // holds;  one that is not good leaves the request anonymous, so a stale cookie
+            // never stops anyone from browsing.  A token in a header comes first.
+            var c = request.cookies ? request.cookies.aiab_session : null;
+            if (c) { delete request.cookies.aiab_session; }
             var token = tokenOf(request);
-            if (token === null) { return request; }
+            if (token === null) {
+                var s = c ? (c.value || '') : '';
+                if (s.length >= 30 && s.length <= 200 && /^aiabs_[A-Za-z0-9_-]+$/.test(s)) {
+                    await named(request, 's-', s);
+                }
+                return request;
+            }
             delete request.headers.authorization;
             if (token.length >= 30 && token.length <= 200 && /^aiab_[A-Za-z0-9_-]+$/.test(token)) {
-                try {
-                    var hash = crypto.createHash('sha256').update(token).digest('hex');
-                    var text = await cf.kvs().get('t-' + hash);     // (CloudFront allows no await inside a call's arguments)
-                    var held = JSON.parse(text);
-                    if (held.until > Date.now() / 1000 && /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(held.user)) {
-                        request.headers['x-user'] = { value: held.user };
-                        request.headers['x-groups'] = { value: (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '') };
-                        return request;
-                    }
-                } catch (e) { }
+                if (await named(request, 't-', token)) { return request; }
             }
             if (/\/(capabilities|availability)$/.test(request.uri)) { return request; }
             return { statusCode: 401, statusDescription: 'Unauthorized',

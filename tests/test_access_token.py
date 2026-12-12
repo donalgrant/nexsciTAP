@@ -79,8 +79,11 @@ def test_the_door_names_nobody_a_client_names():
     assert handler.index("delete event.request.headers['x-user']") < handler.index("return event.request")
     known = code[code.index("async function known(request)"):code.index("async function handler(event)")]
     # The token goes no further than the door, good or not.
-    assert known.index("delete request.headers.authorization;") < known.index("cf.kvs().get('t-' + hash)")
-    assert "held.until > Date.now() / 1000" in known and "statusCode: 401" in known
+    assert known.index("delete request.headers.authorization;") < known.index("named(request, 't-', token)")
+    # So does a browser's session cookie, whatever it holds, before anything is looked up or returned.
+    assert known.index("delete request.cookies.aiab_session;") < min(known.index("named("), known.index("return "))
+    looked = code[code.index("async function named(request, prefix, token)"):code.index("async function known(request)")]
+    assert "held.until > Date.now() / 1000" in looked and "statusCode: 401" in known
     # Only an allowed address reaches the token check:  outside is refused as before, token or not.
     assert handler.count("known(event.request)") == 1
     assert handler.index("inRange(ip, allowed[i])") < handler.index("known(event.request)")

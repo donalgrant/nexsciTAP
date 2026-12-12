@@ -123,3 +123,37 @@ def test_a_token_carries_the_groups_the_sign_in_names():
     assert json.loads(value)['groups'] == ['cosmos', 'hops_team']
     assert account.act(s, 'arn', 'alice@example.edu', {'action': 'list'}, groups)[1]['groups'] == groups
     assert account.groups_of(jwt(**GOOD)) == []
+
+
+def test_a_session_is_kept_by_its_hash_and_handed_out_only_as_a_cookie():
+    import hashlib
+    s = Store()
+    token, ident, until = account.start_session(s, 'arn', 'alice@example.edu', ['cosmos'], now=1000)
+    assert token.startswith('aiabs_') and until == 1000 + account.SESSION_HOURS * 3600
+    (key, value), = s.items.items()
+    assert key == 's-' + hashlib.sha256(token.encode()).hexdigest() and key[2:].startswith(ident)
+    assert token not in value and json.loads(value)['groups'] == ['cosmos']
+    c = account.cookie(token, until, now=1000)
+    assert c.startswith(f'aiab_session={token};') and 'HttpOnly' in c and 'Secure' in c and 'SameSite=Lax' in c
+    assert f'Max-Age={account.SESSION_HOURS * 3600}' in c
+    assert 'Max-Age=0' in account.cookie(None)
+    # A session is no access token:  the account page does not list it.
+    assert account.act(s, 'arn', 'alice@example.edu', {'action': 'list'})[1]['tokens'] == []
+
+
+def test_a_new_session_clears_the_persons_expired_ones_and_no_one_elses():
+    s = Store()
+    account.start_session(s, 'arn', 'alice@example.edu', now=1000)
+    account.start_session(s, 'arn', 'bob@example.edu', now=1000)
+    later = 1000 + account.SESSION_HOURS * 3600 + 1
+    account.start_session(s, 'arn', 'alice@example.edu', now=later)
+    users = sorted(json.loads(v)['user'] for v in s.items.values())
+    assert users == ['alice@example.edu', 'bob@example.edu']
+
+
+def test_only_the_owner_ends_a_session():
+    s = Store()
+    _, ident, _ = account.start_session(s, 'arn', 'alice@example.edu')
+    assert not account.end_session(s, 'arn', 'bob@example.edu', ident) and len(s.items) == 1
+    assert not account.end_session(s, 'arn', 'alice@example.edu', 'zz') and len(s.items) == 1
+    assert account.end_session(s, 'arn', 'alice@example.edu', ident) and not s.items

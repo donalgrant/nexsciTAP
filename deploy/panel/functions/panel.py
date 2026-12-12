@@ -3393,13 +3393,16 @@ def _kvs():
     return aws('cloudfront-keyvaluestore', 'us-east-1')
 
 
-def tokens_held():
-    """Every access token the door knows:  [(key, what is kept of it)]."""
+SESSION_KEY = 's-'          # a browser's session (TAP/account.py), read by the door from a cookie
+
+
+def tokens_held(prefixes=(TOKEN_KEY,)):
+    """Every access token the door knows (or, asked, its browser sessions too):  [(key, what is kept of it)]."""
     out, more = [], {}
     while True:
         page = _kvs().list_keys(KvsARN=TOKEN_STORE, **more)
         for item in page.get('Items', []):
-            if item['Key'].startswith(TOKEN_KEY):
+            if item['Key'].startswith(tuple(prefixes)):
                 try:
                     out.append((item['Key'], json.loads(item['Value'])))
                 except ValueError:
@@ -3493,7 +3496,7 @@ def _set_groups(username, email, groups):
     for g in now_in - set(groups):
         pool.admin_remove_user_from_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
     puts = []
-    for key, kept in tokens_held():
+    for key, kept in tokens_held((TOKEN_KEY, SESSION_KEY)):
         if kept.get('user') == email and sorted(kept.get('groups', [])) != groups:
             kept['groups'] = groups
             puts.append((key, json.dumps(kept, separators=(',', ':'))))
@@ -3550,11 +3553,21 @@ def people_control(body, who):
     if do == 'remove':
         if body.get('confirm') != email:
             raise Refused('To remove a person, confirm with their email address.')
-        mine = [k for k, v in tokens_held() if v.get('user') == email]
+        mine = [k for k, v in tokens_held((TOKEN_KEY, SESSION_KEY)) if v.get('user') == email]
         tokens_change(deletes=mine)
         pool.admin_delete_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
-        record(who, 'people', {'removed': email, 'tokens': len(mine)})
-        return {'removed': email, 'tokens': len(mine)}
+        tokens = sum(k.startswith(TOKEN_KEY) for k in mine)
+        record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': len(mine) - tokens})
+        return {'removed': email, 'tokens': tokens}
+
+
+def sweep_sessions():
+    """Remove browser sessions that have expired (the timer, every five minutes).  How many went."""
+    if not TOKEN_STORE:
+        return 0
+    gone = [k for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) <= time.time()]
+    tokens_change(deletes=gone[:50])
+    return len(gone[:50])
     raise Refused('Not something the People tab does.')
 
 
@@ -3682,7 +3695,8 @@ def signed_in(headers):
 def tick():
     """The timer: keep the schedule, give the service back once it answers, run the canary."""
     out = {}
-    for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch)):
+    for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch),
+                       ('sessions', sweep_sessions)):
         try:
             out[name] = step()
         except Exception as e:

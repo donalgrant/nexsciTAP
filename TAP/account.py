@@ -112,6 +112,69 @@ def groups_of(token):
     return sorted({g for g in said if isinstance(g, str) and group.fullmatch(g)})[:20]
 
 
+SESSION_KEY = 's-'              # a browser's session in the door's store;  tokens are under 't-'
+SESSION_COOKIE = 'aiab_session'
+SESSION_HOURS = 8               # as long as a sign-in to the people's pool lasts
+
+
+def start_session(kvs, arn, user, groups=(), now=None):
+    """
+    A session for this person's browser:  a token of its own kind, which
+    the door reads from the cookie SESSION_COOKIE as it reads an access
+    token from a header.  The browser holds it in a cookie its pages'
+    scripts cannot read;  the store keeps only its hash.  The person's
+    sessions that have expired are removed at the same time.  Returns the
+    token (for the cookie only) and the start of its hash (to end it by).
+    """
+    import hashlib
+    import secrets
+    at = tool()
+    now = int(now or time.time())
+    token = 'aiabs_' + secrets.token_urlsafe(32)
+    key = SESSION_KEY + hashlib.sha256(token.encode()).hexdigest()
+    kept = {'user': user, 'groups': list(groups), 'until': now + SESSION_HOURS * 3600, 'made': now,
+            'name': 'browser session'}
+    stale = [k for k, v in sessions(kvs, arn) if v.get('user') == user and v.get('until', 0) <= now]
+    at.change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale)
+    return token, key[len(SESSION_KEY):len(SESSION_KEY) + SHOWN], kept['until']
+
+
+def sessions(kvs, arn):
+    """Every browser session the store holds:  [(key, what is kept of it)]."""
+    out, more = [], {}
+    while True:
+        page = kvs.list_keys(KvsARN=arn, **more)
+        for item in page.get('Items', []):
+            if item['Key'].startswith(SESSION_KEY):
+                try:
+                    out.append((item['Key'], json.loads(item['Value'])))
+                except ValueError:
+                    out.append((item['Key'], {}))
+        if not page.get('NextToken'):
+            return out
+        more = {'NextToken': page['NextToken']}
+
+
+def end_session(kvs, arn, user, ident):
+    """End one of this person's sessions, named by the start of its hash.  True if one was ended."""
+    ident = str(ident or '').lower()
+    if not re.fullmatch(r'[0-9a-f]{8,64}', ident):
+        return False
+    mine = [k for k, v in sessions(kvs, arn) if v.get('user') == user and k.startswith(SESSION_KEY + ident)]
+    if len(mine) != 1:
+        return False
+    tool().change(kvs, arn, deletes=mine)
+    return True
+
+
+def cookie(token, until=None, now=None):
+    """The Set-Cookie value:  the session, or (token None) its removal."""
+    if token is None:
+        return f'{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax'
+    age = max(0, int(until - (now or time.time())))
+    return f'{SESSION_COOKIE}={token}; Path=/; Max-Age={age}; HttpOnly; Secure; SameSite=Lax'
+
+
 def theirs(kvs, arn, user):
     """The person's tokens, as the page shows them:  newest first."""
     at = tool()
