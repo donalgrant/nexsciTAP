@@ -5,7 +5,7 @@ import re
 HERE = os.path.dirname(os.path.abspath(__file__))
 FARGATE = os.path.join(HERE, '..', 'deploy', 'fargate')
 SITE = os.path.join(FARGATE, 'site')
-PAGES = ['index.html', 'about/examples.html']
+PAGES = ['index.html', 'about/examples.html', 'account/index.html']
 # Paths the proxy hands to Firefly or to TAP, not files of the site.
 ELSEWHERE = ('/firefly/', '/TAP/')
 # Firefly opens its TAP panel when asked this way (seen with Firefly 2026.4.1).
@@ -123,3 +123,14 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     assert 'Dockerfile.firefly' in read(FARGATE, 'build-images.sh')
     assert '{Name: SHARED_USER_LIMIT, Value: !Ref FireflyUserLimit}' in stack
     assert '{Name: SHARED_USER_ASYNC_LIMIT, Value: !Ref FireflyUserAsyncLimit}' in stack
+
+
+def test_the_account_page_is_served_and_asks_the_tap_server():
+    conf = read(FARGATE, 'nginx.conf.template')
+    assert 'location /account/ { try_files $uri $uri/index.html =404; }' in conf
+    block = conf[conf.index('location = /account/api {'):]
+    block = block[:block.index('\n    }')]
+    assert 'limit_except POST' in block and 'proxy_pass http://127.0.0.1:8081;' in block
+    assert 'add_header' not in block            # (it would drop the server's own headers)
+    script = read(SITE, 'account', 'account.js')
+    assert "'X-Account-Token': token()" in script and 'sessionStorage' in script and 'localStorage' not in script

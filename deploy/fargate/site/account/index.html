@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archive in a Box:  your account</title>
+<link rel="stylesheet" href="/about/site.css">
+<style>
+  .who { display:flex; gap:1em; align-items:center; flex-wrap:wrap; margin:0 0 1.5em }
+  .who b { font-weight:600 }
+  button.act { font:inherit; padding:.4em 1em; border-radius:6px; border:1px solid #9aa7b5; background:#fff; cursor:pointer }
+  button.act.main { background:#1f5d99; border-color:#1f5d99; color:#fff }
+  button.act:disabled { opacity:.5; cursor:default }
+  form.row { display:flex; gap:.6em; flex-wrap:wrap; align-items:end; margin:.8em 0 }
+  form.row label { display:flex; flex-direction:column; font-size:.9em; color:#555 }
+  form.row input { font:inherit; padding:.35em .5em; border:1px solid #b8c2cc; border-radius:5px }
+  .fresh { border:2px solid #2e7d32; background:#f1f8f1; border-radius:8px; padding:1em 1.2em; margin:1em 0 }
+  .fresh code.tok { font-size:1.05em; word-break:break-all }
+  .notice { padding:.7em 1em; border-radius:6px; background:#eef3f8; margin:1em 0 }
+  .notice.err { background:#fdecea; color:#8a1c12 }
+  td.gone { color:#999 }
+  .secret { font-family:monospace; font-size:1.05em; letter-spacing:.05em; word-break:break-all }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <a href="/"><img src="/about/ipac.png" alt="IPAC"></a>
+  <a class="name" href="/">Archive in a Box</a>
+  <img class="caltech" src="/about/caltech.png" alt="Caltech">
+</div></header>
+
+<main><div class="wrap doc">
+  <h1>Your account</h1>
+  <p class="lede">Accounts are made by the service's administrator, by invitation.  Signed in, you make <b>access tokens</b> for your scripts and for TOPCAT, and see and revoke the ones you have.</p>
+  <div id="main"><p>Loading...</p></div>
+</div></main>
+
+<footer><div class="wrap">
+  <p class="credit">Archive in a Box is a pilot of IPAC at Caltech.  It is built on nexsciTAP, from the NASA Exoplanet Science Institute (NExScI), and on Firefly, from the NASA/IPAC Infrared Science Archive (IRSA).</p>
+</div></footer>
+<script src="/account/account.js"></script>
+<script src="/about/banner.js"></script>
+</body>
+</html>

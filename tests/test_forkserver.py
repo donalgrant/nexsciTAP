@@ -962,3 +962,16 @@ def test_a_file_of_a_served_table_is_a_redirect_counted_against_the_volume(fixtu
         assert requests.get(base + "/data/hops/t/a.fits", headers={'X-Viewer-IP': '10.9.9.9'}, allow_redirects=False, timeout=20).status_code == 302
     finally:
         proc.terminate(); proc.wait(timeout=10); s3.shutdown()
+
+
+def test_the_account_api_answers_only_a_signed_in_post(fork_server):
+    """/account/api (TAP/account.py):  a POST with a sign-in of the service's pool, nothing else.  (A real sign-in is seen live.)"""
+    base = fork_server[0]
+    assert requests.get(f"{base}/account/api", timeout=10).status_code == 405
+    assert requests.post(f"{base}/account/api", data=b"", timeout=10).status_code == 400
+    assert requests.post(f"{base}/account/api", data=b"not json", timeout=10).status_code == 400
+    # No sign-in, a forged one, and the door's word for a user:  none of them is a person here.
+    for headers in ({}, {"X-Account-Token": "a.b.c"}, {"X-User": "alice@example.edu"},
+                    {"Authorization": "Bearer aiab_whatever"}):
+        r = requests.post(f"{base}/account/api", json={"action": "list"}, headers=headers, timeout=10)
+        assert r.status_code == 401 and r.json()["error"] and "no-store" in r.headers["Cache-Control"]

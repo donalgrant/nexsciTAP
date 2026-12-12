@@ -525,7 +525,75 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/preview/'):
             return self._preview(path[len('/preview'):].rstrip('/'), parts.query)
 
+        if path == '/account/api':
+            return self._account()
+
         self.send_error(404)
+
+    def _account(self):
+        """
+        The account page's questions (TAP/account.py):  a signed-in person's
+        own access tokens.  The person is who Cognito says holds the page's
+        sign-in;  nothing the door or the proxy says names them here.
+        """
+        from TAP import account
+        started = time.time()
+        addr = self._client()           # the address (or the door's account), for the record
+
+        def answer(status, out, who='', note=None):
+            global _FROM
+            body = json.dumps(out).encode()
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                self.close_connection = True
+            if who and who != addr:
+                _FROM = addr                # the record keeps the address beside the person
+            log_query(self.command, '/account/api', who or addr, started, 0, None, False,
+                      sent=len(body), note=note)
+
+        if self.command != 'POST':
+            return self.send_error(405)
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = -1
+        if not 0 < length <= 16384:
+            return answer(400, {'error': 'The page sent nothing this service can read.'})
+        if HARD_LIMIT > 0:
+            signal.alarm(60)
+        try:
+            asked = json.loads(self.rfile.read(length))
+        except ValueError:
+            return answer(400, {'error': 'The page sent nothing this service can read.'})
+        user, mfa = account.who(self.headers.get(account.HEADER, ''))
+        if not user:
+            return answer(401, {'error': 'Sign in again.'}, note={'err': 'not signed in'})
+        arn = os.environ.get('ADDRESS_STORE', '')
+        if not arn:
+            return answer(503, {'error': 'Access tokens are not kept by this deployment.'}, user)
+        action = str(asked.get('action', ''))[:20] if isinstance(asked, dict) else ''
+        try:
+            import boto3
+            kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
+            status, out = account.act(kvs, arn, user, asked)
+        except Exception as e:
+            sys.stderr.write(f'account: {action} for {user} failed: {e!r}\n')
+            return answer(503, {'error': 'The tokens could not be reached.  Try again shortly.'}, user,
+                          {'act': action, 'err': 'store'})
+        if status == 200:
+            out['mfa'] = mfa
+        note = {'act': action}
+        if status != 200:
+            note['err'] = out.get('error', '')[:200]
+        elif action in ('make', 'revoke'):
+            note['id'] = out.get('id') or out.get('revoked')     # the hash's start, never the token
+        answer(status, out, user, note)
 
     def _sia(self, what, query):
         """

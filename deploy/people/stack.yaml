@@ -89,7 +89,8 @@ Resources:
         - !Sub https://${ServiceName}/account/
       LogoutURLs:
         - !Sub https://${ServiceName}/account/
-      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      # The admin flow is for a test from the command line by someone with the account's AWS credentials.
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true
       AccessTokenValidity: !Ref SessionHours
