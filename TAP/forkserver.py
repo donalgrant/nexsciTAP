@@ -206,6 +206,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif client == 'panel' and not self.headers.get('X-Panel-Anonymous'):
             os.environ['TAP_SEE_ALL'] = '1'
         _FOR = self._user(client)       # for the record of the request (log_query)
+        # Through a portal (AUTH-DESIGN.md, phase 3):  the groups of the signed-in person it
+        # asks for, which the proxy in front of Firefly took from the door and Firefly's adapter
+        # passes on (deploy/fargate/firefly-adapter).  Read from a shared client only, and only
+        # with an account named:  a person browsing anonymously has their address as their name.
+        if client in self.shared_clients and '@' in _FOR:
+            groups = re.findall(r'[A-Za-z0-9_-]{1,40}', self.headers.get('X-Portal-Groups', '') or '')
+            os.environ['TAP_GROUPS'] = ','.join(sorted(set(groups))[:20])
         return client
 
     def _user(self, client):
@@ -1118,7 +1125,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         inside = full[len(root):].lstrip(os.sep).split(os.sep)
         if len(inside) >= 3 and inside[0] == 'TAP' and inside[1].startswith('tap_'):
             from TAP import jobworker
-            if not jobworker.yours(os.path.join(root, 'TAP', inside[1]), self._client()):
+            client = self._client()
+            if not jobworker.yours(os.path.join(root, 'TAP', inside[1]), jobworker.holder(client, _FOR)):
                 return self.send_error(404)
 
         hidden = any(part.startswith('.') for part in full[len(root):].split(os.sep))

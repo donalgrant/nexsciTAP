@@ -139,6 +139,18 @@ def aborted(jobdir):
 OWNER = '.owner'        # the account a job belongs to;  no such file:  an anonymous job
 
 
+def holder(client, user=''):
+    """
+    Whose a new job is:  a signed-in client's (an account, written like an
+    email address), or the signed-in person a portal asked for (TAP/forkserver.py,
+    _user);  '' for anyone else, whose job is anyone's who has its id.
+    """
+    for who in (client or '', user or ''):
+        if '@' in who:
+            return who
+    return ''
+
+
 def yours(jobdir, client):
     """May this client see the job in jobdir?  Anyone, unless a signed-in person started it."""
     try:

@@ -23,6 +23,13 @@ map $http_x_user $portal_user {
     ''      $http_x_viewer_ip;
     default $http_x_user;
 }
+# And the groups of that account, which the door names with it and only with it.
+# Nothing for a viewer named by address:  an empty value sends no header at all,
+# so a viewer cannot send one of their own past this proxy.
+map $http_x_user $portal_groups {
+    ''      '';
+    default $http_x_groups;
+}
 
 server {
     listen 80 default_server;
@@ -89,6 +96,9 @@ server {
         # browser from it, and with "localhost" there a search in a browser
         # polled https://localhost/ and hung.  Seen live, 11 December 2026.)
         proxy_set_header X-Forwarded-User $portal_user;
+        # Their groups, which Firefly's adapter passes on as X-Portal-Groups, so a
+        # private table is theirs through Firefly as at the door (AUTH-DESIGN.md, phase 3).
+        proxy_set_header X-Forwarded-Groups $portal_groups;
         # Firefly sees plain HTTP and writes its redirects that way.
         proxy_redirect ~^http://([^/]+)/(.*)$ ${PUBLIC_SCHEME}://$1/$2;
         proxy_set_header Upgrade $http_upgrade;

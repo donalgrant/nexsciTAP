@@ -1001,3 +1001,66 @@ def test_a_signed_in_persons_job_is_theirs_alone(owner_server):
     for name in files:
         assert requests.get(f"{base}/workspace/TAP/{job}/{name}", headers={"X-Client": "131.215.1.1"}, timeout=10).status_code == 404
     assert requests.get(f"{base}/TAP/async/{job}/results/result", headers=alice, timeout=10).status_code == 200
+
+
+# ---- phase 3:  a portal's signed-in person, their groups and their jobs -----
+
+def _said(headers, peer="127.0.0.1"):
+    """Which client and which groups the server takes a request with these headers to be from."""
+    import os as _os
+    from TAP import forkserver
+    h = forkserver.Handler.__new__(forkserver.Handler)
+    h.headers, h.client_address = dict(headers), (peer, 0)
+    h.client_header, h.user_header = "X-Viewer-IP", "X-User"
+    h.shared_clients, h.unlimited_clients, h.total_exempt = {"127.0.0.1"}, set(), {"health"}
+    client = h._client()
+    return client, forkserver._FOR, _os.environ.get("TAP_GROUPS"), _os.environ.get("TAP_SEE_ALL")
+
+
+def test_a_portal_passes_on_its_signed_in_persons_groups(monkeypatch):
+    """Through Firefly a person's groups are theirs, as at the door, and nobody else can name any."""
+    monkeypatch.delenv("TAP_GROUPS", raising=False)
+    monkeypatch.delenv("TAP_SEE_ALL", raising=False)
+    alice = {"Authorization": "Bearer alice@example.edu", "X-Portal-Groups": "hops_team,cosmos"}
+    assert _said(alice) == ("127.0.0.1", "alice@example.edu", "cosmos,hops_team", None)
+    # Each request is judged afresh:  the next one, with no groups, has none.
+    assert _said({"Authorization": "Bearer alice@example.edu"})[2] == ""
+    # A person browsing anonymously is named by address, and no address has groups.
+    assert _said({"Authorization": "Bearer 131.215.1.1", "X-Portal-Groups": "hops_team"})[2] is None
+    # From anything but the portal, the header is nothing:  a client at the door, or the door's own owner.
+    assert _said({"X-Viewer-IP": "131.215.1.1", "Authorization": "Bearer alice@example.edu",
+                  "X-Portal-Groups": "hops_team"})[2] is None
+    owner = _said({"X-Viewer-IP": "131.215.1.1", "X-User": "bob@example.edu", "X-Groups": "a",
+                   "X-Portal-Groups": "hops_team"})
+    assert owner[0] == "bob@example.edu" and owner[2] == "a"
+    # Only plain names, and the portal never sees everything.
+    odd = _said({"Authorization": "Bearer alice@example.edu", "X-Portal-Groups": "a'; drop table x; --,b c"})
+    assert set(odd[2].split(",")) <= {"a", "drop", "table", "x", "--", "b", "c"} and odd[3] is None
+
+
+def test_a_portal_persons_job_is_theirs_alone(owner_server):
+    """A job Firefly starts for a signed-in person answers to that person only;  one for an address to anyone."""
+    base, workdir = owner_server
+    via = lambda user: {"X-Client": "firefly", "Authorization": f"Bearer {user}"}
+    ask = {"query": "select l0filename from data_l0", "format": "ipac", "phase": "RUN"}
+    r = requests.post(base + "/TAP/async", data=ask, headers=via("alice@example.edu"), allow_redirects=False, timeout=30)
+    assert r.status_code in (200, 303), r.text
+    job = r.headers["Location"].rstrip("/").split("/")[-1]
+    assert (workdir / "TAP" / job / ".owner").read_text().strip() == "alice@example.edu"
+    for _ in range(100):
+        r = requests.get(f"{base}/TAP/async/{job}/phase", headers=via("alice@example.edu"), timeout=10)
+        if r.text.strip() in ("COMPLETED", "ERROR"):
+            break
+        time.sleep(0.1)
+    assert r.text.strip() == "COMPLETED"
+    for other in (via("bob@example.edu"), via("131.215.1.1"), {"X-Client": "firefly"}, {"X-Client": "131.215.1.1"}):
+        assert requests.get(f"{base}/TAP/async/{job}/results/result", headers=other, timeout=10).status_code == 404
+    # The same person at the door is the same person.
+    alice = {"X-Client": "131.215.1.1", "X-Owner": "alice@example.edu"}
+    assert requests.get(f"{base}/TAP/async/{job}/results/result", headers=alice, timeout=10).status_code == 200
+    assert requests.get(f"{base}/TAP/async/{job}/results/result", headers=via("alice@example.edu"), timeout=10).status_code == 200
+
+    # Someone browsing anonymously, named by address, starts a job anyone with its id may read, as before.
+    r = requests.post(base + "/TAP/async", data=ask, headers=via("131.215.1.1"), allow_redirects=False, timeout=30)
+    job = r.headers["Location"].rstrip("/").split("/")[-1]
+    assert not (workdir / "TAP" / job / ".owner").exists()

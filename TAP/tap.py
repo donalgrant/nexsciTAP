@@ -657,10 +657,12 @@ class Tap:
             # A job a signed-in person starts is theirs alone (AUTH-DESIGN.md,
             # phase 2):  its status and results are answered to them and to
             # nobody else.  An anonymous job is anyone's who has its id, as before.
-            if '@' in (os.environ.get('TAP_CLIENT') or ''):
+            # Through a portal (Firefly) the job is the person's it asked for.
+            holder = jobworker.holder(os.environ.get('TAP_CLIENT'), os.environ.get('TAP_USER'))
+            if holder:
                 try:
                     with open(self.userWorkdir + '/' + jobworker.OWNER, 'w') as fp:
-                        fp.write(os.environ['TAP_CLIENT'] + '\n')
+                        fp.write(holder + '\n')
                 except Exception as e:
                     self.msg = 'The job could not be marked as yours: ' + str(e)
                     self.__printError__('votable', self.msg, errcode='500')
@@ -695,7 +697,7 @@ class Tap:
             #
             isExist = os.path.isdir(self.userWorkdir)
 
-            if (isExist == 0) or not jobworker.yours(self.userWorkdir, os.environ.get('TAP_CLIENT', '')):
+            if (isExist == 0) or not jobworker.yours(self.userWorkdir, jobworker.holder(os.environ.get('TAP_CLIENT'), os.environ.get('TAP_USER'))):
                 self.__printError__('votable', 'Job not found: ' + self.id,
                                     errcode='404')
 

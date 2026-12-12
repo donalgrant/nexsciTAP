@@ -108,6 +108,9 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     conf = read(FARGATE, 'nginx.conf.template')
     portal = conf[conf.index('location /firefly {'):conf.index('location /TAP {')]
     assert 'proxy_set_header X-Forwarded-User $portal_user;' in portal
+    # A signed-in person's groups go to Firefly with them, and from nowhere else.
+    assert 'proxy_set_header X-Forwarded-Groups $portal_groups;' in portal
+    assert "map $http_x_user $portal_groups {\n    ''      '';\n    default $http_x_groups;\n}" in conf
     # The account where the door named one, and otherwise the viewer's address.
     assert re.search(r"map \$http_x_user \$portal_user \{\s+''\s+\$http_x_viewer_ip;\s+default \$http_x_user;", conf)
     # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name.
@@ -120,6 +123,8 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     assert 'package aiab;' in adapter and 'class PortalUserAdapter extends AuthOpenidcMod' in adapter
     # An empty host in the list would send the name everywhere:  Firefly's check is "ends with".
     assert 'filter(h -> !h.isEmpty())' in adapter
+    # The groups go with the credential, as plain names.
+    assert 'inputs.setHeader(GROUPS_OUT, groups)' in adapter and '"X-Portal-Groups"' in adapter
     assert 'Dockerfile.firefly' in read(FARGATE, 'build-images.sh')
     assert '{Name: SHARED_USER_LIMIT, Value: !Ref FireflyUserLimit}' in stack
     assert '{Name: SHARED_USER_ASYNC_LIMIT, Value: !Ref FireflyUserAsyncLimit}' in stack
