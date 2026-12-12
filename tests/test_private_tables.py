@@ -191,3 +191,46 @@ def test_a_private_image_collection_leaves_obscore_and_its_description(tmp_path,
         cur.execute("SELECT description FROM tap_schema.tables WHERE table_name = 'ivoa.obscore'")
         about = cur.fetchone()[0]
         assert 'open_images' in about and 'secret_images' not in about
+
+
+def _checked(conn, sql):
+    """The tables of a query as TAP/tapquery.py checks them:  the old parser's, then the engine's."""
+    from TAP.tablenames import TableNames
+    tables = TableNames().extract_tables(sql)
+    known = {t.lower() for t in tables}
+    tables += [t for t in duckdbsupport.query_tables(conn, sql) if t.lower() not in known]
+    TableValidator(conn, {'tap_schema': 'tap_schema'}).validate(tables)
+    return tables
+
+
+def test_a_subquery_after_order_group_or_having_is_checked_too(catalog, monkeypatch):
+    # Security review of 12 December 2026, finding B1:  the old parser stops at ORDER BY, GROUP BY
+    # and HAVING, and a quoted path is a table to the engine, so this read the private files whole.
+    base, db = catalog
+    conn = _as(db, monkeypatch, [])
+    path = f'"{base}/hops_private/*.parquet"'
+    for sql in (f'SELECT id FROM open_cat ORDER BY (SELECT count(*) FROM {path})',
+                'SELECT id FROM open_cat ORDER BY (SELECT count(*) FROM aiab.access)',
+                f'SELECT id FROM open_cat GROUP BY id HAVING count(*) < (SELECT count(*) FROM {path})',
+                'SELECT id FROM open_cat ORDER BY (SELECT count(*) FROM hops_private)',
+                'SELECT id FROM open_cat WHERE id IN (SELECT id FROM open_cat ORDER BY (SELECT 1 FROM aiab.columns))',
+                'SELECT id FROM open_cat ORDER BY (SELECT count(*) FROM main.hops_private)'):
+        with pytest.raises(TableValidationError):
+            _checked(conn, sql)
+    # Ordinary queries are as before.
+    for sql in ('SELECT id FROM open_cat ORDER BY id', 'SELECT o.id FROM open_cat AS o GROUP BY o.id HAVING count(*) > 0',
+                'SELECT * FROM tap_schema."tables"',
+                'SELECT id FROM open_cat ORDER BY (SELECT max(id) FROM open_cat)'):
+        _checked(conn, sql)
+    # Its groups may name it anywhere.
+    conn = _as(db, monkeypatch, ['hops_team'])
+    _checked(conn, 'SELECT id FROM open_cat ORDER BY (SELECT count(*) FROM hops_private)')
+
+
+def test_the_engine_reads_names_without_touching_a_path(catalog, monkeypatch):
+    _, db = catalog
+    conn = _as(db, monkeypatch, [])
+    assert duckdbsupport.query_tables(conn, 'SELECT * FROM "https://example.invalid/x.parquet" AS "a b"') == \
+        ['https://example.invalid/x.parquet']
+    assert sorted(duckdbsupport.query_tables(conn, 'SELECT * FROM aiab."access" a JOIN tap_upload__t1 u ON 1=1')) == \
+        ['aiab.access', 'tap_upload__t1']

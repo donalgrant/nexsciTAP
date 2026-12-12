@@ -100,6 +100,11 @@ def who(token, cognito=None):
         return None, False
     attrs = {a['Name']: a['Value'] for a in user.get('UserAttributes', [])}
     email = (attrs.get('email') or '').strip().lower()
+    # Only an address Cognito has verified:  the pool holds a changed address back until the
+    # person proves they receive mail there (deploy/people/stack.yaml), and this holds it too
+    # (security review of 12 December 2026).
+    if attrs.get('email_verified') != 'true':
+        return None, False
     if not tool().USER.fullmatch(email) or len(email) > 64:
         return None, False
     return email, 'SOFTWARE_TOKEN_MFA' in (user.get('UserMFASettingList') or [])
@@ -113,7 +118,8 @@ def groups_of(token):
 
 
 SESSION_KEY = 's-'              # a browser's session in the door's store;  tokens are under 't-'
-SESSION_COOKIE = 'aiab_session'
+SESSION_COOKIE = '__Host-aiab_session'   # "__Host-":  set by this host only, never by another under caltech.edu
+SESSIONS_HELD = 5               # a person's sessions at once;  a new one ends the oldest
 SESSION_HOURS = 8               # as long as a sign-in to the people's pool lasts
 
 
@@ -134,8 +140,13 @@ def start_session(kvs, arn, user, groups=(), now=None):
     key = SESSION_KEY + hashlib.sha256(token.encode()).hexdigest()
     kept = {'user': user, 'groups': list(groups), 'until': now + SESSION_HOURS * 3600, 'made': now,
             'name': 'browser session'}
-    stale = [k for k, v in sessions(kvs, arn) if v.get('user') == user and v.get('until', 0) <= now]
-    at.change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale)
+    mine = [(k, v) for k, v in sessions(kvs, arn) if v.get('user') == user]
+    stale = [k for k, v in mine if v.get('until', 0) <= now]
+    # At most SESSIONS_HELD at once, so a person cannot fill the store (security review of
+    # 12 December 2026);  and a bounded number of deletions in one call to the store.
+    live = sorted(((v.get('made', 0), k) for k, v in mine if v.get('until', 0) > now), reverse=True)
+    stale += [k for _, k in live[SESSIONS_HELD - 1:]]
+    at.change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale[:40])
     return token, key[len(SESSION_KEY):len(SESSION_KEY) + SHOWN], kept['until']
 
 

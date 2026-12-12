@@ -61,7 +61,7 @@ def _run(outside, cases, tmp_path):
             said.append((r['statusCode'], r.get('headers', {}).get('location', {}).get('value')))
         else:
             h = r['headers']
-            assert 'authorization' not in h and 'aiab_session' not in r.get('cookies', {})
+            assert 'authorization' not in h and not {'aiab_session', '__Host-aiab_session'} & set(r.get('cookies', {}))
             said.append(('in', h.get('x-user', {}).get('value'), h.get('x-groups', {}).get('value'), h.get('x-viewer-ip', {}).get('value')))
     return said
 
@@ -73,7 +73,7 @@ CASES = [
     ('8.8.8.8', '/TAP/sync', {}),                                            # 3 outside, nobody
     ('8.8.8.8', '/TAP/sync', {'authorization': 'Bearer ' + GOOD}),           # 4 outside, token
     ('8.8.8.8', '/TAP/sync', {'authorization': 'Bearer ' + OLD}),            # 5 outside, expired token
-    ('8.8.8.8', '/firefly/', {'cookie:aiab_session': SESSION}),              # 6 outside, session
+    ('8.8.8.8', '/firefly/', {'cookie:__Host-aiab_session': SESSION}),       # 6 outside, session
     ('8.8.8.8', '/firefly/', {}),                                            # 7 outside, nobody, a page
     ('8.8.8.8', '/TAP/capabilities', {}),                                    # 8 outside, capabilities
     ('8.8.8.8', '/account/', {}),                                            # 9 outside, the account page
@@ -82,10 +82,17 @@ CASES = [
     ('8.8.8.8', '/', {}),                                                    # 12 outside, the front page
     ('8.8.8.8', '/firefly/x//evil.example', {}),                             # 13 outside, an odd path
     ('8.8.8.8', '/TAP/sync', {'x-user': 'alice@example.edu', 'x-groups': 'hops_team'}),  # 14 outside, forged
-    ('8.8.8.8', '/firefly/', {'cookie:aiab_session': 'aiabs_nosuchsession0123456789abcdefgh'}),  # 15 stale session
+    ('8.8.8.8', '/firefly/', {'cookie:__Host-aiab_session': 'aiabs_nosuchsession0123456789abcdefgh'}),  # 15 stale session
     ('44.1.1.1', '/data/hops/a.fits', {}),                                   # 16 a task, a file
     ('8.8.8.8', '/data/hops/a.fits', {}),                                    # 17 outside, a file
     ('8.8.8.8', '/TAP/sync', {'x-panel-secret': 'panelsecret'}),             # 18 the panel
+    # Security review of 12 December 2026:
+    ('8.8.8.8', '/TAP/sync/capabilities', {}),                               # 19 a query dressed as capabilities
+    ('8.8.8.8', '/account/../firefly/', {}),                                 # 20 dot segments past the list
+    ('8.8.8.8', '/about/%2e%2e/TAP/sync', {}),                               # 21 the same, encoded
+    ('44.1.1.1', '/data/hops/a.fits', {'cookie:__Host-aiab_session': SESSION}),  # 22 a task, carrying a session
+    ('134.4.64.176', '/TAP/sync', {'cookie:aiab_session': SESSION}),         # 23 the old cookie's name, not read
+    ('131.215.9.9', '/TAP/sync/capabilities', {'authorization': 'Bearer ' + OLD}),  # 24 the same inside, expired token
 ]
 
 
@@ -94,10 +101,11 @@ def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
     assert said[0] == ('in', None, None, '134.4.64.176')
     assert said[1] == ('in', 'alice@example.edu', 'hops_team', '131.215.9.9')
     assert said[2][0] == 401
-    for i in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17):
+    for i in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21):
         assert said[i] == (403, None), (i, said[i])
-    assert said[16] == ('in', None, None, '127.0.0.1')
+    assert said[16] == ('in', None, None, '127.0.0.1') and said[22] == ('in', None, None, '127.0.0.1')
     assert said[18] == ('in', None, None, 'panel')
+    assert said[23] == ('in', None, None, '134.4.64.176') and said[24][0] == 401
 
 
 def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
@@ -112,8 +120,11 @@ def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
     assert said[7] == (302, '/account/?return=%2Ffirefly%2F')
     assert said[15] == (302, '/account/?return=%2Ffirefly%2F')
     assert said[12] == (302, '/account/?return=%2F')
-    # Never sent back anywhere but a plain path of this service.
-    assert said[13] == (302, '/account/?return=%2F')
+    # An odd path is refused outright, and never sent back anywhere but a plain path of this service.
+    assert said[13] == (400, None)
+    # Only the exact paths of capabilities and availability are open;  no dot segments past the list.
+    assert said[19] == (401, None) and said[20] == (400, None) and said[21] == (400, None)
+    assert said[22] == ('in', None, None, '127.0.0.1') and said[24][0] == 401
     # What a client reads before it knows to sign in, and the page where one signs in, are open.
     for i in (8, 9, 10, 11):
         assert said[i] == ('in', None, None, '8.8.8.8'), (i, said[i])

@@ -108,6 +108,12 @@ server {
         # (Not X-Forwarded-Host:  Firefly writes the addresses it gives the
         # browser from it, and with "localhost" there a search in a browser
         # polled https://localhost/ and hung.  Seen live, 11 December 2026.)
+        # Nor one the viewer sent:  Firefly sends its user's credential to its
+        # own host, which it reads from these (security review of 12 December
+        # 2026).  An empty value sends none, as an honest browser sends none.
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header Forwarded "";
         proxy_set_header X-Forwarded-User $portal_user;
         # Their groups, which Firefly's adapter passes on as X-Portal-Groups, so a
         # private table is theirs through Firefly as at the door (AUTH-DESIGN.md, phase 3).

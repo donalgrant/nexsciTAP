@@ -44,6 +44,9 @@ class Pool:
     def admin_delete_user(self, UserPoolId, Username):
         del self.users[Username]
 
+    def admin_user_global_sign_out(self, UserPoolId, Username):
+        self.sent.append((Username, 'SIGNED_OUT'))
+
 
 class KVS(Store):
     def list_keys(self, KvsARN, **more):
@@ -159,3 +162,21 @@ def test_the_timer_clears_expired_sessions_only(people):
     token(kvs, 'cc' * 32, 'a@b.edu', until=10)                # an expired token stays, to be seen in the list
     assert panel.sweep_sessions() == 1
     assert sorted(kvs.items) == ['s-' + 'bb' * 32, 't-' + 'cc' * 32]
+
+
+def test_taking_a_person_out_of_a_group_ends_their_sign_in(people):
+    # Security review of 12 December 2026:  the account page's sign-in names its groups for
+    # 8 hours, and a token made with it would carry a group taken away for a year.
+    panel, pool, kvs, _ = people
+    pool.users['alice@example.edu'] = 'CONFIRMED'
+    panel.people_control({'do': 'groups', 'email': 'alice@example.edu', 'groups': ['a', 'b']}, 'me')
+    assert ('alice@example.edu', 'SIGNED_OUT') not in pool.sent          # added to groups:  nothing to end
+    panel.people_control({'do': 'groups', 'email': 'alice@example.edu', 'groups': ['a']}, 'me')
+    assert ('alice@example.edu', 'SIGNED_OUT') in pool.sent
+
+
+def test_an_unknown_action_on_a_known_person_is_refused(people):
+    panel, pool, kvs, _ = people
+    pool.users['alice@example.edu'] = 'CONFIRMED'
+    with pytest.raises(panel.Refused, match='People tab'):
+        panel.people_control({'do': 'whatever', 'email': 'alice@example.edu'}, 'me')

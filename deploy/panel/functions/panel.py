@@ -3546,6 +3546,10 @@ def _set_groups(username, email, groups):
             pool.admin_add_user_to_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
     for g in now_in - set(groups):
         pool.admin_remove_user_from_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
+    if now_in - set(groups):
+        # Their sign-in on the account page still names the old groups for up to 8 hours, and a
+        # token made with it would carry them for a year:  end it (security review of 12 December 2026).
+        pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=username)
     puts = []
     for key, kept in tokens_held((TOKEN_KEY, SESSION_KEY)):
         if kept.get('user') == email and sorted(kept.get('groups', [])) != groups:
@@ -3610,6 +3614,7 @@ def people_control(body, who):
         tokens = sum(k.startswith(TOKEN_KEY) for k in mine)
         record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': len(mine) - tokens})
         return {'removed': email, 'tokens': tokens}
+    raise Refused('Not something the People tab does.')
 
 
 def sweep_sessions():
@@ -3619,7 +3624,6 @@ def sweep_sessions():
     gone = [k for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) <= time.time()]
     tokens_change(deletes=gone[:50])
     return len(gone[:50])
-    raise Refused('Not something the People tab does.')
 
 
 

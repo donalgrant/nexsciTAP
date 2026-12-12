@@ -368,6 +368,43 @@ class Cursor:
         self._cur.close()
 
 
+_BARE = None                    # query_tables' own connection, made on first use in each process
+_ALIAS_RE = re.compile(r'\s+AS\s+(?:"(?:[^"]|"")*"|[^\s"]+)\s*$', re.IGNORECASE)
+_PART_RE = re.compile(r'"(?:[^"]|"")*"|[^."]+')
+
+
+def query_tables(conn, sql):
+    """
+    Every table a query names, as the engine's own parser reads it, schema
+    and all, without its alias:  'aiab.access', 'main.allwise', or a quoted
+    path such as '/catalogs/x/*.parquet'.  The checks of a query's tables
+    take these as well as what TAP/tablenames.py finds, which misses a
+    subquery after ORDER BY, GROUP BY or HAVING (security review of
+    12 December 2026, finding B1).  A name that is a path is never read
+    here.  (conn is not used;  it is taken so a caller names the query's.)  A query the
+    engine cannot parse raises.  It is asked of an empty connection of its
+    own, with no access to files:  on the catalog's connection the engine
+    looks through each view and names nothing (seen, DuckDB 2.0.1).
+    """
+    global _BARE
+    if _BARE is None:
+        import duckdb
+        _BARE = duckdb.connect(':memory:')
+        _BARE.execute('SET enable_external_access = false')
+        _BARE.execute('SET lock_configuration = true')
+    duck = _BARE
+    found = []
+    for name in duck.get_table_names(sql, qualified=True):
+        name = _ALIAS_RE.sub('', name.strip())
+        parts = []
+        for part in _PART_RE.findall(name):
+            if part.startswith('"'):
+                part = part[1:-1].replace('""', '"')
+            parts.append(part)
+        found.append('.'.join(parts))
+    return found
+
+
 class Connection:
     """DB-API 2.0 connection wrapper returning the Cursor above."""
 

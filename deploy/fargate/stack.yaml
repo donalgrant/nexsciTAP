@@ -750,8 +750,11 @@ Resources:
             // (TAP/account.py;  "s-" in the store).  It never goes past here, whatever it
             // holds;  one that is not good leaves the request anonymous, so a stale cookie
             // never stops anyone from browsing.  A token in a header comes first.
-            var c = request.cookies ? request.cookies.aiab_session : null;
-            if (c) { delete request.cookies.aiab_session; }
+            // Its name begins "__Host-", which a browser takes only from this host itself, so
+            // no other host under caltech.edu can plant its own session in a person's browser
+            // (security review of 12 December 2026).  The old name is taken off and not read.
+            var c = request.cookies ? request.cookies['__Host-aiab_session'] : null;
+            if (request.cookies) { delete request.cookies['__Host-aiab_session']; delete request.cookies.aiab_session; }
             var token = tokenOf(request);
             if (token === null) {
                 var s = c ? (c.value || '') : '';
@@ -764,7 +767,7 @@ Resources:
             if (token.length >= 30 && token.length <= 200 && /^aiab_[A-Za-z0-9_-]+$/.test(token)) {
                 if (await named(request, 't-', token)) { return request; }
             }
-            if (/\/(capabilities|availability)$/.test(request.uri)) { return request; }
+            if (OPEN.test(request.uri)) { return request; }
             return { statusCode: 401, statusDescription: 'Unauthorized',
                      headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
                                 'content-type': { value: 'text/plain' } },
@@ -775,11 +778,19 @@ Resources:
         // (capabilities, availability) and to the account page, where one signs in.  A
         // script is challenged, so TOPCAT asks for the token;  a browser is sent to sign in.
         var PROTOCOL = /^\/(TAP|sia|soda|datalink|preview|data|workspace)(\/|$)/;
+        // The two documents a client reads first, at exactly these paths:  "/TAP/sync/capabilities"
+        // is a query to the TAP server (security review of 12 December 2026).
+        var OPEN = /^\/(TAP|sia|soda|datalink)\/(capabilities|availability)$/;
         async function outside(request) {
             var r = await known(request);
             if (r !== request || request.headers['x-user']) { return r; }
             var u = request.uri;
-            if (/\/(capabilities|availability)$/.test(u) || u === '/account' || /^\/(account|about)\//.test(u)) {
+            // A path with dot segments, encoded separators or parameters is never let in on the
+            // list below:  "/account/../firefly/" would reach Firefly (security review of 12 December 2026).
+            if (/\.\.|%2e|%2f|%5c|\\|;|\/\//i.test(u)) {
+                return { statusCode: 400, statusDescription: 'Bad Request' };
+            }
+            if (OPEN.test(u) || u === '/account' || /^\/(account|about)\//.test(u)) {
                 return request;
             }
             if (PROTOCOL.test(u)) {
@@ -837,8 +848,9 @@ Resources:
                 if (/^\/data\/[A-Za-z0-9_][A-Za-z0-9_.+\-\/]*$/.test(event.request.uri) && event.request.uri.indexOf('..') < 0) {
                     try {
                         var seen = await cf.kvs().get(event.viewer.ip.replace(/\./g, '-'));
-                        if (Date.now() / 1000 - (+seen) < 900) {
+                        if (Date.now() / 1000 - (+seen) < 420) {
                             event.request.headers['x-viewer-ip'] = { value: '127.0.0.1' };
+                            if (event.request.cookies) { delete event.request.cookies['__Host-aiab_session']; delete event.request.cookies.aiab_session; }
                             return event.request;
                         }
                     } catch (e) { }

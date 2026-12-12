@@ -42,6 +42,11 @@ Resources:
       DeletionProtection: ACTIVE
       UsernameAttributes: [email]
       AutoVerifiedAttributes: [email]
+      # A person's address is who they are to the service (TAP/account.py), so a change of it
+      # takes effect only once they prove they receive mail there (security review of
+      # 12 December 2026:  without this, a person could take another's address).
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
       AdminCreateUserConfig:
         AllowAdminCreateUserOnly: true
         InviteMessageTemplate:
@@ -92,6 +97,8 @@ Resources:
       # The admin flow is for a test from the command line by someone with the account's AWS credentials.
       ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
       PreventUserExistenceErrors: ENABLED
+      # What a person may change of themselves with the page's token:  not their address.
+      WriteAttributes: [name]
       EnableTokenRevocation: true
       AccessTokenValidity: !Ref SessionHours
       IdTokenValidity: !Ref SessionHours

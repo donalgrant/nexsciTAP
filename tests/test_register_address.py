@@ -58,7 +58,7 @@ def test_the_check_lets_a_task_in_for_data_only_and_only_lately():
     assert pattern.match('/data/hops/20261211T000000Z/sub/a+b.fits.gz')
     for bad in ('/data/%2e%2e/firefly/x', '/data/', '/data/.hidden', '/data/a b', '/datax/a', '/data/a?b', '/data/a\\b'):
         assert not pattern.match(bad), bad
-    assert "cf.kvs().get(event.viewer.ip.replace(/\\./g, '-'))" in task and "< 900" in task
+    assert "cf.kvs().get(event.viewer.ip.replace(/\\./g, '-'))" in task and "< 420" in task          # seven minutes;  the task writes every five
     assert "value: '127.0.0.1'" in task and task.count("return event.request") == 1
     assert code.count("cf.kvs()") == 1                        # nowhere but under the /data/ test
     assert re.search(r"return \{ statusCode: 403", code)

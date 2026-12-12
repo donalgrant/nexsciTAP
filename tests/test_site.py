@@ -115,8 +115,9 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     assert "map $http_x_user $portal_groups {\n    ''      '';\n    default $http_x_groups;\n}" in conf
     # The account where the door named one, and otherwise the viewer's address.
     assert re.search(r"map \$http_x_user \$portal_user \{\s+''\s+\$viewer_ip;\s+default \$http_x_user;", conf)
-    # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name.
-    assert 'proxy_set_header X-Forwarded-Host' not in portal
+    # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name,
+    # so the proxy may only take away what a viewer sent, never write a name of its own.
+    assert re.findall(r'proxy_set_header X-Forwarded-Host [^;]*;', portal) == ['proxy_set_header X-Forwarded-Host "";']
     # Nothing else of the proxy passes a viewer's own Authorization on as a name:  only a shared client's is read.
     stack = read(FARGATE, 'stack.yaml')
     assert '{Name: PROPS_sso__framework__adapter, Value: aiab.PortalUserAdapter}' in stack
@@ -182,3 +183,12 @@ def test_https_to_the_load_balancer_is_off_until_both_settings_are_given():
     # The HTTPS rule demands the same secret header as the plain one.
     tls = stack[stack.index('  TlsListenerRule:'):stack.index('  # The control panel (deploy/panel) puts')]
     assert 'HttpHeaderName: X-Origin-Secret' in tls and 'forward' in tls
+
+
+def test_firefly_never_takes_its_host_from_the_viewer():
+    # Security review of 12 December 2026:  Firefly sends its user's credential to its own host.
+    conf = open(os.path.join(FARGATE, 'nginx.conf.template')).read()
+    block = conf[conf.index('location /firefly {'):]
+    block = block[:block.index('\n    }')]
+    for header in ('X-Forwarded-Host', 'X-Forwarded-Port', 'Forwarded'):
+        assert f'proxy_set_header {header} "";' in block

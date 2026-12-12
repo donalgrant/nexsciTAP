@@ -588,6 +588,18 @@ class tapQuery:
         from TAP import footprint
         tables = tn.extract_tables(footprint.plain(self.sql) if str(self.dbms).lower() == 'duckdb' else self.sql)
 
+        # The engine's own reading of the query's tables is checked too:  the
+        # parser above stops at ORDER BY, GROUP BY and HAVING, and a subquery
+        # after them, or a quoted path read as a table, escaped the check
+        # (security review of 12 December 2026, finding B1).
+        if str(self.dbms).lower() == 'duckdb' and self.tap_schema.lower() != 'none':
+            try:
+                engine = duckdbsupport.query_tables(self.conn, footprint.plain(self.sql))
+            except Exception as e:
+                raise Exception('The query could not be read for its tables:  ' + str(e).split('\n')[0])
+            known = {t.lower() for t in tables}
+            tables = tables + [t for t in engine if t.lower() not in known]
+
         if len(tables) > 0:
             self.dbtable = tables[0]
 

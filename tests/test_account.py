@@ -26,14 +26,17 @@ GOOD = dict(iss=f'https://cognito-idp.us-west-2.amazonaws.com/{POOL}', client_id
 
 
 class Cognito:
-    def __init__(self, email='Alice@Example.edu', mfa=False, fails=False):
-        self.email, self.mfa, self.fails, self.asked = email, mfa, fails, []
+    def __init__(self, email='Alice@Example.edu', mfa=False, fails=False, verified='true'):
+        self.email, self.mfa, self.fails, self.verified, self.asked = email, mfa, fails, verified, []
 
     def get_user(self, AccessToken):
         self.asked.append(AccessToken)
         if self.fails:
             raise RuntimeError('NotAuthorizedException')
-        return {'Username': 'x', 'UserAttributes': [{'Name': 'email', 'Value': self.email}],
+        said = [{'Name': 'email', 'Value': self.email}]
+        if self.verified is not None:
+            said.append({'Name': 'email_verified', 'Value': self.verified})
+        return {'Username': 'x', 'UserAttributes': said,
                 'UserMFASettingList': ['SOFTWARE_TOKEN_MFA'] if self.mfa else []}
 
 
@@ -134,7 +137,7 @@ def test_a_session_is_kept_by_its_hash_and_handed_out_only_as_a_cookie():
     assert key == 's-' + hashlib.sha256(token.encode()).hexdigest() and key[2:].startswith(ident)
     assert token not in value and json.loads(value)['groups'] == ['cosmos']
     c = account.cookie(token, until, now=1000)
-    assert c.startswith(f'aiab_session={token};') and 'HttpOnly' in c and 'Secure' in c and 'SameSite=Lax' in c
+    assert c.startswith(f'__Host-aiab_session={token};') and 'Domain' not in c and 'Path=/;' in c and 'HttpOnly' in c and 'Secure' in c and 'SameSite=Lax' in c
     assert f'Max-Age={account.SESSION_HOURS * 3600}' in c
     assert 'Max-Age=0' in account.cookie(None)
     # A session is no access token:  the account page does not list it.
@@ -157,3 +160,29 @@ def test_only_the_owner_ends_a_session():
     assert not account.end_session(s, 'arn', 'bob@example.edu', ident) and len(s.items) == 1
     assert not account.end_session(s, 'arn', 'alice@example.edu', 'zz') and len(s.items) == 1
     assert account.end_session(s, 'arn', 'alice@example.edu', ident) and not s.items
+
+
+@pytest.mark.parametrize('verified', ['false', None])
+def test_an_address_cognito_has_not_verified_names_nobody(verified):
+    # Security review of 12 December 2026:  a person could change their own address to another's.
+    assert account.who(jwt(**GOOD), Cognito(verified=verified)) == (None, False)
+
+
+def test_a_person_holds_at_most_a_few_sessions_and_the_oldest_go(monkeypatch):
+    store = {}
+
+    class Tool:
+        @staticmethod
+        def change(kvs, arn, puts=(), deletes=()):
+            for k in deletes:
+                store.pop(k, None)
+            for k, v in puts:
+                store[k] = v
+    monkeypatch.setattr(account, 'tool', lambda: Tool)
+    monkeypatch.setattr(account, 'sessions', lambda kvs, arn: [(k, json.loads(v)) for k, v in store.items()])
+    for i in range(12):
+        account.start_session(None, 'arn', 'a@b.edu', now=1000 + i)
+    account.start_session(None, 'arn', 'other@b.edu', now=2000)
+    mine = [json.loads(v) for v in store.values() if json.loads(v)['user'] == 'a@b.edu']
+    assert len(mine) == account.SESSIONS_HELD and min(v['made'] for v in mine) == 1000 + 12 - account.SESSIONS_HELD
+    assert sum(json.loads(v)['user'] == 'other@b.edu' for v in store.values()) == 1
