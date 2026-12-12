@@ -104,6 +104,20 @@ def _row(cells):
     return ''.join(out)
 
 
+def own_way(address, base, public):
+    """
+    A file of this service's own (its address is the public one, under /data/), named by the way
+    the request came in when that is another:  a portal fetches the file itself, so it fetches it
+    inside the task, with the person it asks for, and never through CloudFront's door (security
+    review of 12 December 2026:  the door's exception for the task's own address believed whatever
+    a sender put in its headers).  Any other address is as the table gives it.
+    """
+    if not address or not public or not base or base.rstrip('/') == public.rstrip('/'):
+        return address
+    root = public.rstrip('/') + '/data/'
+    return base.rstrip('/') + '/data/' + address[len(root):] if address.startswith(root) else address
+
+
 def links(base, idents, found, overflow=False, public=None):
     """
     The links document, as bytes.
@@ -122,7 +136,7 @@ def links(base, idents, found, overflow=False, public=None):
                               None, '#this', None, None, None, None, None, None)))
             continue
         size = int(row[3]) * 1024 if row[3] is not None else None
-        rows.append(_row((ident, row[1], None, None, 'The image file', '#this', None,
+        rows.append(_row((ident, own_way(row[1], base, public), None, None, 'The image file', '#this', None,
                           row[2] or 'application/fits', size, '#image', 'false', 'true')))
         if cutout.packed(row[1], row[2]):           # a file compressed whole:  the file itself, and nothing made from it
             continue

@@ -192,3 +192,16 @@ def test_firefly_never_takes_its_host_from_the_viewer():
     block = block[:block.index('\n    }')]
     for header in ('X-Forwarded-Host', 'X-Forwarded-Port', 'Forwarded'):
         assert f'proxy_set_header {header} "";' in block
+
+
+def test_whom_the_portal_asks_for_passes_only_from_inside_the_task():
+    # Security review of 12 December 2026:  the TAP server believes a bearer name and X-Portal-Groups from the portal.
+    conf = open(os.path.join(FARGATE, 'nginx.conf.template')).read()
+    assert re.search(r'map \$remote_addr \$inside_authorization \{\s+"127\.0\.0\.1"\s+\$http_authorization;\s+default\s+"";', conf)
+    assert re.search(r'map \$remote_addr \$inside_portal_groups \{\s+"127\.0\.0\.1"\s+\$http_x_portal_groups;\s+default\s+"";', conf)
+    blocks = conf.split('location ')
+    to_tap = [b for b in blocks if 'proxy_pass http://127.0.0.1:8081;' in b]
+    assert len(to_tap) >= 8
+    for b in to_tap:
+        assert 'proxy_set_header Authorization $inside_authorization;' in b, b[:40]
+        assert 'proxy_set_header X-Portal-Groups $inside_portal_groups;' in b, b[:40]

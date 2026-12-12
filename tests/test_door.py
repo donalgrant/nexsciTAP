@@ -62,6 +62,8 @@ def _run(outside, cases, tmp_path):
         else:
             h = r['headers']
             assert 'authorization' not in h and not {'aiab_session', '__Host-aiab_session'} & set(r.get('cookies', {}))
+            if h.get('x-viewer-ip', {}).get('value') == '127.0.0.1':
+                assert 'x-portal-groups' not in h                      # the portal names its people only inside the task
             said.append(('in', h.get('x-user', {}).get('value'), h.get('x-groups', {}).get('value'), h.get('x-viewer-ip', {}).get('value')))
     return said
 
@@ -93,6 +95,7 @@ CASES = [
     ('44.1.1.1', '/data/hops/a.fits', {'cookie:__Host-aiab_session': SESSION}),  # 22 a task, carrying a session
     ('134.4.64.176', '/TAP/sync', {'cookie:aiab_session': SESSION}),         # 23 the old cookie's name, not read
     ('131.215.9.9', '/TAP/sync/capabilities', {'authorization': 'Bearer ' + OLD}),  # 24 the same inside, expired token
+    ('44.1.1.1', '/data/hops/a.fits', {'authorization': 'Bearer victim@example.edu', 'x-portal-groups': 'hops_team'}),  # 25 a task naming someone
 ]
 
 
@@ -106,6 +109,7 @@ def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
     assert said[16] == ('in', None, None, '127.0.0.1') and said[22] == ('in', None, None, '127.0.0.1')
     assert said[18] == ('in', None, None, 'panel')
     assert said[23] == ('in', None, None, '134.4.64.176') and said[24][0] == 401
+    assert said[25] == ('in', None, None, '127.0.0.1')                # in as the portal, naming nobody
 
 
 def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
@@ -124,7 +128,7 @@ def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
     assert said[13] == (400, None)
     # Only the exact paths of capabilities and availability are open;  no dot segments past the list.
     assert said[19] == (401, None) and said[20] == (400, None) and said[21] == (400, None)
-    assert said[22] == ('in', None, None, '127.0.0.1') and said[24][0] == 401
+    assert said[22] == ('in', None, None, '127.0.0.1') and said[24][0] == 401 and said[25] == ('in', None, None, '127.0.0.1')
     # What a client reads before it knows to sign in, and the page where one signs in, are open.
     for i in (8, 9, 10, 11):
         assert said[i] == ('in', None, None, '8.8.8.8'), (i, said[i])

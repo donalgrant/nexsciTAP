@@ -849,7 +849,14 @@ Resources:
                     try {
                         var seen = await cf.kvs().get(event.viewer.ip.replace(/\./g, '-'));
                         if (Date.now() / 1000 - (+seen) < 420) {
+                            // As the portal with nobody named:  whoever sends from this address is
+                            // not believed about whom it asks for (security review of 12 December
+                            // 2026).  The portal fetches its people's files inside the task
+                            // (TAP/datalink.py, own_way), so this is only for a file whose public
+                            // address it was handed some other way, and only a public one.
                             event.request.headers['x-viewer-ip'] = { value: '127.0.0.1' };
+                            delete event.request.headers.authorization;
+                            delete event.request.headers['x-portal-groups'];
                             if (event.request.cookies) { delete event.request.cookies['__Host-aiab_session']; delete event.request.cookies.aiab_session; }
                             return event.request;
                         }

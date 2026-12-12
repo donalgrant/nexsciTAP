@@ -43,6 +43,19 @@ map $http_x_user $portal_groups {
     default $http_x_groups;
 }
 
+# Whom the portal asks for (Firefly's adapter:  a bearer name and X-Portal-Groups) is
+# believed by the TAP server from the portal alone, so it passes only from inside the
+# task.  From anywhere else the door has already taken both off;  this holds without
+# the door too (security review of 12 December 2026).  An empty value sends none.
+map $remote_addr $inside_authorization {
+    "127.0.0.1"   $http_authorization;
+    default       "";
+}
+map $remote_addr $inside_portal_groups {
+    "127.0.0.1"   $http_x_portal_groups;
+    default       "";
+}
+
 server {
     listen 80 default_server;
     location = /healthz { access_log off; return 200 "ok\n"; }
@@ -89,6 +102,8 @@ server {
         client_max_body_size 16k;
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
     }
     location /account/ { try_files $uri $uri/index.html =404; }
@@ -151,6 +166,8 @@ server {
         client_max_body_size ${TAP_BODY_MAX};
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_request_buffering off;
@@ -160,6 +177,8 @@ server {
     location /workspace {
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
     }
 
@@ -170,6 +189,8 @@ server {
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 900s;
@@ -181,6 +202,8 @@ server {
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 900s;
@@ -192,6 +215,8 @@ server {
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
     }
 
@@ -201,6 +226,8 @@ server {
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
         proxy_read_timeout 600s;
     }
@@ -211,6 +238,8 @@ server {
         limit_except GET HEAD { deny all; }
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
     }
 }

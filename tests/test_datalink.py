@@ -184,6 +184,21 @@ def test_a_portal_is_given_the_pictures_by_the_public_address():
     assert 'value="http://localhost/soda/sync"' in body
 
 
+def test_a_portal_fetches_the_services_own_files_inside_the_task():
+    # Security review of 12 December 2026:  a portal's fetch of /data/ no longer goes through the door.
+    own = ('ivo://t/c#0', 'https://service.example/data/coll/20261211T000000Z/a.fits', 'image/fits', 12, 150.0, 20.0, REGION)
+    body = datalink.links('http://localhost', [own[0], ROW[0]], {own[0]: own, ROW[0]: ROW}, public='https://service.example').decode()
+    urls = list(_table(body.encode()).get_first_table().to_table()['access_url'])
+    assert 'http://localhost/data/coll/20261211T000000Z/a.fits' in urls
+    assert ROW[1] in urls                                 # another archive's file:  as the table gives it
+    assert 'https://service.example/data/' not in body
+    # Anyone else is given the public address, as before.
+    body = datalink.links('https://service.example', [own[0]], {own[0]: own}, public='https://service.example').decode()
+    assert own[1] in body and 'localhost' not in body
+    assert datalink.own_way('https://service.example/dataX/a', 'http://localhost', 'https://service.example') == \
+        'https://service.example/dataX/a'
+
+
 def test_a_file_compressed_whole_has_its_file_and_nothing_made_from_it():
     row = ('ivo://t/z#0', 'https://irsa.example/obs1/acis_img.fits.gz', 'application/gzip', 12, 150.0, 2.0,
            'POLYGON ICRS 150.1 1.9 150.1 2.1 149.9 2.1 149.9 1.9')
