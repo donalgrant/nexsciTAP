@@ -1,0 +1,111 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Archive in a Box:  the people who use the service (AUTH-DESIGN.md, phase 1).
+  A Cognito user pool of the service's own, apart from the control panel's
+  administrators:  accounts made by the administrator's invitation only, a
+  second factor offered and not required, and a client for the service's
+  account page (/account/), where a person signs in and makes access tokens.
+  A stack of its own so that the accounts outlive the service's stack, and so
+  that the service's updates never touch them.
+
+# Deploy (or change):
+#   aws cloudformation deploy --stack-name aiab-people \
+#     --template-file deploy/people/stack.yaml \
+#     --tags Project=archive-in-a-box-pilot --profile ipac-mgr --region us-west-2
+# Invite a person:
+#   aws cognito-idp admin-create-user --user-pool-id <People> --username EMAIL \
+#     --user-attributes Name=email,Value=EMAIL Name=email_verified,Value=true \
+#     --desired-delivery-mediums EMAIL --profile ipac-mgr --region us-west-2
+
+Parameters:
+  ServiceName:
+    Type: String
+    Default: aiab.ipac.caltech.edu
+    Description: The service's public name;  the account page is https://<this>/account/ .
+  SessionHours:
+    Type: Number
+    Default: 8
+    MinValue: 1
+    MaxValue: 24
+    Description: How long a sign-in lasts.
+
+Resources:
+  # The accounts are kept if the stack is deleted, and the pool cannot be
+  # deleted until its protection is turned off by hand.
+  People:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Ref AWS::StackName
+      UserPoolTier: ESSENTIALS
+      DeletionProtection: ACTIVE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: Archive in a Box - your account
+          EmailMessage: !Sub >-
+            An account for Archive in a Box (https://${ServiceName}/) has been made for {username}.
+            Your temporary password is {####}  It is good for seven days.  Sign in at
+            https://${ServiceName}/account/ to choose your own password and to make access
+            tokens for your scripts.
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - {Name: verified_email, Priority: 1}
+      UserPoolTags:
+        Project: archive-in-a-box-pilot
+
+  PeopleDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref People
+      Domain: !Sub ${AWS::StackName}-${AWS::AccountId}
+      ManagedLoginVersion: 1
+
+  AccountPage:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref People
+      ClientName: account-page
+      GenerateSecret: false
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      # The last scope lets the account page's function ask Cognito whose token it holds.
+      AllowedOAuthScopes: [openid, email, aws.cognito.signin.user.admin]
+      CallbackURLs:
+        - !Sub https://${ServiceName}/account/
+      LogoutURLs:
+        - !Sub https://${ServiceName}/account/
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: !Ref SessionHours
+      IdTokenValidity: !Ref SessionHours
+      RefreshTokenValidity: 1
+      TokenValidityUnits: {AccessToken: hours, IdToken: hours, RefreshToken: days}
+
+Outputs:
+  People:
+    Description: The user pool's id.
+    Value: !Ref People
+  PeopleArn:
+    Value: !GetAtt People.Arn
+  AccountPageClient:
+    Description: The account page's client id.
+    Value: !Ref AccountPage
+  SignInHost:
+    Description: Cognito's sign-in pages for this pool.
+    Value: !Sub ${PeopleDomain}.auth.${AWS::Region}.amazoncognito.com
