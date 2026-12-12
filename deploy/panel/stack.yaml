@@ -50,6 +50,10 @@ Parameters:
     Description: >-
       The user pool of the service's people (stack aiab-people, output People),
       which the People tab manages.  Empty:  no People tab.  deploy.sh fills it in.
+  AccountClient:
+    Type: String
+    Default: ''
+    Description: The account page's client in the people's pool (stack aiab-people, output AccountPageClient), for the store keeper.
   TokenStore:
     Type: String
     Default: ''
@@ -851,6 +855,62 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt ReviewRule.Arn
 
+  # ---- the store keeper ---------------------------------------------------
+  # The one writer of the door's key-value store besides the panel itself:  the
+  # account page's tokens and sessions and the tasks' addresses, so that the
+  # TAP task need not write the store (security review of 12 December 2026,
+  # item 3).  The service's task may invoke it (its stack setting StoreKeeper).
+
+  KeeperRole:
+    Type: AWS::IAM::Role
+    Condition: HavePeople
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: keep-the-store
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: [cloudfront-keyvaluestore:DescribeKeyValueStore, cloudfront-keyvaluestore:ListKeys,
+                         cloudfront-keyvaluestore:UpdateKeys]
+                Resource: !Ref TokenStore
+              - Effect: Allow        # where the service's tasks are:  read only
+                Action: cloudformation:DescribeStackResource
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ServiceStack}/*
+              - Effect: Allow
+                Action: [ecs:ListTasks, ecs:DescribeTasks, ec2:DescribeNetworkInterfaces]
+                Resource: '*'
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-Keeper*
+
+  KeeperFunction:
+    Type: AWS::Lambda::Function
+    Condition: HavePeople
+    Properties:
+      Description: Archive in a Box - the store keeper, writer of the door's tokens, sessions and task addresses
+      Runtime: python3.12
+      Handler: keeper.handler
+      Code: functions/
+      Role: !GetAtt KeeperRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          TOKEN_STORE: !Ref TokenStore
+          SERVICE_STACK: !Ref ServiceStack
+          ACCOUNT_POOL: !Ref PeoplePool
+          ACCOUNT_CLIENT: !Ref AccountClient
+
+  KeeperLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: HavePeople
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${KeeperFunction}
+      RetentionInDays: 30
+
   # ---- the door -----------------------------------------------------------
 
   AccessFunction:
@@ -970,3 +1030,7 @@ Outputs:
     Value: !Ref Bucket
   Function:
     Value: !Ref Function
+  StoreKeeper:
+    Condition: HavePeople
+    Description: The store keeper's ARN, for the service's stack setting StoreKeeper.
+    Value: !GetAtt KeeperFunction.Arn

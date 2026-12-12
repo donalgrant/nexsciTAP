@@ -11,6 +11,13 @@ counted as the portal's, and only while the time written is less than
 fifteen minutes old (deploy/fargate/stack.yaml, AccessFunction).
 
     register_address.py KVS_ARN [SECONDS BETWEEN WRITES, default 300]
+    register_address.py --keeper FUNCTION [SECONDS]
+
+With --keeper the task writes nothing itself:  it asks the store keeper, a
+function of the panel's stack (deploy/panel/functions/keeper.py), which
+finds the public addresses of the service's running tasks from ECS and
+writes those.  The task then needs no right to write the store, where the
+access tokens are too (security review of 12 December 2026, item 3).
 
 A failure is said on standard error and tried again;  it never stops the service.
 """
@@ -54,15 +61,40 @@ def write(kvs, arn, ip, now=None):
     raise RuntimeError('the store kept changing under five tries')
 
 
+def through_keeper(lam, name):
+    """Ask the store keeper to write the running tasks' addresses.  Returns (addresses written, removed)."""
+    import json
+    r = lam.invoke(FunctionName=name, Payload=b'{"do": "address"}')
+    out = json.loads(r['Payload'].read())
+    if r.get('FunctionError') or not isinstance(out, dict) or 'written' not in out:
+        raise RuntimeError(f'the store keeper failed: {str(out)[:300]}')
+    return out['written'], out.get('removed', [])
+
+
 def main():
     import boto3
-    arn, every = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 300
-    kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
+    args = sys.argv[1:]
+    keeper = arn = None
+    if args[:1] == ['--keeper']:
+        keeper, args = args[1], args[2:]
+    else:
+        arn, args = args[0], args[1:]
+    every = int(args[0]) if args else 300
+    if keeper:
+        lam = boto3.client('lambda')
+    else:
+        kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
     said = None
     while True:
         try:
-            ip = my_address()
-            gone = write(kvs, arn, ip)
+            if keeper:
+                written, gone = through_keeper(lam, keeper)
+                ip = ', '.join(written)
+                if not written:
+                    raise RuntimeError('the store keeper found no running task with a public address')
+            else:
+                ip = my_address()
+                gone = write(kvs, arn, ip)
             if ip != said or gone:
                 print(f'address check told of {ip}' + (f';  removed {", ".join(gone)}' if gone else ''), flush=True)
             said = ip

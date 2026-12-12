@@ -63,6 +63,11 @@ printf 'class ClientError(Exception):\n    pass\n' > "$OUT/stubs/botocore/except
 # the service's image pins, built for Lambda's Linux on x86_64).
 mkdir -p "$OUT/src"
 cp stack.yaml "$OUT/src/" && cp -R functions "$OUT/src/functions"
+# The store keeper (functions/keeper.py) does the account page's work with the
+# service's own code for it, copied in beside it.
+cp ../../TAP/account.py ../../tools/access_token.py "$OUT/src/functions/"
+(cd "$OUT/src/functions" && PYTHONPATH="$OUT/stubs" python3 -c "import keeper, account; account.tool().USER; keeper.handler") \
+    || { echo "functions/keeper.py does not load; nothing was deployed" >&2; exit 1; }
 CRT=$(grep '^awscrt==' ../ec2/requirements.lock)
 python3 -m pip install --quiet --disable-pip-version-check --target "$OUT/src/functions" \
     --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp --only-binary=:all: --no-deps "$CRT" \
@@ -89,7 +94,9 @@ POOL=$(aws cloudformation describe-stacks --stack-name "${PEOPLE_STACK:-aiab-peo
 STORE=$(aws cloudfront list-key-value-stores \
     --query "KeyValueStoreList.Items[?Name=='${SERVICE_STACK}-task-addresses'].ARN | [0]" --output text 2>/dev/null || true)
 if [ -n "$POOL" ] && [ "$POOL" != "None" ] && [ -n "$STORE" ] && [ "$STORE" != "None" ]; then
-    PARAMS+=("PeoplePool=$POOL" "TokenStore=$STORE")
+    CLIENT=$(aws cloudformation describe-stacks --stack-name "${PEOPLE_STACK:-aiab-people}" \
+        --query "Stacks[0].Outputs[?OutputKey=='AccountPageClient'].OutputValue" --output text 2>/dev/null || true)
+    PARAMS+=("PeoplePool=$POOL" "TokenStore=$STORE" "AccountClient=$CLIENT")
 else
     echo "No people's pool or store of tokens found:  the People tab will say so." >&2
 fi

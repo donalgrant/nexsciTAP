@@ -39,10 +39,17 @@ _tool = None
 
 
 def tool():
-    """tools/access_token.py, which keeps the tokens (the TAP server runs from the repository)."""
+    """
+    tools/access_token.py, which keeps the tokens:  from the repository, where
+    the TAP server runs, or from beside this file, where the store keeper
+    (deploy/panel/functions/keeper.py) is packaged with a copy of both.
+    """
     global _tool
     if _tool is None:
-        spec = importlib.util.spec_from_file_location('access_token', ROOT / 'tools' / 'access_token.py')
+        where = ROOT / 'tools' / 'access_token.py'
+        if not where.exists():
+            where = Path(__file__).resolve().parent / 'access_token.py'
+        spec = importlib.util.spec_from_file_location('access_token', where)
         _tool = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_tool)
     return _tool
@@ -239,3 +246,56 @@ def act(kvs, arn, user, asked, groups=()):
         at.change(kvs, arn, deletes=mine)
         return 200, {'revoked': ident, 'tokens': theirs(kvs, arn, user)}
     return 400, {'error': 'The page asked for something this service does not do.'}
+
+
+def keep(signed, asked, kvs, arn, cognito=None):
+    """
+    The whole of one request of the account page, done where the door's
+    store may be written:  in the store keeper (deploy/panel/functions/
+    keeper.py) since 12 December 2026, so that the TAP task itself may not
+    write tokens (security review of 12 December 2026, item 3).  The person
+    is who Cognito says holds the page's sign-in, asked here and not taken
+    from the caller.  Returns {"status", "body", "user", "mfa", "note",
+    "cookie"}, "cookie" the Set-Cookie value or None.
+    """
+    user, mfa = who(signed, cognito)
+    if not user:
+        return {'status': 401, 'body': {'error': 'Sign in again.'}, 'user': '', 'mfa': False,
+                'note': {'err': 'not signed in'}, 'cookie': None}
+    action = str(asked.get('action', ''))[:20] if isinstance(asked, dict) else ''
+    out = {'user': user, 'mfa': mfa, 'cookie': None}
+    if action == 'session':
+        # The browser's session:  the token goes in a cookie its pages cannot read, never in the body.
+        token, ident, until = start_session(kvs, arn, user, groups_of(signed))
+        return dict(out, status=200, body={'session': ident, 'until': until}, note={'act': action, 'id': ident},
+                    cookie=cookie(token, until))
+    if action == 'endsession':
+        ended = end_session(kvs, arn, user, asked.get('id'))
+        return dict(out, status=200, body={'ended': ended}, cookie=cookie(None),
+                    note={'act': action, 'id': str(asked.get('id', ''))[:12]})
+    status, body = act(kvs, arn, user, asked, groups_of(signed))
+    if status == 200:
+        body['mfa'] = mfa
+    note = {'act': action}
+    if status != 200:
+        note['err'] = body.get('error', '')[:200]
+    elif action in ('make', 'revoke'):
+        note['id'] = body.get('id') or body.get('revoked')     # the hash's start, never the token
+    return dict(out, status=status, body=body, note=note)
+
+
+def through_keeper(name, signed, asked, lam=None):
+    """
+    Ask the store keeper, a function of the panel's stack (STORE_KEEPER),
+    to do keep() for the page.  The TAP task may call it and may not write
+    the store.  Raises on a failure to reach it.
+    """
+    if lam is None:
+        import boto3
+        from botocore.config import Config
+        lam = boto3.client('lambda', config=Config(connect_timeout=5, read_timeout=30, retries={'max_attempts': 2}))
+    r = lam.invoke(FunctionName=name, Payload=json.dumps({'do': 'account', 'token': signed, 'asked': asked}).encode())
+    out = json.loads(r['Payload'].read())
+    if r.get('FunctionError') or not isinstance(out, dict) or 'status' not in out:
+        raise RuntimeError(f'the store keeper failed: {str(out)[:300]}')
+    return out

@@ -591,38 +591,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             return answer(400, {'error': 'The page sent nothing this service can read.'})
         signed = self.headers.get(account.HEADER, '')
-        user, mfa = account.who(signed)
-        if not user:
-            return answer(401, {'error': 'Sign in again.'}, note={'err': 'not signed in'})
+        keeper = os.environ.get('STORE_KEEPER', '')
         arn = os.environ.get('ADDRESS_STORE', '')
-        if not arn:
+        if not keeper and not arn:
+            user, _ = account.who(signed)
+            if not user:
+                return answer(401, {'error': 'Sign in again.'}, note={'err': 'not signed in'})
             return answer(503, {'error': 'Access tokens are not kept by this deployment.'}, user)
         action = str(asked.get('action', ''))[:20] if isinstance(asked, dict) else ''
         try:
-            import boto3
-            kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
-            if action == 'session':
-                # The browser's session:  the token goes in a cookie its pages cannot read, never in the body.
-                token, ident, until = account.start_session(kvs, arn, user, account.groups_of(signed))
-                return answer(200, {'session': ident, 'until': until}, user, {'act': action, 'id': ident},
-                              account.cookie(token, until))
-            if action == 'endsession':
-                ended = account.end_session(kvs, arn, user, asked.get('id'))
-                return answer(200, {'ended': ended}, user, {'act': action, 'id': str(asked.get('id', ''))[:12]},
-                              account.cookie(None))
-            status, out = account.act(kvs, arn, user, asked, account.groups_of(signed))
+            if keeper:
+                # The store keeper writes the door's store and asks Cognito who this is;  this task
+                # may not write the store (security review of 12 December 2026, item 3).
+                out = account.through_keeper(keeper, signed, asked)
+            else:
+                import boto3
+                kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
+                out = account.keep(signed, asked, kvs, arn)
         except Exception as e:
-            sys.stderr.write(f'account: {action} for {user} failed: {e!r}\n')
-            return answer(503, {'error': 'The tokens could not be reached.  Try again shortly.'}, user,
+            sys.stderr.write(f'account: {action} failed: {e!r}\n')
+            return answer(503, {'error': 'The tokens could not be reached.  Try again shortly.'}, '',
                           {'act': action, 'err': 'store'})
-        if status == 200:
-            out['mfa'] = mfa
-        note = {'act': action}
-        if status != 200:
-            note['err'] = out.get('error', '')[:200]
-        elif action in ('make', 'revoke'):
-            note['id'] = out.get('id') or out.get('revoked')     # the hash's start, never the token
-        answer(status, out, user, note)
+        answer(out['status'], out['body'], out.get('user') or '', out.get('note'), out.get('cookie'))
 
     def _sia(self, what, query):
         """

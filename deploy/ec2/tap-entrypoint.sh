@@ -32,6 +32,9 @@
 #   TOTAL_LIMIT     requests in progress from all clients together (default 0 = no limit);  keep it
 #                   below MAX_REQUESTS, past which requests wait unanswered
 #   STOP_ABANDONED  on (default) stops a sync query whose client has closed the connection
+#   STORE_KEEPER    the panel's store keeper (a Lambda function), which writes this task's public
+#                   address and the account page's tokens and sessions;  with it, ADDRESS_STORE is
+#                   only a fallback the task is not allowed to write
 #   ADDRESS_STORE   ARN of the CloudFront key-value store where this task writes its public address,
 #                   so that the portal's fetches of image files are let in (default: none)
 #   TOTAL_VOLUME_LIMIT  what all clients together may be sent in a day (default 0 = no limit);
@@ -139,7 +142,10 @@ fi
 # The portal beside this service fetches image files through the service's
 # public name, from this task's own address:  tell the address check what
 # that is (register_address.py).
-if [ -n "${ADDRESS_STORE:-}" ]; then
+# With a store keeper (STORE_KEEPER) the keeper writes it, and this task may not.
+if [ -n "${STORE_KEEPER:-}" ]; then
+    as_tap python /opt/tap/register_address.py --keeper "${STORE_KEEPER}" 300 &
+elif [ -n "${ADDRESS_STORE:-}" ]; then
     as_tap python /opt/tap/register_address.py "${ADDRESS_STORE}" 300 &
 fi
 

@@ -90,6 +90,15 @@ Parameters:
       also put on the HTTPS listener.  CloudFront passes the viewer's host
       name on, and checks the certificate it is shown against that name or
       the origin's;  with both on the listener it finds a match either way.
+  StoreKeeper:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional:  the ARN of the panel's store keeper (stack aiab-panel, output
+      StoreKeeper), which writes the door's store for the account page and the
+      tasks' addresses.  Given, the task may call it and may not write the
+      store itself (security review of 12 December 2026, item 3).  Empty:  the
+      task writes the store, as before.
   WebAclArn:
     Type: String
     Default: ''
@@ -351,6 +360,7 @@ Conditions:
   HaveAccessLog: !Not [!Equals [!Ref AccessLogBucket, '']]
   HaveDomain: !Not [!Equals [!Ref DomainName, '']]
   HaveWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
+  HaveKeeper: !Not [!Equals [!Ref StoreKeeper, '']]
   HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]
   HavePublicOriginCert: !And [!Condition HaveOriginTls, !Not [!Equals [!Ref PublicOriginCertificateArn, '']]]
 
@@ -429,14 +439,21 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
-              # A task writes its own public address where the address check reads it
-              # (deploy/ec2/register_address.py), and removes addresses long unwritten.
-              - Effect: Allow
-                Action:
-                  - cloudfront-keyvaluestore:DescribeKeyValueStore
-                  - cloudfront-keyvaluestore:ListKeys
-                  - cloudfront-keyvaluestore:UpdateKeys
-                Resource: !GetAtt TaskAddresses.Arn
+              # The door's store holds the access tokens beside the tasks' addresses, and an
+              # IAM policy cannot name keys.  With a store keeper the task only asks it to
+              # write (its own address, the account page's tokens and sessions);  without
+              # one, the task writes the store itself (deploy/ec2/register_address.py).
+              - !If
+                - HaveKeeper
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Ref StoreKeeper
+                - Effect: Allow
+                  Action:
+                    - cloudfront-keyvaluestore:DescribeKeyValueStore
+                    - cloudfront-keyvaluestore:ListKeys
+                    - cloudfront-keyvaluestore:UpdateKeys
+                  Resource: !GetAtt TaskAddresses.Arn
         - PolicyName: use-work-area
           PolicyDocument:
             Version: '2012-10-17'
@@ -998,6 +1015,7 @@ Resources:
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
             - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
+            - {Name: STORE_KEEPER, Value: !Ref StoreKeeper}
             - {Name: TABLES, Value: !Ref Tables}
             - {Name: DISCOVER, Value: !Ref DiscoverTables}
             - {Name: DISCOVER_INTERVAL, Value: !Ref DiscoverInterval}
