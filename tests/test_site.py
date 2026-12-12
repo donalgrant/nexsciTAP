@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FARGATE = os.path.join(HERE, '..', 'deploy', 'fargate')
@@ -227,3 +228,37 @@ def test_the_account_page_keeps_its_sign_in_in_memory_and_runs_only_its_own_scri
     # The page has no script of its own written into it.
     html = open(os.path.join(SITE, 'account', 'index.html')).read()
     assert not re.search(r'<script(?![^>]*\ssrc=)[^>]*>', html) and not re.search(r'\son[a-z]+\s*=', html)
+
+
+def test_only_the_proxy_can_reach_the_tap_server():
+    # Security review of 12 December 2026, item 4:  a secret per task, in a volume Firefly does not mount.
+    conf = open(os.path.join(FARGATE, 'nginx.conf.template')).read()
+    to_tap = [b for b in conf.split('location ') if 'proxy_pass http://127.0.0.1:8081;' in b]
+    assert len(to_tap) >= 8
+    for b in to_tap:
+        assert 'proxy_set_header X-Proxy-Secret $tap_secret;' in b, b[:40]
+    stack = read(FARGATE, 'stack.yaml')
+    firefly = stack[stack.index('        - Name: firefly'):stack.index('        - Name: proxy')]
+    assert 'handshake' not in firefly and 'MountPoints' not in firefly
+    proxy = stack[stack.index('        - Name: proxy'):stack.index('  Service:')]
+    assert '{SourceVolume: handshake, ContainerPath: /handshake, ReadOnly: true}' in proxy
+    assert proxy.count('PROXY_SECRET_FILE') == 1
+    tap = stack[stack.index('        - Name: tap'):stack.index('        - Name: firefly')]
+    assert '{Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}' in tap
+    assert "('X-Proxy-Secret', open('/handshake/proxy-secret').read().strip())" in tap
+    docker = read(FARGATE, 'Dockerfile.proxy')
+    assert 'COPY proxy-secret.sh /docker-entrypoint.d/' in docker
+
+
+def test_the_proxy_takes_the_secret_or_none(tmp_path):
+    script = os.path.join(FARGATE, 'proxy-secret.sh')
+    run = lambda env: subprocess.run(['sh', script], env=dict(os.environ, NGINX_CONF_D=str(tmp_path), **env),
+                                     capture_output=True, text=True)
+    out = tmp_path / '00-tap-secret.conf'
+    assert run({}).returncode == 0
+    assert out.read_text() == 'map $host $tap_secret { default ""; }\n'
+    secret = tmp_path / 'secret'
+    secret.write_text('abc_DEF-123"; evil\n')
+    assert run({'PROXY_SECRET_FILE': str(secret)}).returncode == 0
+    assert out.read_text() == 'map $host $tap_secret { default "abc_DEF-123evil"; }\n'
+    assert run({'PROXY_SECRET_FILE': str(tmp_path / 'none')}).returncode != 0

@@ -10,6 +10,8 @@
 #                   looking, so a folder uploaded later appears without a restart
 #   DISCOVER_INTERVAL  seconds between looks (default 300)
 #   AWS_REGION      region of the bucket
+#   PROXY_SECRET_FILE  where to write a secret only the proxy in front sends;  the
+#                   server then refuses any request without it (unset:  none asked)
 #   DUCKDB_MEMORY, DUCKDB_THREADS   per-query limits.  Every request in progress may
 #                   use DUCKDB_MEMORY, so the container needs about that times
 #                   the number of heavy queries expected at once
@@ -165,6 +167,16 @@ if [ "$WORK_RETENTION_DAYS" -gt 0 ]; then
           as_tap find /work/TAP/.previews -type f -mtime +30 -delete 2>/dev/null || true
           sleep 3600
       done ) &
+fi
+
+# A secret only the proxy beside this server sends it, made fresh for each start
+# (security review of 12 December 2026, item 4):  Firefly, in the same task,
+# could otherwise ask the server's port directly, as the portal with nobody
+# named.  The file is in a volume the proxy's container has and Firefly's does
+# not;  the server refuses a request without it.  Unset:  nothing is asked.
+if [ -n "${PROXY_SECRET_FILE:-}" ]; then
+    ( umask 077; python -c 'import secrets; print(secrets.token_urlsafe(32))' > "${PROXY_SECRET_FILE}.new" )
+    mv -f "${PROXY_SECRET_FILE}.new" "${PROXY_SECRET_FILE}"
 fi
 
 # One pre-loaded process that forks per request (TAP/forkserver.py).

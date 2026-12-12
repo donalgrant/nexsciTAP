@@ -980,6 +980,10 @@ Resources:
             AuthorizationConfig:
               AccessPointId: !Ref WorkAccessPoint
               IAM: ENABLED
+        # The TAP server's secret, which only the proxy sends it (security review of
+        # 12 December 2026, item 4):  a volume of the task's own, mounted in the tap
+        # and proxy containers and not in Firefly's, made new with each task.
+        - Name: handshake
       ContainerDefinitions:
         # The load balancer asks only the proxy whether the task is well, and
         # the proxy answers for itself.  So the proxy starts last, once TAP and
@@ -1001,7 +1005,8 @@ Resources:
               # requests, which come from the same address.
               - >-
                 python -c "import urllib.request as u;
-                u.urlopen(u.Request('http://127.0.0.1:8081/TAP/availability', headers=dict([('X-Viewer-IP', 'health')])), timeout=4)"
+                u.urlopen(u.Request('http://127.0.0.1:8081/TAP/availability', headers=dict([('X-Viewer-IP', 'health'),
+                ('X-Proxy-Secret', open('/handshake/proxy-secret').read().strip())])), timeout=4)"
             Interval: 10
             Timeout: 5
             Retries: 3
@@ -1012,6 +1017,7 @@ Resources:
             # Firefly, beside it in the task, reaches it over plain HTTP.
             - {Name: HTTP_HOSTS, Value: 'http://localhost'}
             - {Name: TAP_PORT, Value: '8081'}
+            - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
             - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
@@ -1055,6 +1061,7 @@ Resources:
             - {Name: ASYNC_CLIENT_LIMIT, Value: !Ref AsyncClientLimit}
           MountPoints:
             - {SourceVolume: work, ContainerPath: /work}
+            - {SourceVolume: handshake, ContainerPath: /handshake}
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -1114,6 +1121,9 @@ Resources:
             - Name: HSTS_HEADER
               Value: 'add_header Strict-Transport-Security "max-age=31536000" always;'
             - {Name: HIPS_URL, Value: !Ref HipsUrl}
+            - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
+          MountPoints:
+            - {SourceVolume: handshake, ContainerPath: /handshake, ReadOnly: true}
           LogConfiguration:
             LogDriver: awslogs
             Options:

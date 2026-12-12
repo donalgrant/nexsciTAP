@@ -53,6 +53,7 @@ There is no TLS and no authentication:  run it behind a reverse proxy.
 import argparse
 import fnmatch
 import grp
+import hmac
 import http.server
 import json
 import mimetypes
@@ -163,6 +164,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     client_header = ''
     user_header = ''
+    proxy_secret = ''       # what only the proxy in front sends (PROXY_SECRET_FILE);  '' asks nothing
     client_limit = 0
     unlimited_clients = ()
     shared_clients = ()
@@ -504,7 +506,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._dispatch()
 
+    def _through_the_front_door(self):
+        """
+        True if this request came through the proxy, or no proxy is asked for.
+
+        Firefly sits beside this server and fetches a table from any address
+        its user gives it, this server's own port among them, so a request
+        sent straight to the port came as the portal with nobody named, past
+        that user's own limits (security review of 12 December 2026, item 4).
+        The proxy now sends a secret made fresh for each task, in a volume
+        Firefly's container does not have;  anything without it is refused.
+        """
+        if not self.proxy_secret:
+            return True
+        said = self.headers.get('X-Proxy-Secret', '') or ''
+        if hmac.compare_digest(said.encode(), self.proxy_secret.encode()):
+            return True
+        self._refuse('This service is reached only through its front door.', None, 403)
+        return False
+
     def do_HEAD(self):
+        if not self._through_the_front_door():
+            return
         path = urlsplit(self.path).path
         if path.startswith(self.workurl + '/'):
             return self._static(unquote(path[len(self.workurl) + 1:]), body=False)
@@ -518,6 +541,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sys.stderr.flush()
 
     def _dispatch(self):
+        if not self._through_the_front_door():
+            return
         parts = urlsplit(self.path)
         path = parts.path
 
@@ -1740,6 +1765,14 @@ def main():
 
     Handler.client_header = str(web.get('CLIENT_HEADER', '')).strip()
     Handler.user_header = str(web.get('USER_HEADER', '')).strip()
+    # Read before the switch of user:  the file is root's.  Named and missing or
+    # empty, the server does not start (never open by mistake).
+    secret_file = os.environ.get('PROXY_SECRET_FILE', '').strip()
+    if secret_file:
+        with open(secret_file) as f:
+            Handler.proxy_secret = f.read().strip()
+        if len(Handler.proxy_secret) < 16:
+            raise SystemExit(f'{secret_file} holds no secret')
     Handler.client_limit = int(str(web.get('CLIENT_LIMIT', '') or 0).strip() or 0)
     unlimited = web.get('UNLIMITED_CLIENTS', '')
     if isinstance(unlimited, str):

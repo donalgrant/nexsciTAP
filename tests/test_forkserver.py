@@ -1086,3 +1086,31 @@ def test_a_portal_persons_job_is_theirs_alone(owner_server):
     r = requests.post(base + "/TAP/async", data=ask, headers=via("131.215.1.1"), allow_redirects=False, timeout=30)
     job = r.headers["Location"].rstrip("/").split("/")[-1]
     assert not (workdir / "TAP" / job / ".owner").exists()
+
+
+def test_only_the_front_door_is_answered_when_a_secret_is_asked(fixture_root: Path):
+    # Security review of 12 December 2026, item 4:  Firefly, beside the server, could ask its port directly.
+    secret = fixture_root / "proxy-secret"
+    secret.write_text("s3cret-for-the-proxy-only-0123456789\n")
+    proc, base, _ = _serve(fixture_root, "doored", environ={"PROXY_SECRET_FILE": str(secret)})
+    try:
+        good = {"X-Proxy-Secret": "s3cret-for-the-proxy-only-0123456789"}
+        for headers in ({}, {"X-Proxy-Secret": "wrong"}, {"X-Proxy-Secret": ""}):
+            r = requests.get(base + "/TAP/availability", headers=headers, timeout=10)
+            assert r.status_code == 403 and "front door" in r.text, headers
+            assert requests.head(base + "/workspace/x", headers=headers, timeout=10).status_code == 403
+            r = requests.post(base + "/TAP/sync", data={"QUERY": "select 1"}, headers=headers, timeout=10)
+            assert r.status_code == 403
+        assert requests.get(base + "/TAP/availability", headers=good, timeout=10).status_code == 200
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_a_named_secret_that_is_missing_stops_the_server(fixture_root: Path):
+    conf = fixture_root / "TAP-fork.conf"           # any configuration;  the secret is read first
+    env = dict(os.environ, PROXY_SECRET_FILE=str(fixture_root / "no-such-secret"),
+               PYTHONPATH=os.pathsep.join([str(TESTS_DIR.parent), str(STUBS)]))
+    proc = subprocess.run([sys.executable, "-m", "TAP.forkserver", "--conf", str(conf), "--port", str(_free_port())],
+                          env=env, cwd=str(fixture_root), capture_output=True, timeout=60)
+    assert proc.returncode != 0
