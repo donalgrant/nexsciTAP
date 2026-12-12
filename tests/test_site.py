@@ -114,7 +114,7 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     assert 'proxy_set_header X-Forwarded-Groups $portal_groups;' in portal
     assert "map $http_x_user $portal_groups {\n    ''      '';\n    default $http_x_groups;\n}" in conf
     # The account where the door named one, and otherwise the viewer's address.
-    assert re.search(r"map \$http_x_user \$portal_user \{\s+''\s+\$http_x_viewer_ip;\s+default \$http_x_user;", conf)
+    assert re.search(r"map \$http_x_user \$portal_user \{\s+''\s+\$viewer_ip;\s+default \$http_x_user;", conf)
     # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name.
     assert 'proxy_set_header X-Forwarded-Host' not in portal
     # Nothing else of the proxy passes a viewer's own Authorization on as a name:  only a shared client's is read.
@@ -147,3 +147,24 @@ def test_the_front_page_leads_to_the_account_page():
     """A person can find where to sign in from the front page:  the header and a section of its own."""
     page = read(SITE, 'index.html')
     assert page.count('href="/account/"') >= 2 and 'id="account"' in page
+
+
+def test_the_proxy_believes_only_an_address_or_the_panel_as_the_viewer():
+    """Insurance for a path to the service other than CloudFront:  no client may call itself the portal or "health"."""
+    conf = read(FARGATE, 'nginx.conf.template')
+    m = re.search(r'map "\$remote_addr\|\$http_x_viewer_ip" \$viewer_ip \{(.*?)\n\}', conf, re.S)
+    assert m and 'default                                                "unverified";' in m.group(1)
+    rules = [(k.strip('"'), v) for k, v in re.findall(r'\n\s+("[^"]+")\s+("[^"]*"|\$\w+);', m.group(1))]
+    def viewer(remote, said):
+        for key, value in rules:
+            hit = re.match(key[1:].replace('(?<', '(?P<'), f'{remote}|{said}')
+            if hit:
+                return hit.group('said') if value == '$said' else value.strip('"')
+        return 'unverified'
+    assert viewer('127.0.0.1', '') == ''                      # Firefly's own requests:  the portal
+    assert viewer('172.31.1.2', '131.215.9.9') == '131.215.9.9'
+    assert viewer('172.31.1.2', 'panel') == 'panel'
+    for said in ('', 'health', '127.0.0.1x', 'firefly', 'a@b.edu', '1.2.3.4, 5.6.7.8'):
+        assert viewer('172.31.1.2', said) == 'unverified', said
+    # Every route to the TAP server sends what the map made of it.
+    assert conf.count('proxy_pass http://127.0.0.1:8081;') == conf.count('proxy_pass http://127.0.0.1:8081;\n        proxy_set_header X-Viewer-IP $viewer_ip;')

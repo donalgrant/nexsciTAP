@@ -32,6 +32,31 @@
   }
 
   // Back from Cognito with a code:  trade it for tokens.  Returns false if sign-in failed (and says so).
+  // Sent here to sign in from another page of the service (the door does this outside Caltech):
+  // back there once signed in.  A path of this service only, never another site.
+  function keepReturn() {
+    const back = new URLSearchParams(location.search).get('return') || '';
+    if (/^\/[A-Za-z0-9._~\/-]*$/.test(back) && !back.includes('//') && !back.startsWith('/account')) {
+      sessionStorage.setItem('returnTo', back);
+    }
+  }
+  // A new session is good at the door about a minute after it is made (CloudFront's copy of the
+  // store catches up), and until then the door would send the person back here.  So wait until
+  // the page asked for is let in (a redirect back to sign in is seen as one), then go.
+  async function goBack() {
+    const back = sessionStorage.getItem('returnTo');
+    sessionStorage.removeItem('returnTo');
+    if (!back) return false;
+    main(`<div class="notice">Signed in.  Taking you back to <code>${esc(back)}</code> as soon as the service knows your sign-in, usually within a minute.</div>`);
+    for (let i = 0; i < 24; i++) {
+      const r = await fetch(back, {redirect: 'manual', cache: 'no-store', credentials: 'same-origin'}).catch(() => null);
+      if (r && r.type !== 'opaqueredirect' && r.status !== 401) break;
+      await new Promise((ok) => setTimeout(ok, 5000));
+    }
+    location.assign(back);
+    return true;
+  }
+
   async function finishSignIn() {
     const q = new URLSearchParams(location.search);
     if (q.get('error')) {
@@ -55,8 +80,10 @@
       sessionStorage.setItem(KEY, t.access_token);
       // A session for this browser at the service's door:  the service sees the pages, Firefly and TAP
       // asked from this browser as this person's, not the address's.  Its token is a cookie no script reads.
-      try { const o = await ask({action: 'session'}); sessionStorage.setItem('sessionId', o.session); sessionStorage.setItem('sessionUntil', o.until); }
-      catch (e) { /* the page works without it */ }
+      try {
+        const o = await ask({action: 'session'}); sessionStorage.setItem('sessionId', o.session); sessionStorage.setItem('sessionUntil', o.until);
+        if (await goBack()) return false;
+      } catch (e) { /* the page works without it */ }
       return true;
     }
     main('<div class="notice err">Sign-in did not complete.</div><p><button class="act main" id="in">Try again</button></p>');
@@ -181,6 +208,7 @@ tap = pyvo.dal.TAPService('${esc(location.origin)}/TAP', session=session)</pre>
 
   async function start() {
     CONFIG = await (await fetch('/account/config.json', {cache: 'no-store'})).json();
+    keepReturn();
     if (!(await finishSignIn())) return;
     if (!token()) return signedOut('');
     try { show(await ask({action: 'list'})); } catch (e) { if (e.message !== 'signed out') main(`<div class="notice err">${esc(e.message)}</div>`); }

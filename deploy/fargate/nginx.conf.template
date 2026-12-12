@@ -17,10 +17,22 @@ server_names_hash_bucket_size 128;
 # arrive under the task's private address, so they are answered here.
 server_tokens off;
 
+# Who is asking, as the door named it (X-Viewer-IP:  an address, or "panel").  Insurance
+# for the day the service is reached some other way than through CloudFront, which
+# today always sets it (security review of 11 December, "Left open";  item F of 23
+# November):  a value that is not one of those becomes "unverified", an ordinary
+# client, so nobody can call themselves "health" or the portal.  Only Firefly's own
+# requests, from inside the task with none, go on without it and count as the portal's.
+map "$remote_addr|$http_x_viewer_ip" $viewer_ip {
+    "~^127\.0\.0\.1\|$"                                  "";
+    "~^[^|]*\|(?<said>(\d{1,3}\.){3}\d{1,3}|panel)$"        $said;
+    default                                                "unverified";
+}
+
 # Who Firefly is told its viewer is:  the account, for a request with a good
 # access token (the door's X-User), and otherwise the viewer's address.
 map $http_x_user $portal_user {
-    ''      $http_x_viewer_ip;
+    ''      $viewer_ip;
     default $http_x_user;
 }
 # And the groups of that account, which the door names with it and only with it.
@@ -76,6 +88,7 @@ server {
         limit_except POST { deny all; }
         client_max_body_size 16k;
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
     }
     location /account/ { try_files $uri $uri/index.html =404; }
@@ -131,6 +144,7 @@ server {
         # sent to TAP comes near.  The server's 600 MB is for the portal.
         client_max_body_size ${TAP_BODY_MAX};
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_request_buffering off;
@@ -139,6 +153,7 @@ server {
 
     location /workspace {
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
     }
 
@@ -148,6 +163,7 @@ server {
         limit_except GET POST { deny all; }
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 900s;
@@ -158,6 +174,7 @@ server {
         limit_except GET POST { deny all; }
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 900s;
@@ -168,6 +185,7 @@ server {
         limit_except GET POST { deny all; }
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
     }
 
@@ -176,6 +194,7 @@ server {
         limit_except GET POST { deny all; }
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
         proxy_read_timeout 600s;
     }
@@ -185,6 +204,7 @@ server {
     location /data/ {
         limit_except GET HEAD { deny all; }
         proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
         proxy_set_header Host $http_host;
     }
 }

@@ -19,6 +19,16 @@ Parameters:
     Type: String
     AllowedPattern: '^\d+\.\d+\.\d+\.\d+/\d+$'
     Description: Second IPv4 address range allowed to reach the service.
+  OutsideAccess:
+    Type: String
+    Default: 'off'
+    AllowedValues: ['off', 'on']
+    Description: >
+      Whether a person outside the two ranges may come in with a sign-in
+      (AUTH-DESIGN.md, phase 4):  'on' admits a good access token or browser
+      session from any address, and asks anyone else outside to sign in.
+      'off' refuses everything outside, as before.  Switching it on changes who
+      can reach the service, and waits on the conditions in AUTH-DESIGN.md.
   CloudFrontPrefixListId:
     Type: String
     Description: >
@@ -687,6 +697,29 @@ Resources:
                                 'content-type': { value: 'text/plain' } },
                      body: 'That access token is not known to this service, or has expired or been revoked.\n' };
         }
+        // A person outside the two ranges:  in with a good token or session, as a person
+        // inside is;  without one, only to what a client reads before it knows to sign in
+        // (capabilities, availability) and to the account page, where one signs in.  A
+        // script is challenged, so TOPCAT asks for the token;  a browser is sent to sign in.
+        var PROTOCOL = /^\/(TAP|sia|soda|datalink|preview|data|workspace)(\/|$)/;
+        async function outside(request) {
+            var r = await known(request);
+            if (r !== request || request.headers['x-user']) { return r; }
+            var u = request.uri;
+            if (/\/(capabilities|availability)$/.test(u) || u === '/account' || /^\/(account|about)\//.test(u)) {
+                return request;
+            }
+            if (PROTOCOL.test(u)) {
+                return { statusCode: 401, statusDescription: 'Unauthorized',
+                         headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
+                                    'content-type': { value: 'text/plain' } },
+                         body: 'Outside Caltech this service needs a sign-in:  a personal access token, as a bearer or as the password.  Make one at /account/.\n' };
+            }
+            var back = /^\/[A-Za-z0-9._~\/-]*$/.test(u) && u.indexOf('//') < 0 ? u : '/';
+            return { statusCode: 302, statusDescription: 'Found',
+                     headers: { 'location': { value: '/account/?return=' + encodeURIComponent(back) },
+                                'cache-control': { value: 'no-store' } } };
+        }
         function toInt(ip) {
             var p = ip.split('.');
             if (p.length !== 4) { return null; }
@@ -736,6 +769,12 @@ Resources:
                             return event.request;
                         }
                     } catch (e) { }
+                }
+                // Outside the ranges, with a sign-in (AUTH-DESIGN.md, phase 4;  stack setting
+                // OutsideAccess).  Off, everything outside is refused, as it always was.
+                if ('${OutsideAccess}' === 'on') {
+                    event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
+                    return await outside(event.request);
                 }
             }
             return { statusCode: 403, statusDescription: 'Forbidden' };

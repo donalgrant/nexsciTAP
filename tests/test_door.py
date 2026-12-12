@@ -1,0 +1,129 @@
+"""
+The door (AccessFunction in deploy/fargate/stack.yaml), run as it is written, in Node,
+with a stand-in for CloudFront's key-value store:  who it lets in, as whom, with the
+switch for outside access (AUTH-DESIGN.md, phase 4) off and on.
+
+CloudFront's own runtime is what counts, and auth-trial/door_cases.py tries the same
+function there;  this keeps the logic from drifting between those trials.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import textwrap
+import time
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STACK = os.path.join(HERE, '..', 'deploy', 'fargate', 'stack.yaml')
+
+pytestmark = pytest.mark.skipif(not shutil.which('node'), reason='needs Node to run the door')
+
+GOOD = 'aiab_goodtoken0123456789abcdefghijklmnop'
+OLD = 'aiab_oldtoken0123456789abcdefghijklmnopq'
+SESSION = 'aiabs_goodsession0123456789abcdefghijklmn'
+
+
+def _store():
+    now = int(time.time())
+    t = lambda tok: 't-' + hashlib.sha256(tok.encode()).hexdigest()
+    s = lambda tok: 's-' + hashlib.sha256(tok.encode()).hexdigest()
+    return {t(GOOD): json.dumps({'user': 'alice@example.edu', 'groups': ['hops_team'], 'until': now + 3600}),
+            t(OLD): json.dumps({'user': 'alice@example.edu', 'groups': [], 'until': now - 10}),
+            s(SESSION): json.dumps({'user': 'bob@example.edu', 'groups': ['cosmos'], 'until': now + 3600}),
+            '44-1-1-1': str(now)}
+
+
+def _run(outside, cases, tmp_path):
+    text = open(STACK).read()
+    code = text[text.index("      FunctionCode: !Sub |\n") + len("      FunctionCode: !Sub |\n"):text.index("  Distribution:")]
+    code = (textwrap.dedent(code).replace('${AllowedCidr1}', '134.4.0.0/16').replace('${AllowedCidr2}', '131.215.0.0/16')
+            .replace('${PanelSecret}', 'panelsecret').replace('${OutsideAccess}', outside))
+    assert '${' not in code
+    code = code.replace("import cf from 'cloudfront';",
+                        "const STORE = %s;\nconst cf = {kvs: () => ({get: async (k) => { if (k in STORE) return STORE[k]; throw new Error('not found'); }})};"
+                        % json.dumps(_store()))
+    events = []
+    for ip, uri, headers in cases:
+        events.append({'viewer': {'ip': ip}, 'request': {
+            'method': 'GET', 'uri': uri, 'querystring': {},
+            'headers': {h: {'value': v} for h, v in headers.items() if not h.startswith('cookie:')},
+            'cookies': {h[7:]: {'value': v} for h, v in headers.items() if h.startswith('cookie:')}}})
+    code += '\nconst out = [];\nfor (const e of %s) { out.push(await handler(e)); }\nconsole.log(JSON.stringify(out));\n' % json.dumps(events)
+    path = tmp_path / ('door_%s.mjs' % outside)
+    path.write_text(code)
+    got = json.loads(subprocess.run(['node', str(path)], capture_output=True, text=True, check=True, timeout=30).stdout)
+    said = []
+    for r in got:
+        if 'statusCode' in r:
+            said.append((r['statusCode'], r.get('headers', {}).get('location', {}).get('value')))
+        else:
+            h = r['headers']
+            assert 'authorization' not in h and 'aiab_session' not in r.get('cookies', {})
+            said.append(('in', h.get('x-user', {}).get('value'), h.get('x-groups', {}).get('value'), h.get('x-viewer-ip', {}).get('value')))
+    return said
+
+
+CASES = [
+    ('134.4.64.176', '/TAP/sync', {}),                                       # 0 Caltech, nobody
+    ('131.215.9.9', '/TAP/sync', {'authorization': 'Bearer ' + GOOD}),       # 1 Caltech, token
+    ('131.215.9.9', '/TAP/sync', {'authorization': 'Bearer ' + OLD}),        # 2 Caltech, expired token
+    ('8.8.8.8', '/TAP/sync', {}),                                            # 3 outside, nobody
+    ('8.8.8.8', '/TAP/sync', {'authorization': 'Bearer ' + GOOD}),           # 4 outside, token
+    ('8.8.8.8', '/TAP/sync', {'authorization': 'Bearer ' + OLD}),            # 5 outside, expired token
+    ('8.8.8.8', '/firefly/', {'cookie:aiab_session': SESSION}),              # 6 outside, session
+    ('8.8.8.8', '/firefly/', {}),                                            # 7 outside, nobody, a page
+    ('8.8.8.8', '/TAP/capabilities', {}),                                    # 8 outside, capabilities
+    ('8.8.8.8', '/account/', {}),                                            # 9 outside, the account page
+    ('8.8.8.8', '/account/api', {}),                                         # 10 outside, its questions
+    ('8.8.8.8', '/about/site.css', {}),                                      # 11 outside, its style
+    ('8.8.8.8', '/', {}),                                                    # 12 outside, the front page
+    ('8.8.8.8', '/firefly/x//evil.example', {}),                             # 13 outside, an odd path
+    ('8.8.8.8', '/TAP/sync', {'x-user': 'alice@example.edu', 'x-groups': 'hops_team'}),  # 14 outside, forged
+    ('8.8.8.8', '/firefly/', {'cookie:aiab_session': 'aiabs_nosuchsession0123456789abcdefgh'}),  # 15 stale session
+    ('44.1.1.1', '/data/hops/a.fits', {}),                                   # 16 a task, a file
+    ('8.8.8.8', '/data/hops/a.fits', {}),                                    # 17 outside, a file
+    ('8.8.8.8', '/TAP/sync', {'x-panel-secret': 'panelsecret'}),             # 18 the panel
+]
+
+
+def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
+    said = _run('off', CASES, tmp_path)
+    assert said[0] == ('in', None, None, '134.4.64.176')
+    assert said[1] == ('in', 'alice@example.edu', 'hops_team', '131.215.9.9')
+    assert said[2][0] == 401
+    for i in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17):
+        assert said[i] == (403, None), (i, said[i])
+    assert said[16] == ('in', None, None, '127.0.0.1')
+    assert said[18] == ('in', None, None, 'panel')
+
+
+def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
+    said = _run('on', CASES, tmp_path)
+    # Inside, nothing changed.
+    assert said[0] == ('in', None, None, '134.4.64.176') and said[1][1] == 'alice@example.edu' and said[2][0] == 401
+    # Outside, a good token or session is a person, counted by name, the address beside.
+    assert said[4] == ('in', 'alice@example.edu', 'hops_team', '8.8.8.8')
+    assert said[6] == ('in', 'bob@example.edu', 'cosmos', '8.8.8.8')
+    # Without one:  a script is challenged, a browser sent to sign in and back.
+    assert said[3] == (401, None) and said[5] == (401, None) and said[17] == (401, None)
+    assert said[7] == (302, '/account/?return=%2Ffirefly%2F')
+    assert said[15] == (302, '/account/?return=%2Ffirefly%2F')
+    assert said[12] == (302, '/account/?return=%2F')
+    # Never sent back anywhere but a plain path of this service.
+    assert said[13] == (302, '/account/?return=%2F')
+    # What a client reads before it knows to sign in, and the page where one signs in, are open.
+    for i in (8, 9, 10, 11):
+        assert said[i] == ('in', None, None, '8.8.8.8'), (i, said[i])
+    # A name or groups a client writes itself are never believed.
+    assert said[14] == (401, None)
+    assert said[16] == ('in', None, None, '127.0.0.1') and said[18] == ('in', None, None, 'panel')
+
+
+def test_the_switch_is_a_stack_setting_and_off_by_default():
+    text = open(STACK).read()
+    i = text.index('  OutsideAccess:')
+    block = text[i:text.index('\n  ', i + 20)]
+    assert "Default: 'off'" in text[i:i + 200] and "AllowedValues: ['off', 'on']" in text[i:i + 200], block
