@@ -113,6 +113,15 @@ def asked(range_header, size):
     return f'bytes={a}-{b}', b - a + 1
 
 
+def opened(key, byte_range=None, s3=None):
+    """The file itself, from the bucket:  get_object's answer (Body, ContentLength, ContentRange when a range)."""
+    bucket, prefix = configured()
+    params = {'Bucket': bucket, 'Key': prefix + key}
+    if byte_range:
+        params['Range'] = byte_range
+    return (s3 or client()).get_object(**params)
+
+
 def signed(key, method='GET', byte_range=None, s3=None):
     """An address in the bucket for this file, good for EXPIRES seconds, for this method and range only."""
     bucket, prefix = configured()

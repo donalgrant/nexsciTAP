@@ -8,6 +8,7 @@ and the files it serves from the work directory.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -894,6 +895,17 @@ def _fake_s3(tables, files):
             pass
 
         def do_GET(self):
+            key = urlsplit(self.path).path.split('/', 2)[-1]
+            if 'prefix' not in parse_qs(urlsplit(self.path).query) and key in files:      # the file itself:  its bytes, or a range
+                data = bytes(i % 251 for i in range(files[key]))
+                m = re.fullmatch(r'bytes=(\d+)-(\d+)', self.headers.get('Range', '') or '')
+                if m:
+                    a, b = int(m.group(1)), min(int(m.group(2)), len(data) - 1)
+                    self.send_response(206); self.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}'); data = data[a:b + 1]
+                else:
+                    self.send_response(200)
+                self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+                return
             prefix = parse_qs(urlsplit(self.path).query).get('prefix', [''])[0]
             found = prefix.rstrip('/').rsplit('/', 1)[-1] in tables
             body = ('<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
@@ -938,7 +950,7 @@ def test_a_file_of_a_served_table_is_a_redirect_counted_against_the_volume(fixtu
     con.close()
     subprocess.run([sys.executable, str(TESTS_DIR.parent / 'tools' / 'make_duckdb_catalog.py'), '--db', str(there / 'catalog.duckdb'),
                     '--table', f'hops={there}/hops.parquet'], check=True, capture_output=True)
-    proc, base, workdir = _serve(fixture_root, "datafiles", web_extra="CLIENT_HEADER=X-Viewer-IP\nVOLUME_LIMIT=1MB\n", environ=environ,
+    proc, base, workdir = _serve(fixture_root, "datafiles", web_extra="CLIENT_HEADER=X-Viewer-IP\nVOLUME_LIMIT=1MB\nSHARED_CLIENTS=10.7.7.7\n", environ=environ,
                                  dbms=f"[DBMS]\n    DBMS=duckdb\n    DB={there}/catalog.duckdb\n    ALLOWED_DIRECTORIES={there}/\n"
                                       "[SPTIND]\n    MODE=HPX\n    LEVEL=14\n    XCOL=aiab_x\n    YCOL=aiab_y\n    ZCOL=aiab_z\n"
                                       "    COLNAME=hpx14\n    ENCODING=BASE10\n")
@@ -960,6 +972,16 @@ def test_a_file_of_a_served_table_is_a_redirect_counted_against_the_volume(fixtu
         over = requests.get(base + "/data/hops/t/a.fits", headers=who, allow_redirects=False, timeout=20)
         assert over.status_code == 429 and 'in a day' in over.text
         assert requests.get(base + "/data/hops/t/a.fits", headers={'X-Viewer-IP': '10.9.9.9'}, allow_redirects=False, timeout=20).status_code == 302
+        # The portal is sent the file itself, not a redirect:  it carries its bearer header on to the bucket,
+        # which refuses a signed address with one (security review of 12 December 2026;  seen live).
+        portal = {'X-Viewer-IP': '10.7.7.7', 'Authorization': 'Bearer alice@example.edu'}
+        whole = requests.get(base + "/data/hops/t/a.fits", headers=portal, allow_redirects=False, timeout=20)
+        assert whole.status_code == 200 and len(whole.content) == 600_000 and whole.content[:3] == bytes([0, 1, 2])
+        part = requests.get(base + "/data/hops/t/a.fits", headers=dict(portal, Range='bytes=10-19'), allow_redirects=False, timeout=20)
+        assert part.status_code == 206 and part.content == bytes(range(10, 20)) and part.headers['Content-Range'] == 'bytes 10-19/600000'
+        head = requests.head(base + "/data/hops/t/a.fits", headers=portal, allow_redirects=False, timeout=20)
+        assert head.status_code == 200 and head.headers['Content-Length'] == '600000'
+        assert requests.get(base + "/data/hops/t/none.fits", headers=portal, allow_redirects=False, timeout=20).status_code == 404
     finally:
         proc.terminate(); proc.wait(timeout=10); s3.shutdown()
 

@@ -1100,6 +1100,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body and self._over_volume(client):
             return
         byte_range, count = datafiles.asked(self.headers.get('Range'), size) if body else (None, 0)
+        if client in self.shared_clients:
+            return self._data_sent(rel, key, size, byte_range, count, client, started, body)
         try:
             where = datafiles.signed(key, 'GET' if body else 'HEAD', byte_range)
         except Exception as e:
@@ -1115,6 +1117,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # A small range counts as the least the count writes down, or a file could be had in pieces for nothing.
             self._sent(client, max(count, _volume.SMALL))
             log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=count)
+
+    def _data_sent(self, rel, key, size, byte_range, count, client, started, body):
+        """
+        A file of the service's own, sent to the portal by this server, where anyone else is sent
+        to the bucket:  Firefly carries its bearer header to the bucket's signed address after the
+        redirect, and the bucket refuses a request with two kinds of authorization (seen live,
+        12 December 2026:  400 for every file).  Counted by what went out, as a work-area file is.
+        """
+        from TAP import datafiles
+        if body and not self._admit_download(client):
+            return self._refuse(f'Too many files being fetched through this portal at once (this service sends '
+                                f'{self._limit(client)} at a time).  Try again shortly.\n', 5)
+        sent = 0
+        try:
+            try:
+                got = datafiles.opened(key, byte_range) if body else None
+            except Exception as e:
+                sys.stderr.write(f'data file not read: {e!r}\n')
+                return self.send_error(503, 'The file store did not answer.  Try again shortly.')
+            ctype = mimetypes.guess_type(rel)[0] or 'application/octet-stream'
+            if body and got.get('ContentRange'):
+                self.send_response(206)
+                self.send_header('Content-Range', got['ContentRange'])
+            else:
+                self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(got['ContentLength'] if body else size))
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if body:
+                stream = got['Body']
+                try:
+                    while True:
+                        chunk = stream.read(1 << 20)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        sent += len(chunk)
+                except OSError:
+                    self.close_connection = True
+                finally:
+                    stream.close()
+        finally:
+            if body:
+                self._sent(client, sent)
+                log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=sent, note={'via': 'server'})
+            self._release()
 
     def _static(self, rel, body=True):
         root = os.path.realpath(self.workdir)
