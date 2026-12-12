@@ -112,6 +112,12 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     assert 'proxy_set_header X-Forwarded-Host' not in portal
     # Nothing else of the proxy passes a viewer's own Authorization on as a name:  only a shared client's is read.
     stack = read(FARGATE, 'stack.yaml')
-    assert '{Name: PROPS_sso__framework__name, Value: mod_auth_openidc}' in stack
+    assert '{Name: PROPS_sso__framework__adapter, Value: aiab.PortalUserAdapter}' in stack
+    assert '{Name: PROPS_sso__req__auth__hosts, Value: localhost}' in stack
+    adapter = read(FARGATE, 'firefly-adapter', 'aiab', 'PortalUserAdapter.java')
+    assert 'package aiab;' in adapter and 'class PortalUserAdapter extends AuthOpenidcMod' in adapter
+    # An empty host in the list would send the name everywhere:  Firefly's check is "ends with".
+    assert 'filter(h -> !h.isEmpty())' in adapter
+    assert 'Dockerfile.firefly' in read(FARGATE, 'build-images.sh')
     assert '{Name: SHARED_USER_LIMIT, Value: !Ref FireflyUserLimit}' in stack
     assert '{Name: SHARED_USER_ASYNC_LIMIT, Value: !Ref FireflyUserAsyncLimit}' in stack

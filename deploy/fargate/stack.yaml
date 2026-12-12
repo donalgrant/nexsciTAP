@@ -859,11 +859,15 @@ Resources:
             # Lists the TAP service and the image search in Firefly's own
             # menus, by the name Firefly's server can reach them under.
             # (SIAv2.additional.services:  Firefly's SiaUtil.js, 2026.4.1.)
-            # Firefly passes on to the services it calls, as a bearer
+            # Firefly passes on to the services beside it, as a bearer
             # credential, what the proxy writes in X-Forwarded-User (the
             # viewer's address:  nginx.conf.template), so that each of its
             # users has limits of their own (TAP/forkserver.py, _user).
-            - {Name: PROPS_sso__framework__name, Value: mod_auth_openidc}
+            # The adapter is ours (firefly-adapter/, in the image tagged
+            # <version>-aiab);  with Firefly's untouched image the class is
+            # not found, Firefly logs that, and nothing is passed on.
+            - {Name: PROPS_sso__framework__adapter, Value: aiab.PortalUserAdapter}
+            - {Name: PROPS_sso__req__auth__hosts, Value: localhost}
             - Name: PROPS_FIREFLY_OPTIONS
               Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]}},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}}}'
           LogConfiguration:

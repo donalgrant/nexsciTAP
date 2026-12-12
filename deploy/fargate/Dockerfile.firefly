@@ -1,0 +1,20 @@
+# Firefly as released, with one class added:  an adapter that tells the
+# services beside Firefly who its user is (firefly-adapter/).  Nothing of
+# Firefly's own is changed.
+# Build context: this directory.  FIREFLY_SOURCE is the public image.
+ARG FIREFLY_SOURCE
+FROM ${FIREFLY_SOURCE} AS firefly
+
+# The released image has no compiler.  The class is compiled against the
+# release's own libraries and put, as a JAR, among them.
+FROM public.ecr.aws/docker/library/eclipse-temurin:21-jdk AS adapter
+COPY --from=firefly /usr/local/tomcat/webapps-ref/firefly.war /build/firefly.war
+COPY firefly-adapter /build/src
+RUN cd /build && mkdir war classes \
+ && (cd war && jar xf ../firefly.war WEB-INF/lib) \
+ && javac --release 21 -cp 'war/WEB-INF/lib/*' -d classes src/aiab/PortalUserAdapter.java \
+ && mkdir -p add/WEB-INF/lib && jar cf add/WEB-INF/lib/aiab-adapter.jar -C classes . \
+ && jar uf firefly.war -C add WEB-INF/lib/aiab-adapter.jar
+
+FROM firefly
+COPY --from=adapter /build/firefly.war /usr/local/tomcat/webapps-ref/firefly.war

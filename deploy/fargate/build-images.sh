@@ -38,7 +38,7 @@ for image in "$TAP:$COMMIT" "$TAP:live" "$PROXY:$COMMIT" "$PROXY:live"; do
     docker push --quiet "$image"
 done
 
-# Firefly is served unmodified; keep a copy of the requested version in ECR
+# Firefly as released; keep a copy of the requested version in ECR
 # so that starting a task does not depend on Docker Hub.
 FIREFLY_TAG="${FIREFLY_SOURCE##*:}"
 if aws ecr describe-images --repository-name "$IMAGE_PREFIX-firefly" \
@@ -49,6 +49,16 @@ else
     docker tag "$FIREFLY_SOURCE" "$FIREFLY:$FIREFLY_TAG"
     docker push --quiet "$FIREFLY:$FIREFLY_TAG"
 fi
+
+# The same release with one class added, an adapter that tells the services
+# beside Firefly who its user is (Dockerfile.firefly).  The task definition
+# names whichever of the two the stack's FireflyImage says:  <version> is
+# Firefly untouched, <version>-aiab has the adapter.
+docker build --quiet --build-arg "FIREFLY_SOURCE=$FIREFLY_SOURCE" \
+    -t "$FIREFLY:$FIREFLY_TAG-aiab" -t "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT" \
+    -f nexsciTAP/deploy/fargate/Dockerfile.firefly nexsciTAP/deploy/fargate
+docker push --quiet "$FIREFLY:$FIREFLY_TAG-aiab"
+docker push --quiet "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT"
 
 if [ -n "${ECS_CLUSTER:-}" ] && [ -n "${ECS_SERVICE:-}" ]; then
     echo "Restarting $ECS_SERVICE on the new images"
