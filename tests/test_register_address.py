@@ -34,9 +34,10 @@ class Store:
 
 
 def test_the_address_is_written_with_the_time_and_long_unwritten_ones_go():
-    s = Store({'44-1-1-1': '1000', '44-2-2-2': str(10_000 - 100), 'junk': 'x'})
+    s = Store({'44-1-1-1': '1000', '44-2-2-2': str(10_000 - 100), '44-9-9-9': 'x', 'junk': 'x'})
     gone = ra.write(s, 'arn', '44.3.3.3', now=10_000)
-    assert s.items == {'44-2-2-2': '9900', '44-3-3-3': '10000'} and sorted(gone) == ['44-1-1-1', 'junk']
+    # Only addresses are its to remove:  the store holds other things (access tokens).
+    assert s.items == {'44-2-2-2': '9900', '44-3-3-3': '10000', 'junk': 'x'} and sorted(gone) == ['44-1-1-1', '44-9-9-9']
 
 
 def test_another_task_writing_first_is_tried_again():

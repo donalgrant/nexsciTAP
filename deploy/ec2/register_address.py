@@ -14,6 +14,7 @@ fifteen minutes old (deploy/fargate/stack.yaml, AccessFunction).
 
 A failure is said on standard error and tried again;  it never stops the service.
 """
+import re
 import sys
 import time
 import urllib.request
@@ -39,8 +40,9 @@ def write(kvs, arn, ip, now=None):
     now = int(now or time.time())
     for _ in range(5):
         etag = kvs.describe_key_value_store(KvsARN=arn)['ETag']
+        # (The store also holds access tokens, under "t-";  only addresses are this script's.)
         stale = [i['Key'] for i in kvs.list_keys(KvsARN=arn).get('Items', [])
-                 if i['Key'] != key_of(ip) and not (i['Value'].isdigit() and now - int(i['Value']) < STALE)]
+                 if re.fullmatch(r'\d+(-\d+){3}', i['Key']) and i['Key'] != key_of(ip) and not (i['Value'].isdigit() and now - int(i['Value']) < STALE)]
         try:
             kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': key_of(ip), 'Value': str(now)}],
                             Deletes=[{'Key': k} for k in stale])

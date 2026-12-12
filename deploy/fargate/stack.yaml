@@ -618,12 +618,57 @@ Resources:
       Name: !Sub ${AWS::StackName}-access
       AutoPublish: true
       FunctionConfig:
-        Comment: Admit only the allowed IPv4 address ranges
+        Comment: Admit only the allowed IPv4 address ranges, and say who holds a token
         Runtime: cloudfront-js-2.0
         KeyValueStoreAssociations:
           - KeyValueStoreARN: !GetAtt TaskAddresses.Arn
       FunctionCode: !Sub |
         import cf from 'cloudfront';
+        import crypto from 'crypto';
+        // The credential a request carries:  null for none, '' for one that cannot be read.
+        // A personal access token as a bearer, or as the password of HTTP Basic with any
+        // user name (which is what TOPCAT can send).
+        function tokenOf(request) {
+            var a = request.headers.authorization ? request.headers.authorization.value : null;
+            if (a === null) { return null; }
+            if (/^Bearer /i.test(a)) { return a.substring(7).trim(); }
+            if (/^Basic /i.test(a)) {
+                try {
+                    var pair = Buffer.from(a.substring(6).trim(), 'base64').toString('utf8');
+                    var i = pair.indexOf(':');
+                    return i < 0 ? '' : pair.substring(i + 1);
+                } catch (e) { return ''; }
+            }
+            return '';
+        }
+        // A request from an allowed address:  as it is if it carries no credential;
+        // with the token's owner and groups named, and the token taken off, if its
+        // token is good;  refused if it is not, since a token that is not good is
+        // not "no token".  The store holds a token's SHA-256 under "t-", never the
+        // token (tools/access_token.py).  The two documents a client reads before
+        // it knows anything are answered regardless.
+        async function known(request) {
+            var token = tokenOf(request);
+            if (token === null) { return request; }
+            delete request.headers.authorization;
+            if (token.length >= 30 && token.length <= 200 && /^aiab_[A-Za-z0-9_-]+$/.test(token)) {
+                try {
+                    var hash = crypto.createHash('sha256').update(token).digest('hex');
+                    var text = await cf.kvs().get('t-' + hash);     // (CloudFront allows no await inside a call's arguments)
+                    var held = JSON.parse(text);
+                    if (held.until > Date.now() / 1000 && /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(held.user)) {
+                        request.headers['x-user'] = { value: held.user };
+                        request.headers['x-groups'] = { value: (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '') };
+                        return request;
+                    }
+                } catch (e) { }
+            }
+            if (/\/(capabilities|availability)$/.test(request.uri)) { return request; }
+            return { statusCode: 401, statusDescription: 'Unauthorized',
+                     headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
+                                'content-type': { value: 'text/plain' } },
+                     body: 'That access token is not known to this service, or has expired or been revoked.\n' };
+        }
         function toInt(ip) {
             var p = ip.split('.');
             if (p.length !== 4) { return null; }
@@ -641,6 +686,10 @@ Resources:
             var panel = '${PanelSecret}';
             var sent = event.request.headers['x-panel-secret'];
             delete event.request.headers['x-panel-secret'];
+            // Who a request is for is said here and nowhere else.
+            delete event.request.headers['x-user'];
+            delete event.request.headers['x-groups'];
+            delete event.request.headers['x-viewer-ip'];
             if (panel !== '' && sent && sent.value === panel) {
                 event.request.headers['x-viewer-ip'] = { value: 'panel' };
                 return event.request;
@@ -652,7 +701,7 @@ Resources:
                         // Tell the service who is asking, for its per-client
                         // limits.  Set here, so a client cannot choose it.
                         event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
-                        return event.request;
+                        return await known(event.request);
                     }
                 }
                 // The service's own tasks, fetching a file of an image collection for
@@ -814,6 +863,8 @@ Resources:
             # them together, set below the overall ones so that Firefly
             # cannot take every place.
             - {Name: CLIENT_HEADER, Value: X-Viewer-IP}
+            # ...and, for a request with a good access token, whose it is.
+            - {Name: USER_HEADER, Value: X-User}
             - {Name: TAP_PROCESS_MEMORY, Value: !Ref ProcessMemory}
             - {Name: SHARED_CLIENTS, Value: '127.0.0.1'}
             - {Name: SHARED_CLIENT_LIMIT, Value: !Ref FireflyLimit}

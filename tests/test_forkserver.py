@@ -327,6 +327,28 @@ def test_client_limit(fair_server):
     assert r.status_code == 200
 
 
+@pytest.fixture(scope="module")
+def owner_server(fixture_root: Path):
+    proc, base, workdir = _serve(fixture_root, "owner", "CLIENT_LIMIT=2\nCLIENT_HEADER=X-Client\nUSER_HEADER=X-Owner\n"
+                                 "SHARED_CLIENTS=firefly\nSHARED_CLIENT_LIMIT=4")
+    try:
+        yield base, workdir
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def _stalled_request_as(base: str, headers: dict):
+    """A request that has arrived but not finished, with these headers."""
+    import socket
+    host, port = base.replace("http://", "").split(":")
+    s = socket.create_connection((host, int(port)))
+    said = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    s.sendall(f"POST /TAP/sync HTTP/1.1\r\nHost: {host}\r\n{said}"
+              "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 50\r\n\r\n".encode())
+    return s
+
+
 # ---- one of a portal's users cannot take every place the portal has -----
 
 @pytest.fixture(scope="module")
@@ -377,6 +399,28 @@ def test_a_portal_user_has_a_share_of_the_portal(portal_server):
             break
         time.sleep(0.1)
     assert r.status_code == 200
+
+
+def test_a_request_with_a_token_is_its_owners(owner_server):
+    """The door names a token's owner;  the owner is the client, whatever address the request came from."""
+    base, workdir = owner_server
+    ask = {"query": "select l0filename from data_l0", "format": "ipac"}
+    alice = lambda ip: {"X-Client": ip, "X-Owner": "alice@example.edu"}
+    held = [_stalled_request_as(base, alice("10.1.1.1")), _stalled_request_as(base, alice("10.2.2.2"))]
+    try:
+        time.sleep(0.5)
+        # Two in progress from two addresses are both hers:  the third is refused, from a third address.
+        r = requests.post(base + "/TAP/sync", data=ask, headers=alice("10.3.3.3"))
+        assert r.status_code == 429 and "alice@example.edu" in r.text
+        # The addresses themselves, with no owner named, are other clients.
+        assert requests.post(base + "/TAP/sync", data=ask, headers={"X-Client": "10.1.1.1"}).status_code == 200
+        # What is not an account is not believed:  the request is its address's.
+        for said in ("health", "127.0.0.1", "firefly", "a@b c", "../x@y", "x" * 80 + "@y"):
+            r = requests.post(base + "/TAP/sync", data=ask, headers={"X-Client": "10.4.4.4", "X-Owner": said})
+            assert r.status_code == 200, said
+    finally:
+        for s in held:
+            s.close()
 
 
 def test_a_portal_user_is_named_safely(portal_server):

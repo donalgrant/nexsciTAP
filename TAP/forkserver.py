@@ -162,6 +162,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     timeout = 900
 
     client_header = ''
+    user_header = ''
     client_limit = 0
     unlimited_clients = ()
     shared_clients = ()
@@ -185,7 +186,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # (Not '..' or the like:  the name becomes a directory's.)
         named = re.sub(r'[^0-9A-Za-z.:_-]', '', named.split(',')[-1])[:64].strip('.')
         client = named or self.client_address[0]
-        global _FOR
+        global _FOR, _FROM
+        # A request with a good access token is its owner's, whatever address
+        # it came from:  the door names the owner (the proxy's word, as the
+        # address is).  An owner is an account, written like an email address,
+        # so it is never an address or one of the names with rules of their own.
+        said = self.headers.get(self.user_header, '') if self.user_header else ''
+        owner = re.sub(r'[^0-9A-Za-z.@_+-]', '', said)[:64].strip('.')
+        if '@' in owner and owner == said.strip() and client not in self.shared_clients:
+            _FROM, client = client, owner
         _FOR = self._user(client)       # for the record of the request (log_query)
         return client
 
@@ -207,7 +216,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if said[:7].lower() != 'bearer ':
             return ''
         # (As for a client:  the name becomes a directory's.)
-        user = re.sub(r'[^0-9A-Za-z.:_-]', '', said[7:].strip())[:64].strip('.')
+        user = re.sub(r'[^0-9A-Za-z.:@_+-]', '', said[7:].strip())[:64].strip('.')
         if user in self.shared_clients or user in self.unlimited_clients or user in self.total_exempt:
             return ''                   # a user is never one of the names that have rules of their own
         return user
@@ -1372,6 +1381,7 @@ QUERY_TEXT_LIMIT = 4000
 
 
 _FOR = ''        # which of a portal's users this process's request is for
+_FROM = ''       # the address of a request whose client is an account
 
 
 def log_query(method, path_info, client, started, status, tap, is_job, asked='', sent=None, note=None):
@@ -1403,6 +1413,9 @@ def log_query(method, path_info, client, started, status, tap, is_job, asked='',
     # Which of a portal's users it was for (Handler._user).
     if _FOR or os.environ.get('TAP_USER'):
         rec['for'] = _FOR or os.environ['TAP_USER']
+    # The address a signed-in client's request came from (the client is then the account).
+    if _FROM:
+        rec['addr'] = _FROM
 
     if sent is not None:
         rec['bytes'] = int(sent)
@@ -1581,6 +1594,7 @@ def main():
     Handler.own_hosts = tuple(sorted({urlsplit(n if '://' in n else '//' + n).hostname or '' for n in names} - {''}))
 
     Handler.client_header = str(web.get('CLIENT_HEADER', '')).strip()
+    Handler.user_header = str(web.get('USER_HEADER', '')).strip()
     Handler.client_limit = int(str(web.get('CLIENT_LIMIT', '') or 0).strip() or 0)
     unlimited = web.get('UNLIMITED_CLIENTS', '')
     if isinstance(unlimited, str):

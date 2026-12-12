@@ -107,7 +107,9 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     """Firefly passes the name on to TAP, which takes it on trust:  the proxy must write it, always."""
     conf = read(FARGATE, 'nginx.conf.template')
     portal = conf[conf.index('location /firefly {'):conf.index('location /TAP {')]
-    assert 'proxy_set_header X-Forwarded-User $http_x_viewer_ip;' in portal
+    assert 'proxy_set_header X-Forwarded-User $portal_user;' in portal
+    # The account where the door named one, and otherwise the viewer's address.
+    assert re.search(r"map \$http_x_user \$portal_user \{\s+''\s+\$http_x_viewer_ip;\s+default \$http_x_user;", conf)
     # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name.
     assert 'proxy_set_header X-Forwarded-Host' not in portal
     # Nothing else of the proxy passes a viewer's own Authorization on as a name:  only a shared client's is read.
