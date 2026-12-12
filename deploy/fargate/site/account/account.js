@@ -84,20 +84,20 @@
   function tokensTable(list) {
     if (!list.length) return '<p>You have no access tokens.</p>';
     return `<table><thead><tr><th>Name</th><th>Made</th><th>Good until</th><th>Its hash begins</th><th></th></tr></thead><tbody>${
-      list.map((t) => `<tr><td${t.expired ? ' class="gone"' : ''}>${esc(t.name)}</td><td>${day(t.made)}</td>
-        <td${t.expired ? ' class="gone"' : ''}>${t.expired ? 'expired ' : ''}${day(t.until)}</td><td><code>${esc(t.id)}</code></td>
+      list.map((t) => `<tr><td${t.expired ? ' class="gone"' : ''}>${esc(t.name)}</td><td class="when">${day(t.made)}</td>
+        <td class="when${t.expired ? ' gone' : ''}">${t.expired ? 'expired ' : ''}${day(t.until)}</td><td><code>${esc(t.id)}</code></td>
         <td><button class="act" data-revoke="${esc(t.id)}">Revoke</button></td></tr>`).join('')}</tbody></table>`;
   }
 
   function fresh(tok) {
     return `<div class="fresh"><p><b>Your new token.</b>  Copy it now:  it is shown this once, and the service keeps only its hash.</p>
       <div class="addr"><code class="tok" id="tok">${esc(tok)}</code><button class="copy" type="button" id="copytok">Copy</button></div>
-      <p>From Python (pyvo):</p>
+      <p>From Python (pyvo), with <code>TOKEN</code> the token:</p>
 <pre>import pyvo, requests
 session = requests.Session()
 session.headers['Authorization'] = 'Bearer ' + TOKEN
 tap = pyvo.dal.TAPService('${esc(location.origin)}/TAP', session=session)</pre>
-      <p>From curl:  <code>curl -H "Authorization: Bearer $TOKEN" ...</code>.  From TOPCAT:  its TAP window's Log In, any user name, the token as the password.</p></div>`;
+      <p>From curl:  <code>curl -H "Authorization: Bearer $TOKEN"</code> and the rest of the request as usual.  From TOPCAT:  its TAP window's Log In, any user name, the token as the password.</p></div>`;
   }
 
   async function show(state, made) {
