@@ -108,7 +108,8 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     conf = read(FARGATE, 'nginx.conf.template')
     portal = conf[conf.index('location /firefly {'):conf.index('location /TAP {')]
     assert 'proxy_set_header X-Forwarded-User $http_x_viewer_ip;' in portal
-    assert 'proxy_set_header X-Forwarded-Host localhost;' in portal
+    # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name.
+    assert 'proxy_set_header X-Forwarded-Host' not in portal
     # Nothing else of the proxy passes a viewer's own Authorization on as a name:  only a shared client's is read.
     stack = read(FARGATE, 'stack.yaml')
     assert '{Name: PROPS_sso__framework__name, Value: mod_auth_openidc}' in stack
