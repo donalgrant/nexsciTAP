@@ -1423,10 +1423,20 @@ def rule_arn():
     return arn
 
 
+def rule_arns():
+    """
+    Every rule that passes CloudFront's requests on:  the plain-HTTP one, and the HTTPS
+    one when the service's stack has it (OriginDomainName, OriginCertificateArn).
+    Standby changes them together, whichever CloudFront is using.
+    """
+    tls = service_resources().get('TlsListenerRule')
+    return [rule_arn()] + ([tls] if tls else [])
+
+
 def is_paused():
     """Is the load balancer answering with the paused page instead of the service?"""
-    rule = aws('elbv2').describe_rules(RuleArns=[rule_arn()])['Rules'][0]
-    return any(a['Type'] == 'fixed-response' for a in rule['Actions'])
+    rules = aws('elbv2').describe_rules(RuleArns=rule_arns())['Rules']
+    return any(a['Type'] == 'fixed-response' for rule in rules for a in rule['Actions'])
 
 
 def set_paused(on, message=None):
@@ -1441,7 +1451,8 @@ def set_paused(on, message=None):
             'StatusCode': '503', 'ContentType': 'text/html', 'MessageBody': paused_page(message)}}]
     else:
         actions = [{'Type': 'forward', 'TargetGroupArn': service_resources()['TargetGroup']}]
-    aws('elbv2').modify_rule(RuleArn=rule_arn(), Actions=actions)
+    for arn in rule_arns():
+        aws('elbv2').modify_rule(RuleArn=arn, Actions=actions)
 
 
 def healthy_tasks():

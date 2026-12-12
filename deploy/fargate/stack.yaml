@@ -67,6 +67,29 @@ Parameters:
     Description: >-
       A certificate for DomainName from AWS Certificate Manager, issued in
       us-east-1 (the only region CloudFront reads).  Needed with DomainName.
+  OriginDomainName:
+    Type: String
+    Default: ''
+    Description: >-
+      The load balancer's own name, e.g. aiab-origin.ipac.caltech.edu, a CNAME
+      to its Amazon name.  With OriginCertificateArn, CloudFront reaches the
+      load balancer over HTTPS under this name (item J of the review of 23
+      November;  a condition of AUTH-DESIGN.md's phase 4).  Empty:  plain HTTP,
+      as before.
+  OriginCertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      A certificate for OriginDomainName, issued in this stack's region, for
+      the load balancer's HTTPS listener.
+  PublicOriginCertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional:  a certificate for DomainName, issued in this stack's region,
+      also put on the HTTPS listener.  CloudFront passes the viewer's host
+      name on, and checks the certificate it is shown against that name or
+      the origin's;  with both on the listener it finds a match either way.
   WebAclArn:
     Type: String
     Default: ''
@@ -328,6 +351,8 @@ Conditions:
   HaveAccessLog: !Not [!Equals [!Ref AccessLogBucket, '']]
   HaveDomain: !Not [!Equals [!Ref DomainName, '']]
   HaveWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
+  HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]
+  HavePublicOriginCert: !And [!Condition HaveOriginTls, !Not [!Equals [!Ref PublicOriginCertificateArn, '']]]
 
 Resources:
 
@@ -430,6 +455,17 @@ Resources:
       SecurityGroupIngress:
         # Who may use the service is decided at CloudFront (AccessFunction).
         - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourcePrefixListId: !Ref CloudFrontPrefixListId}
+
+  # HTTPS from CloudFront, in a group of its own:  a rule naming CloudFront's prefix
+  # list counts as the list's every entry, and two in one group would pass its quota.
+  LoadBalancerTlsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HaveOriginTls
+    Properties:
+      GroupDescription: Archive in a Box pilot - load balancer accepts HTTPS only from CloudFront
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourcePrefixListId: !Ref CloudFrontPrefixListId}
 
   TaskSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -540,7 +576,7 @@ Resources:
       Scheme: internet-facing
       Type: application
       Subnets: !Ref SubnetIds
-      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+      SecurityGroups: !If [HaveOriginTls, [!Ref LoadBalancerSecurityGroup, !Ref LoadBalancerTlsSecurityGroup], [!Ref LoadBalancerSecurityGroup]]
       LoadBalancerAttributes:
         # Long synchronous queries and Firefly's WebSocket.
         - {Key: idle_timeout.timeout_seconds, Value: '900'}
@@ -580,6 +616,43 @@ Resources:
     Type: AWS::ElasticLoadBalancingV2::ListenerRule
     Properties:
       ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Secret
+            Values: !If [HavePreviousSecret, [!Ref OriginSecret, !Ref OriginSecretPrevious], [!Ref OriginSecret]]
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # The same, over HTTPS (OriginDomainName, OriginCertificateArn), so that nothing
+  # between CloudFront and the service travels in the clear.  The panel's standby
+  # changes this rule with the one above.
+  TlsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HaveOriginTls
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref OriginCertificateArn}]
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
+
+  TlsListenerPublicCertificate:
+    Type: AWS::ElasticLoadBalancingV2::ListenerCertificate
+    Condition: HavePublicOriginCert
+    Properties:
+      ListenerArn: !Ref TlsListener
+      Certificates: [{CertificateArn: !Ref PublicOriginCertificateArn}]
+
+  TlsListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HaveOriginTls
+    Properties:
+      ListenerArn: !Ref TlsListener
       Priority: 1
       Conditions:
         - Field: http-header
@@ -801,10 +874,12 @@ Resources:
           - !Ref AWS::NoValue
         Origins:
           - Id: alb
-            DomainName: !GetAtt LoadBalancer.DNSName
+            DomainName: !If [HaveOriginTls, !Ref OriginDomainName, !GetAtt LoadBalancer.DNSName]
             CustomOriginConfig:
-              OriginProtocolPolicy: http-only
+              OriginProtocolPolicy: !If [HaveOriginTls, https-only, http-only]
+              OriginSSLProtocols: [TLSv1.2]
               HTTPPort: 80
+              HTTPSPort: 443
               # The longest CloudFront waits for the service to start
               # answering.  A synchronous query that runs longer is cut off;
               # async jobs are not affected.
@@ -1131,3 +1206,6 @@ Outputs:
     Value: !GetAtt Distribution.DomainName
   LogGroup:
     Value: !Ref LogGroup
+  OriginName:
+    Description: What the DNS entry for OriginDomainName points to (a CNAME).
+    Value: !GetAtt LoadBalancer.DNSName

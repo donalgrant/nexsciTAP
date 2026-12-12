@@ -168,3 +168,17 @@ def test_the_proxy_believes_only_an_address_or_the_panel_as_the_viewer():
         assert viewer('172.31.1.2', said) == 'unverified', said
     # Every route to the TAP server sends what the map made of it.
     assert conf.count('proxy_pass http://127.0.0.1:8081;') == conf.count('proxy_pass http://127.0.0.1:8081;\n        proxy_set_header X-Viewer-IP $viewer_ip;')
+
+
+def test_https_to_the_load_balancer_is_off_until_both_settings_are_given():
+    """Item J:  the HTTPS listener and origin exist only with a name and a certificate;  without, the stack is as it was."""
+    stack = read(FARGATE, 'stack.yaml')
+    assert "HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]" in stack
+    for name in ('LoadBalancerTlsSecurityGroup:', 'TlsListener:', 'TlsListenerRule:'):
+        i = stack.index('  ' + name)
+        assert 'Condition: HaveOriginTls' in stack[i:i + 200], name
+    assert 'OriginProtocolPolicy: !If [HaveOriginTls, https-only, http-only]' in stack
+    assert 'DomainName: !If [HaveOriginTls, !Ref OriginDomainName, !GetAtt LoadBalancer.DNSName]' in stack
+    # The HTTPS rule demands the same secret header as the plain one.
+    tls = stack[stack.index('  TlsListenerRule:'):stack.index('  # The control panel (deploy/panel) puts')]
+    assert 'HttpHeaderName: X-Origin-Secret' in tls and 'forward' in tls
