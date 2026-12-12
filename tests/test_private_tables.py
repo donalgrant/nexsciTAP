@@ -161,3 +161,33 @@ def test_the_groups_are_plain_names_whatever_the_environment_says(tmp_path):
     conn = duckdb.connect()
     duckdbsupport.see_groups(conn, {'TAP_GROUPS': "hops_team,x'; DROP TABLE y; --,cosmos", 'TAP_SEE_ALL': 'yes'})
     assert conn.execute("SELECT getvariable('aiab_groups'), getvariable('aiab_all')").fetchone() == (['cosmos', 'hops_team'], False)
+
+
+def _images(base, name, n, label=None):
+    folder = base / name
+    folder.mkdir()
+    duckdb.connect().execute(
+        f"COPY (SELECT range AS id, 10.0 AS ra, 20.0 AS dec, range::BIGINT AS hpx29, '{name}-' || range AS obs_publisher_did, "
+        f"'{name}' AS obs_collection, 'o' || range AS obs_id, 'image' AS dataproduct_type, 2 AS calib_level, "
+        f"'https://example.edu/' || range || '.fits' AS access_url, 'image/fits' AS access_format, 10.0 AS s_ra, 20.0 AS s_dec, "
+        f"0.1 AS s_fov, 'POLYGON ICRS 9.9 19.9 10.1 19.9 10.1 20.1 9.9 20.1' AS s_region FROM range({n})) "
+        f"TO '{folder}/p.parquet' (FORMAT parquet)")
+    if label is not None:
+        (folder / '_access.json').write_text(json.dumps(label))
+
+
+def test_a_private_image_collection_leaves_obscore_and_its_description(tmp_path, monkeypatch):
+    base = tmp_path / 'catalogs'
+    base.mkdir()
+    _images(base, 'open_images', 4)
+    _images(base, 'secret_images', 3, {'groups': ['hops_team']})
+    db = tmp_path / 'catalog.duckdb'
+    _build(base, db)
+    for groups, rows in ((None, 4), (['cosmos'], 4), (['hops_team'], 7)):
+        conn = _as(db, monkeypatch, groups)
+        cur = conn.cursor()
+        cur.execute('SELECT count(*), count(DISTINCT obs_collection) FROM ivoa.obscore')
+        assert cur.fetchone()[0] == rows
+        cur.execute("SELECT description FROM tap_schema.tables WHERE table_name = 'ivoa.obscore'")
+        about = cur.fetchone()[0]
+        assert 'open_images' in about and 'secret_images' not in about

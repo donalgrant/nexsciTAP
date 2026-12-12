@@ -786,7 +786,16 @@ function stagedCard(r) {
 function wireDatasets(d) {
   const each = (sel, fn) => document.querySelectorAll(sel).forEach((b) => { b.onclick = (e) => { e.preventDefault(); fn(b.dataset); }; });
   const move = (action, folder, more, done) => act(Object.assign({action, folder}, more || {}), () => done);
-  each('[data-publish]', (x) => { if (confirm(x.replaces ? `Publish ${x.publish}?\n\nIt replaces the served table of that name.  The files it replaces are kept as an earlier version.` : `Publish ${x.publish}?  The service will list it within five minutes.`)) move('publish', x.publish, null, 'Publishing ' + x.publish + '.'); });
+  each('[data-publish]', (x) => {
+    if (x.replaces) {
+      if (confirm(`Publish ${x.publish}?\n\nIt replaces the served table of that name, and keeps who may see it.  The files it replaces are kept as an earlier version.`)) move('publish', x.publish, null, 'Publishing ' + x.publish + '.');
+      return;
+    }
+    // A new table:  who may see it is said now, so that a private one is never public, even for minutes.
+    const groups = prompt(`Publish ${x.publish}?  The service will list it within five minutes.\n\nWho may see it?  Leave this empty for everyone, or give the groups it is open to, separated by spaces (put people in groups on the People tab).  To everyone else a private table does not exist.`, '');
+    if (groups === null) return;
+    move('publish', x.publish, {access: groups.trim()}, 'Publishing ' + x.publish + (groups.trim() ? ', open to ' + groups.trim() + ' only.' : '.'));
+  });
   each('[data-discard]', (x) => { if (confirm(`Discard the staged ${x.discard}?  Its converted files are deleted, and so are image files its ingest copied into the bucket;  nothing served changes.`)) move('discard', x.discard, null, 'Discarding.'); });
   each('[data-hide]', (x) => { if (confirm(`Hide ${x.hide}?\n\nThe service stops listing it within five minutes.  Its files are kept and it can be served again.`)) move('hide', x.hide, null, 'Hiding ' + x.hide + '.'); });
   each('[data-unhide]', (x) => move('unhide', x.unhide, null, 'Serving ' + x.unhide + ' again.'));
