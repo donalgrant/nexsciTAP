@@ -54,7 +54,8 @@ fi
 # beside Firefly who its user is (Dockerfile.firefly).  The task definition
 # names whichever of the two the stack's FireflyImage says:  <version> is
 # Firefly untouched, <version>-aiab has the adapter.
-docker build --quiet --build-arg "FIREFLY_SOURCE=$FIREFLY_SOURCE" \
+# (Built on the copy in ECR, so that a build does not depend on Docker Hub.)
+docker build --quiet --build-arg "FIREFLY_SOURCE=$FIREFLY:$FIREFLY_TAG" \
     -t "$FIREFLY:$FIREFLY_TAG-aiab" -t "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT" \
     -f nexsciTAP/deploy/fargate/Dockerfile.firefly nexsciTAP/deploy/fargate
 docker push --quiet "$FIREFLY:$FIREFLY_TAG-aiab"
