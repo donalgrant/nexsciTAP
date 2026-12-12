@@ -533,7 +533,9 @@ Resources:
                 Condition:
                   StringEquals: {'aws:ResourceTag/aws:cloudformation:stack-name': !Ref ServiceStack}
               - Effect: Allow
-                Action: [elasticloadbalancing:DescribeRules, elasticloadbalancing:DescribeTargetHealth]
+                # DescribeLoadBalancers:  a limit's change makes CloudFormation read the load
+                # balancer's name for the service stack's OriginName output (12 December 2026).
+                Action: [elasticloadbalancing:DescribeRules, elasticloadbalancing:DescribeTargetHealth, elasticloadbalancing:DescribeLoadBalancers]
                 Resource: '*'
               - Sid: Rebuild
                 Effect: Allow
