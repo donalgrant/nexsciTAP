@@ -214,7 +214,7 @@ def _target(url):
     try:
         if os.environ.get('FETCH_PRIVATE_FOR_TESTS') == '1':     # the tests' archive is on this machine;  never set in a deployment
             import socket
-            address = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
+            address = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]   # the tests' archive listens on 127.0.0.1;  localhost may be ::1 first
         else:
             address = tapupload._public_addresses(host, port)[0]
     except OSError:
