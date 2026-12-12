@@ -193,8 +193,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # so it is never an address or one of the names with rules of their own.
         said = self.headers.get(self.user_header, '') if self.user_header else ''
         owner = re.sub(r'[^0-9A-Za-z.@_+-]', '', said)[:64].strip('.')
+        # Which private tables this request may see (TAP/duckdbsupport.py reads these):  the
+        # groups the door named with the owner, and from nowhere else;  everything for the
+        # control panel's own questions, unless it asks as nobody (its canary's check that a
+        # private table is hidden).  The door removes all three headers from what a client sends.
+        os.environ.pop('TAP_GROUPS', None)
+        os.environ.pop('TAP_SEE_ALL', None)
         if '@' in owner and owner == said.strip() and client not in self.shared_clients:
             _FROM, client = client, owner
+            groups = re.findall(r'[A-Za-z0-9_-]{1,40}', self.headers.get('X-Groups', '') or '')
+            os.environ['TAP_GROUPS'] = ','.join(sorted(set(groups))[:20])
+        elif client == 'panel' and not self.headers.get('X-Panel-Anonymous'):
+            os.environ['TAP_SEE_ALL'] = '1'
         _FOR = self._user(client)       # for the record of the request (log_query)
         return client
 
@@ -1103,6 +1113,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         root = os.path.realpath(self.workdir)
         full = os.path.realpath(os.path.join(root, rel))
         name = os.path.basename(full)
+
+        # A signed-in person's job's files are theirs alone (TAP/jobworker.py, yours).
+        inside = full[len(root):].lstrip(os.sep).split(os.sep)
+        if len(inside) >= 3 and inside[0] == 'TAP' and inside[1].startswith('tap_'):
+            from TAP import jobworker
+            if not jobworker.yours(os.path.join(root, 'TAP', inside[1]), self._client()):
+                return self.send_error(404)
 
         hidden = any(part.startswith('.') for part in full[len(root):].split(os.sep))
 

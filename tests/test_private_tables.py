@@ -1,0 +1,163 @@
+"""Private tables (AUTH-DESIGN.md, phase 2):  a label in a table's folder, a view that returns rows only to its groups, listings per connection."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from TAP import duckdbsupport
+from TAP.tablevalidator import TableValidationError, TableValidator
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOL = ROOT / 'tools' / 'make_duckdb_catalog.py'
+
+
+def _folder(base, name, n, label=None):
+    folder = base / name
+    folder.mkdir()
+    duckdb.connect().execute(f"COPY (SELECT range AS id, (range % 360)::DOUBLE AS ra, ((range % 170) - 85)::DOUBLE AS dec, "
+                             f"range::BIGINT AS hpx29 FROM range({n})) TO '{folder}/p.parquet' (FORMAT parquet)")
+    if label is not None:
+        (folder / '_access.json').write_text(label if isinstance(label, str) else json.dumps(label))
+
+
+def _build(base, db):
+    subprocess.run([sys.executable, str(TOOL), '--db', str(db), '--discover', str(base), '--require-column', 'hpx29',
+                    '--no-index-check'], check=True, capture_output=True, cwd=str(ROOT / 'tools'))
+
+
+@pytest.fixture
+def catalog(tmp_path):
+    base = tmp_path / 'catalogs'
+    base.mkdir()
+    _folder(base, 'open_cat', 50)
+    _folder(base, 'hops_private', 30, {'groups': ['hops_team']})
+    _folder(base, 'nobody_cat', 20, {'groups': []})
+    _folder(base, 'broken_label', 10, 'not json')
+    db = tmp_path / 'catalog.duckdb'
+    _build(base, db)
+    return base, db
+
+
+_open = []
+
+
+def _as(db, monkeypatch, groups=None, see_all=False):
+    # The service opens the catalog once in each request's process;  here, one at a time too.
+    while _open:
+        try:
+            _open.pop().close()
+        except Exception:
+            pass
+    monkeypatch.delenv('TAP_GROUPS', raising=False)
+    monkeypatch.delenv('TAP_SEE_ALL', raising=False)
+    if groups is not None:
+        monkeypatch.setenv('TAP_GROUPS', ','.join(groups))
+    if see_all:
+        monkeypatch.setenv('TAP_SEE_ALL', '1')
+    conn = duckdbsupport.connect({'db': str(db), 'allowed_directories': [str(db.parent / 'catalogs')]})
+    _open.append(conn)
+    return conn
+
+
+def _count(conn, table):
+    cur = conn.cursor()
+    cur.execute(f'SELECT count(*) FROM {table}')
+    return cur.fetchone()[0]
+
+
+def _listed(conn):
+    cur = conn.cursor()
+    cur.execute("SELECT table_name FROM tap_schema.tables WHERE schema_name = 'main' ORDER BY 1")
+    return [r[0] for r in cur.fetchall()]
+
+
+def _columns_of(conn, table):
+    cur = conn.cursor()
+    cur.execute('SELECT count(*) FROM tap_schema.columns WHERE table_name = ?', [table])
+    return cur.fetchone()[0]
+
+
+def test_a_private_table_is_nothing_to_those_outside_its_groups(catalog, monkeypatch):
+    _, db = catalog
+    for groups in (None, [], ['cosmos']):
+        conn = _as(db, monkeypatch, groups)
+        assert _listed(conn) == ['open_cat'] and _columns_of(conn, 'hops_private') == 0
+        assert _count(conn, 'hops_private') == 0 and _count(conn, 'open_cat') == 50
+        with pytest.raises(TableValidationError) as e:
+            TableValidator(conn, {'tap_schema': 'tap_schema'}).validate(['hops_private'])
+        # The same answer as for a table that does not exist.
+        with pytest.raises(TableValidationError) as e2:
+            TableValidator(conn, {'tap_schema': 'tap_schema'}).validate(['no_such_table'])
+        assert str(e.value).replace('hops_private', 'X') == str(e2.value).replace('no_such_table', 'X')
+        conn.close()
+
+
+def test_its_groups_see_it_whole(catalog, monkeypatch):
+    _, db = catalog
+    conn = _as(db, monkeypatch, ['cosmos', 'hops_team'])
+    assert _listed(conn) == ['hops_private', 'open_cat'] and _columns_of(conn, 'hops_private') > 0
+    assert _count(conn, 'hops_private') == 30
+    TableValidator(conn, {'tap_schema': 'tap_schema'}).validate(['hops_private'])
+    conn.close()
+
+
+def test_the_panel_sees_every_served_table_and_an_empty_label_opens_to_no_one_else(catalog, monkeypatch):
+    _, db = catalog
+    conn = _as(db, monkeypatch, see_all=True)
+    assert _listed(conn) == ['hops_private', 'nobody_cat', 'open_cat'] and _count(conn, 'nobody_cat') == 20
+    conn = _as(db, monkeypatch, ['hops_team'])
+    assert _count(conn, 'nobody_cat') == 0
+
+
+def test_a_label_that_cannot_be_read_keeps_the_table_out_entirely(catalog, monkeypatch):
+    _, db = catalog
+    conn = _as(db, monkeypatch, see_all=True)
+    assert 'broken_label' not in _listed(conn)
+    with pytest.raises(Exception):
+        _count(conn, 'broken_label')
+
+
+def test_no_query_reaches_the_unfiltered_listings_or_the_labels(catalog, monkeypatch):
+    _, db = catalog
+    conn = _as(db, monkeypatch, [])
+    v = TableValidator(conn, {'tap_schema': 'tap_schema'})
+    for name in ('aiab.tables', 'aiab.columns', 'aiab.access', 'tap_schema.tables_all', 'main.hops_private'):
+        with pytest.raises(TableValidationError):
+            v.validate([name])
+    for sql in ("SET VARIABLE aiab_groups = ['hops_team']", "set variable aiab_all = true"):
+        with pytest.raises(Exception):
+            TableValidator.validate_statement(sql)
+
+
+def test_a_change_of_label_makes_a_new_catalog(catalog, monkeypatch, tmp_path):
+    base, db = catalog
+    (base / 'hops_private' / '_access.json').write_text(json.dumps({'groups': ['cosmos']}))
+    subprocess.run([sys.executable, str(TOOL), '--db', str(db), '--discover', str(base), '--require-column', 'hpx29',
+                    '--no-index-check', '--if-changed'], check=True, capture_output=True, cwd=str(ROOT / 'tools'))
+    conn = _as(db, monkeypatch, ['cosmos'])
+    assert _count(conn, 'hops_private') == 30
+    conn = _as(db, monkeypatch, ['hops_team'])
+    assert _count(conn, 'hops_private') == 0
+
+
+def test_dropping_a_removed_table_keeps_the_others_private(catalog, monkeypatch):
+    base, db = catalog
+    import shutil
+    shutil.rmtree(base / 'open_cat')
+    subprocess.run([sys.executable, str(TOOL), '--db', str(db), '--discover', str(base), '--require-column', 'hpx29',
+                    '--drop-missing'], check=True, capture_output=True, cwd=str(ROOT / 'tools'))
+    conn = _as(db, monkeypatch, [])
+    assert _listed(conn) == [] and _count(conn, 'hops_private') == 0
+    conn = _as(db, monkeypatch, ['hops_team'])
+    assert _listed(conn) == ['hops_private'] and _count(conn, 'hops_private') == 30
+
+
+def test_the_groups_are_plain_names_whatever_the_environment_says(tmp_path):
+    conn = duckdb.connect()
+    duckdbsupport.see_groups(conn, {'TAP_GROUPS': "hops_team,x'; DROP TABLE y; --,cosmos", 'TAP_SEE_ALL': 'yes'})
+    assert conn.execute("SELECT getvariable('aiab_groups'), getvariable('aiab_all')").fetchone() == (['cosmos', 'hops_team'], False)

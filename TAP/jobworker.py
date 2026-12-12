@@ -136,6 +136,20 @@ def aborted(jobdir):
         return False
 
 
+OWNER = '.owner'        # the account a job belongs to;  no such file:  an anonymous job
+
+
+def yours(jobdir, client):
+    """May this client see the job in jobdir?  Anyone, unless a signed-in person started it."""
+    try:
+        with open(os.path.join(jobdir, OWNER)) as f:
+            return f.read().strip() == client
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def owner(jobdir):
     """
     (host, pid, seconds since last sign of life), or None if not recorded.

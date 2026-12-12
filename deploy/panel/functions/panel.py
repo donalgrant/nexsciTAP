@@ -223,13 +223,19 @@ def service(path, data=None, timeout=30):
         raise ServiceError(f'No answer from the service: {e}')
 
 
-def tap(query, timeout=50):
-    """Run a sync query on the service through the panel's door; rows as dicts, seconds taken."""
+def tap(query, timeout=50, anonymous=False):
+    """
+    Run a sync query on the service through the panel's door; rows as dicts, seconds taken.
+    The panel sees every table, private ones too;  anonymous, it asks as nobody in particular.
+    """
     if not SECRET:
         raise ServiceError('The panel has no way into the service yet (no panel secret set).')
 
     url = SERVICE_URL + '/TAP/sync?' + urllib.parse.urlencode({'QUERY': query, 'FORMAT': 'csv'})
-    req = urllib.request.Request(url, headers={'X-Panel-Secret': SECRET, 'User-Agent': 'aiab-panel'})
+    headers = {'X-Panel-Secret': SECRET, 'User-Agent': 'aiab-panel'}
+    if anonymous:
+        headers['X-Panel-Anonymous'] = '1'
+    req = urllib.request.Request(url, headers=headers)
     started = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1111,7 +1117,15 @@ def view_datasets(params):
             'staged': later['staged'].result(), 'ingests': later['ingests'].result(),
             'hidden': later['hidden'].result(),
             'incoming': later['incoming'].result(), 'uploadArea': f's3://{STATE_BUCKET}/{INCOMING}',
-            'versions': later['versions'].result(), 'moves': later['moves'].result()}
+            'versions': later['versions'].result(), 'moves': later['moves'].result(), 'access': _labels_or_none()}
+
+
+def _labels_or_none():
+    try:
+        return labels()
+    except Exception as e:
+        print(f'labels not read: {e!r}')
+        return None
 
 
 def view_cost(params):
@@ -1881,7 +1895,10 @@ def control(body, who):
     if action == 'ask':
         return ask_again(body.get('folder'), who)
     if action in ('publish', 'discard', 'hide', 'unhide', 'remove', 'restore'):
-        return start_move(action, body.get('folder'), who, confirm=body.get('confirm'), version=body.get('version'))
+        return start_move(action, body.get('folder'), who, confirm=body.get('confirm'), version=body.get('version'),
+                          access=body.get('access'))
+    if action == 'access':
+        return set_access(body.get('folder'), body.get('groups'), who)
     raise Refused(f'No control named {action!r}.')
 
 
@@ -2320,6 +2337,8 @@ def start_move(action, folder, who, **more):
 
     move = {'id': f'{int(time.time() * 1000)}', 'action': action, 'folder': folder, 'who': who,
             'started': time.time(), 'status': 'RUNNING', **{k: v for k, v in more.items() if k == 'version'}}
+    if action == 'publish' and more.get('access') is not None:
+        move['access'] = label_asked(more['access'])     # [] or [groups]:  [] is public
     if action == 'publish':
         move['expect'] = {'rows': report.get('rows'), 'cone': report.get('checkCone')}
         if check_file_of(with_images(folder, report)):
@@ -2349,12 +2368,12 @@ def start_move(action, folder, who, **more):
 
 
 def copy_folder(src, dst, src_bucket=None):
-    """Copy the Parquet files directly under src to dst; returns their names."""
+    """Copy the Parquet files directly under src to dst, and its access label; returns their names."""
     s3 = boto3.client('s3')
     names = []
     for o in keys_under(src, src_bucket):
         name = o['Key'][len(src):]
-        if '/' in name or not name.endswith('.parquet'):
+        if '/' in name or not (name.endswith('.parquet') or name == ACCESS_FILE):
             continue
         s3.copy({'Bucket': src_bucket or CATALOG_BUCKET, 'Key': o['Key']}, CATALOG_BUCKET, dst + name)
         names.append(name)
@@ -2424,9 +2443,19 @@ def do_move(move):
                 detail['kept'] = f'versions/{folder}/{stamp()}/'
                 copy_folder(here, detail['kept'])
                 keep_checks(detail['kept'].split('/')[2], folder)
+            label = read_label(folder)          # (before the new files go in:  a publish keeps who may see the table)
             names = copy_folder(f'staging/{folder}/', here)
             if not names:
                 raise RuntimeError('Staging held no files.')
+            if 'access' in move:
+                label = move['access']          # asked for with the publish
+            elif ACCESS_FILE in names:
+                label = 'staged'
+            if label != 'staged':
+                write_label(folder, label)
+                if label is not None:
+                    names.append(ACCESS_FILE)
+                detail['access'] = 'public' if label is None else label
             empty_folder(here, keep=names)
             # The report of the checks goes with the table, to be read for as long as these files are served.
             save_state(f'checks/{folder}', {'ingest': slim(report) if report else None, 'compare': move.get('compare'),
@@ -2859,7 +2888,12 @@ def canary_checks():
     # And the image endpoints, on one image of each of the first few collections (image_canary).
     images = [{'name': f'images, {table}', 'images': table}
               for table, entry in sorted(held.items()) if usable(entry) and entry.get('fileCheck')][:IMAGE_TABLES_ASKED]
-    return out[:12] + files[:4] + images
+    try:
+        private = sorted(labels())
+    except Exception:
+        private = []
+    hidden = [{'name': 'private tables hidden', 'private': private}] if private else []
+    return out[:12] + files[:4] + images + hidden
 
 
 def run_canary():
@@ -2889,6 +2923,12 @@ def run_canary():
                         one['got'] = seen.get('size') or 0
                         if not seen['ok'] and seen.get('size') == c['expected']:
                             one['error'] = 'its first block is not the one the ingest read'
+                    result['checks'].append(one)
+                    result['ms'] += one['ms']
+                    result['ok'] = result['ok'] and one['ok']
+                    continue
+                if c.get('private'):
+                    one.update(hidden_check(c['private']))
                     result['checks'].append(one)
                     result['ms'] += one['ms']
                     result['ok'] = result['ok'] and one['ok']
@@ -3569,6 +3609,89 @@ def sweep_sessions():
     tokens_change(deletes=gone[:50])
     return len(gone[:50])
     raise Refused('Not something the People tab does.')
+
+
+
+# ---- private tables (AUTH-DESIGN.md, phase 2) ------------------------------
+#
+# A table is private when its folder holds ACCESS_FILE, {"groups": [...]}:
+# the service then shows it, and its rows, only to people in one of those
+# groups (tools/make_duckdb_catalog.py).  The label goes with the files:  a
+# publish keeps it unless told otherwise, and hiding, removing and restoring
+# carry it.  The panel itself sees every table.
+
+ACCESS_FILE = '_access.json'
+
+
+def label_asked(groups):
+    """None (public) or the sorted groups asked for;  Refused if they are not plain names."""
+    if isinstance(groups, str):
+        groups = groups.replace(',', ' ').split()
+    groups = sorted({str(g).strip() for g in (groups or []) if str(g).strip()})
+    for g in groups:
+        if not GROUP_NAME.fullmatch(g):
+            raise Refused(f'Not a group name (letters, digits, _ and -, at most 40):  {g!r}')
+    if len(groups) > MOST_GROUPS:
+        raise Refused(f'At most {MOST_GROUPS} groups for one table.')
+    return groups or None
+
+
+def read_label(folder):
+    """The groups a served table is open to, or None if it is public."""
+    try:
+        body = aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=f'{CATALOG_PREFIX}/{folder}/{ACCESS_FILE}')['Body'].read()
+    except Exception as e:
+        if 'NoSuchKey' in type(e).__name__ or 'NoSuchKey' in str(e) or '404' in str(e):
+            return None
+        raise
+    return sorted(json.loads(body).get('groups') or [])
+
+
+def write_label(folder, groups):
+    key = f'{CATALOG_PREFIX}/{folder}/{ACCESS_FILE}'
+    if groups is None:
+        aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=key)
+    else:
+        aws('s3').put_object(Bucket=CATALOG_BUCKET, Key=key, ContentType='application/json',
+                             Body=json.dumps({'groups': list(groups)}).encode())
+
+
+def labels():
+    """{folder: groups} of every private table served."""
+    out, prefix = {}, CATALOG_PREFIX + '/'
+    for page in aws('s3').get_paginator('list_objects_v2').paginate(Bucket=CATALOG_BUCKET, Prefix=prefix):
+        for o in page.get('Contents', []):
+            rest = o['Key'][len(prefix):]
+            if rest.count('/') == 1 and rest.endswith('/' + ACCESS_FILE):
+                folder = rest.split('/')[0]
+                try:
+                    out[folder] = read_label(folder) or []
+                except Exception:
+                    out[folder] = ['(cannot be read)']
+    return out
+
+
+def set_access(folder, groups, who):
+    """Open a served table to these groups only, or (none given) to everyone."""
+    folder = folder_name(folder)
+    if not any(o['Key'].endswith('.parquet') for o in keys_under(f'{CATALOG_PREFIX}/{folder}/')):
+        raise Refused(f'There is no served folder named {folder}.')
+    before = read_label(folder)
+    after = label_asked(groups)
+    write_label(folder, after)
+    record(who, 'access', {'table': folder, 'before': before or 'public', 'after': after or 'public'})
+    return {'folder': folder, 'groups': after, 'note': 'The service sees the change within about five minutes.'}
+
+
+def hidden_check(private):
+    """The canary's question:  is every private table out of sight of someone with no groups?"""
+    rows, took = tap("SELECT table_name FROM TAP_SCHEMA.tables WHERE schema_name = 'main'", timeout=40, anonymous=True)
+    seen = {r['table_name'] for r in rows}
+    leaked = sorted(t for t in private if t in seen)
+    out = {'ms': int(took * 1000), 'got': len(leaked), 'expected': 0, 'ok': not leaked}
+    if leaked:
+        out['error'] = 'listed to nobody in particular:  ' + ', '.join(leaked)
+    return out
 
 
 VIEWS['people'] = view_people

@@ -975,3 +975,29 @@ def test_the_account_api_answers_only_a_signed_in_post(fork_server):
                     {"Authorization": "Bearer aiab_whatever"}):
         r = requests.post(f"{base}/account/api", json={"action": "list"}, headers=headers, timeout=10)
         assert r.status_code == 401 and r.json()["error"] and "no-store" in r.headers["Cache-Control"]
+
+
+def test_a_signed_in_persons_job_is_theirs_alone(owner_server):
+    """A job started for an account answers to that account only, as if it did not exist to anyone else."""
+    base, workdir = owner_server
+    alice = {"X-Client": "131.215.1.1", "X-Owner": "alice@example.edu"}
+    r = requests.post(base + "/TAP/async", data={"query": "select l0filename from data_l0", "format": "ipac", "phase": "RUN"},
+                      headers=alice, allow_redirects=False, timeout=30)
+    assert r.status_code in (200, 303), r.text
+    job = r.headers["Location"].rstrip("/").split("/")[-1]
+    assert (workdir / "TAP" / job / ".owner").read_text().strip() == "alice@example.edu"
+    for _ in range(100):
+        r = requests.get(f"{base}/TAP/async/{job}/phase", headers=alice, timeout=10)
+        if r.text.strip() in ("COMPLETED", "ERROR"):
+            break
+        time.sleep(0.1)
+    assert r.status_code == 200 and r.text.strip() == "COMPLETED"
+    for other in ({"X-Client": "131.215.1.1", "X-Owner": "bob@example.edu"}, {"X-Client": "131.215.1.1"}, {}):
+        for path in ("", "/phase", "/results", "/results/result"):
+            assert requests.get(f"{base}/TAP/async/{job}{path}", headers=other, timeout=10).status_code == 404
+    # Its files in the work area too.
+    files = [p.name for p in (workdir / "TAP" / job).iterdir() if p.is_file() and not p.name.startswith(".")]
+    assert files
+    for name in files:
+        assert requests.get(f"{base}/workspace/TAP/{job}/{name}", headers={"X-Client": "131.215.1.1"}, timeout=10).status_code == 404
+    assert requests.get(f"{base}/TAP/async/{job}/results/result", headers=alice, timeout=10).status_code == 200

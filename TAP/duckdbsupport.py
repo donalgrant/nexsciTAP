@@ -98,11 +98,26 @@ def connect(connectInfo, debug=0):
 
     _own_temp_directory(conn)
 
+    # Who this connection may see of the private tables (AUTH-DESIGN.md,
+    # phase 2;  tools/make_duckdb_catalog.py):  the groups of the person the
+    # request is for, as the server was told them (TAP_GROUPS), or everything
+    # for the control panel's own questions (TAP_SEE_ALL).  A private table's
+    # view, and the TAP_SCHEMA listings, test these.  A query cannot set them:
+    # it is one SELECT, and SET is refused before it gets here.
+    see_groups(conn)
+
     conn.execute('SET enable_external_access = false')
     conn.execute('SET lock_configuration = true')
 
     return Connection(conn, connectInfo.get('upload_tables'),
                       Deadline(conn, connectInfo.get('query_timeout')), connectInfo)
+
+
+def see_groups(conn, environ=None):
+    environ = os.environ if environ is None else environ
+    groups = sorted({g for g in (environ.get('TAP_GROUPS') or '').split(',') if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', g)})
+    conn.execute('SET VARIABLE aiab_groups = [' + ', '.join("'" + g + "'" for g in groups) + ']::VARCHAR[]')
+    conn.execute('SET VARIABLE aiab_all = ' + ('true' if environ.get('TAP_SEE_ALL') == '1' else 'false'))
 
 
 # A table whose files have gone from under the catalog.  The catalog is made
@@ -283,6 +298,9 @@ class Cursor:
 
     def _open(self, duck, deadline):
         self._cur = duck.cursor()
+        # A cursor is a connection of its own, and the engine's variables are a connection's:  the
+        # groups go on every cursor, or a private table is hidden from its own people (found in test).
+        see_groups(self._cur)
         self._deadline = deadline or Deadline(duck, 0)
         self._deadline.watch(self._cur)
 

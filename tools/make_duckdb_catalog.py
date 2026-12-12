@@ -42,6 +42,15 @@ skipped when the tables and their files (names, sizes, row counts and column
 types) are the same as last time, which makes
 the tool cheap to run on a timer:  new folders then appear in the service, and
 removed ones disappear, without a restart.
+
+A discovered folder that holds a file _access.json, {"groups": ["a", "b"]},
+is a private table (AUTH-DESIGN.md, phase 2):  its view returns rows only to
+a connection whose variable aiab_groups shares a group with the label (or
+whose aiab_all is true), and TAP_SCHEMA lists it only to such a connection,
+so to everyone else it does not exist.  The service sets the two variables
+on each connection from the request (TAP/duckdbsupport.py);  a query cannot,
+being one SELECT.  A label that cannot be read keeps the table out of
+service altogether, never public.
 """
 
 import argparse
@@ -96,6 +105,60 @@ TAP_SCHEMA_COLUMNS = {
 # The columns every view adds.  TAP.conf's XCOL, YCOL and ZCOL name the same three.
 UNIT_VECTOR = ('aiab_x', 'aiab_y', 'aiab_z')
 
+# Private tables.  The label is a small file in the table's folder;  the
+# condition is on two variables of the connection that reads the catalog.
+ACCESS_FILE = '_access.json'
+ACCESS_SCHEMA = 'aiab'          # where the unfiltered listings and the labels are:  in no TAP listing, so no query reaches them
+GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
+
+
+def sees(groups_sql):
+    """SQL true when the connection may see what is open to these groups."""
+    return ("(coalesce(getvariable('aiab_all'), false) OR "
+            f"coalesce(list_has_any({groups_sql}, getvariable('aiab_groups')), false))")
+
+
+def groups_sql(groups):
+    return '[' + ', '.join("'" + g + "'" for g in groups) + ']::VARCHAR[]'
+
+
+def parse_access(text):
+    """The groups of a label, or ValueError:  {"groups": [...]} of plain names, at most 20."""
+    held = json.loads(text)
+    groups = held.get('groups') if isinstance(held, dict) else None
+    if not isinstance(groups, list) or len(groups) > 20 or not all(isinstance(g, str) and GROUP.fullmatch(g) for g in groups):
+        raise ValueError('not a label of groups')
+    return sorted(set(groups))
+
+
+def seal(con, ts, access):
+    """
+    Make TAP_SCHEMA's tables and columns listings per connection:  the rows
+    move to ACCESS_SCHEMA, and TAP_SCHEMA gets views that leave out the
+    private tables this connection may not see.  access is {table: groups}.
+    """
+    con.execute(f'CREATE SCHEMA IF NOT EXISTS {ACCESS_SCHEMA}')
+    con.execute(f'CREATE OR REPLACE TABLE {ACCESS_SCHEMA}.access (table_name VARCHAR, groups VARCHAR[])')
+    for name, groups in sorted(access.items()):
+        con.execute(f'INSERT INTO {ACCESS_SCHEMA}.access VALUES (?, ?)', [name, list(groups)])
+    for t in ('tables', 'columns'):
+        con.execute(f'CREATE TABLE {ACCESS_SCHEMA}.{t} AS SELECT * FROM {ts}.{t}')
+        con.execute(f'DROP TABLE {ts}.{t}')
+        con.execute(f'CREATE VIEW {ts}.{t} AS SELECT x.* FROM {ACCESS_SCHEMA}.{t} x WHERE NOT EXISTS '
+                    f'(SELECT 1 FROM {ACCESS_SCHEMA}.access a WHERE a.table_name = x.table_name AND NOT {sees("a.groups")})')
+
+
+def unseal(con, ts):
+    """The reverse of seal, for a catalog being changed in place.  Returns its labels, {table: groups}."""
+    if not con.execute(f"SELECT count(*) FROM duckdb_tables() WHERE schema_name = '{ACCESS_SCHEMA}' AND table_name = 'tables'").fetchone()[0]:
+        return {}
+    access = {n: list(g) for n, g in con.execute(f'SELECT table_name, groups FROM {ACCESS_SCHEMA}.access').fetchall()}
+    for t in ('tables', 'columns'):
+        con.execute(f'DROP VIEW {ts}.{t}')
+        con.execute(f'CREATE TABLE {ts}.{t} AS SELECT * FROM {ACCESS_SCHEMA}.{t}')
+        con.execute(f'DROP TABLE {ACCESS_SCHEMA}.{t}')
+    return access
+
 
 # ObsCore 1.1's columns (IVOA ObsCore, table 6), in its order:  name, type
 # here, unit, utype, UCD, and what it is.  ivoa.obscore has every one of
@@ -148,7 +211,7 @@ OBSCORE_ABOUT = ('The image collections of this service as one table, in the col
                  'Observation Core data model (ObsCore 1.1).  One row for each image.')
 
 
-def obscore_view(con, ts, members, ra, dec, index, tindex):
+def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
     """
     ivoa.obscore:  every image table's ObsCore columns as one view, and its
     entries in TAP_SCHEMA.  `members` is [(table, its column names)].
@@ -174,7 +237,8 @@ def obscore_view(con, ts, members, ra, dec, index, tindex):
     con.execute(f"INSERT INTO {ts}.schemas VALUES ('ivoa', NULL, 'Tables of the IVOA data models.', 3)")
     con.execute(f'INSERT INTO {ts}.tables VALUES (?, ?, ?, ?, ?, ?)',
                 ['ivoa', 'ivoa.obscore', 'view', 'obscore:ObsDataset',
-                 OBSCORE_ABOUT + '  From:  ' + ', '.join(t for t, _ in members) + '.', tindex])
+                 OBSCORE_ABOUT + '  From:  ' + (', '.join(t for t, _ in members if t not in private) or 'collections not listed')
+                 + '.', tindex])     # (a private collection is not named to everyone)
 
     standard = {n: rest for n, *rest in OBSCORE}
     names = [t for t, _ in members]
@@ -308,6 +372,7 @@ def drop_missing(args):
                 if stmt.strip():
                     con.execute(stmt)
         gone = []
+        access = unseal(con, ts)
         for name, sql in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal").fetchall():
             m = re.search(r"read_parquet\('([^']+)'\)", sql or '')
             if m and not con.execute('SELECT count(*) FROM glob(?)', [m.group(1)]).fetchone()[0]:
@@ -337,8 +402,9 @@ def drop_missing(args):
                     images.append((t, cols))
             if images:
                 tindex = (con.execute(f'SELECT max(table_index) FROM {ts}.tables').fetchone()[0] or 0) + 1
-                obscore_view(con, ts, images, args.racol, args.deccol, (args.require_column or [None])[0], tindex)
+                obscore_view(con, ts, images, args.racol, args.deccol, (args.require_column or [None])[0], tindex, access)
             members = [t for t, _ in images]
+        seal(con, ts, {n: g for n, g in access.items() if n not in {m for m, _ in gone}})
         con.execute('CHECKPOINT')
     finally:
         con.close()
@@ -404,6 +470,9 @@ def main():
             if stmt.strip():
                 con.execute(stmt)
 
+    # This tool sees every table, private ones too, to check and measure them.
+    con.execute('SET VARIABLE aiab_all = true')
+
     def files_of(pattern):
         return [r[0] for r in con.execute('SELECT file FROM glob(?) ORDER BY 1', [pattern]).fetchall()]
 
@@ -427,6 +496,18 @@ def main():
                 continue
             tables.append((folder, prefix + folder + '/*.parquet', True))
 
+    # The labels of private tables, {table: groups};  a label that cannot be
+    # read is {table: None}, and that table is not served at all.
+    access = {}
+    if args.discover:
+        for f in files_of(prefix + '*/' + ACCESS_FILE):
+            folder = f[len(prefix):].split('/', 1)[0]
+            try:
+                access[folder] = parse_access(con.execute('SELECT content FROM read_text(?)', [f]).fetchone()[0])
+            except Exception as e:
+                print(f'{folder}: its label {f} cannot be read ({e}), so it is not served', file=sys.stderr)
+                access[folder] = None
+
     # What is being served: the tables and every file behind them.
     # Sizes, row counts and column types come from each file's footer, so
     # a file replaced under the same name is noticed too.
@@ -446,7 +527,7 @@ def main():
 
     listing = [(name, path, files_of(path), footers_of(path)) for name, path, _ in tables]
     # (and what this tool makes of them:  raise the number when that changes.)
-    signature = hashlib.sha256((repr(listing) + ' made:3').encode()).hexdigest()
+    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:4').encode()).hexdigest()
     signature_file = args.db + '.files'
 
     if (args.if_changed and os.path.exists(args.db) and os.path.exists(signature_file)
@@ -506,12 +587,16 @@ def main():
             if clash:
                 raise ValueError('columns named ' + ', '.join(clash) + ' clash with the ones the service adds')
 
+            if discovered and name in access and access[name] is None:
+                raise ValueError('its access label cannot be read, so it is not served')
+            # A private table's rows are only for a connection that may see them.
+            guard = f'\n                WHERE {sees(groups_sql(access[name]))}' if discovered and access.get(name) is not None else ''
             con.execute(f"""CREATE VIEW {name} AS
                 SELECT *,
                        cos(radians({dec})) * cos(radians({ra})) AS {UNIT_VECTOR[0]},
                        cos(radians({dec})) * sin(radians({ra})) AS {UNIT_VECTOR[1]},
                        sin(radians({dec}))                      AS {UNIT_VECTOR[2]}
-                FROM read_parquet('{path}')""")
+                FROM read_parquet('{path}'){guard}""")
 
             cols = con.execute(f'DESCRIBE {name}').fetchall()
 
@@ -589,7 +674,8 @@ def main():
     if images:
         try:
             tindex += 1
-            obscore_view(con, ts, images, ra, dec, (args.require_column or [None])[0], tindex)
+            obscore_view(con, ts, images, ra, dec, (args.require_column or [None])[0], tindex,
+                         {n for n, g in access.items() if g is not None})
             print('ivoa.obscore: ' + ', '.join(t for t, _ in images))
         except Exception as e:
             # The tables themselves are served all the same.
@@ -612,6 +698,10 @@ def main():
                 fmt = '256s' if cname == 'description' else '64s'
             con.execute(f'INSERT INTO {ts}.columns VALUES (?, ?, ?, NULL, NULL, NULL, ?, NULL, ?, NULL, 0, 1, 1, ?, ?)',
                         [f'{ts}.{t}', cname, dtype, TAP_SCHEMA_COLUMNS.get((t, cname), ''), '', fmt, j + 1])
+
+    # The listings, per connection.  Only labels of tables served count.
+    served = {r[0] for r in con.execute(f"SELECT table_name FROM {ts}.tables WHERE schema_name = 'main'").fetchall()}
+    seal(con, ts, {n: g for n, g in access.items() if g is not None and n in served})
 
     con.close()
 
