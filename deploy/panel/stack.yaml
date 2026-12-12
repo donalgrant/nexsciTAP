@@ -44,6 +44,18 @@ Parameters:
     AllowedValues: [required, 'off']
     Default: required
     Description: Whether the panel's views and controls need a signed-in user.
+  PeoplePool:
+    Type: String
+    Default: ''
+    Description: >-
+      The user pool of the service's people (stack aiab-people, output People),
+      which the People tab manages.  Empty:  no People tab.  deploy.sh fills it in.
+  TokenStore:
+    Type: String
+    Default: ''
+    Description: >-
+      ARN of the key-value store the service's door reads access tokens from
+      (<service stack>-task-addresses).  deploy.sh fills it in.
   CallbackUrl:
     Type: String
     Default: ''
@@ -114,6 +126,7 @@ Conditions:
   HaveAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
   HaveCallback: !Not [!Equals [!Ref CallbackUrl, '']]
   HaveDomain: !Not [!Equals [!Ref DomainName, '']]
+  HavePeople: !And [!Not [!Equals [!Ref PeoplePool, '']], !Not [!Equals [!Ref TokenStore, '']]]
 
 Resources:
 
@@ -418,6 +431,23 @@ Resources:
                 Effect: Allow                          # (added to the service's stack on 10 December 2026;  without this every
                 Action: [cloudfront:DescribeKeyValueStore, cloudfront:ListTagsForResource]   # change of a limit was undone)
                 Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:key-value-store/*
+              - !If
+                - HavePeople
+                - Sid: PeopleAccounts        # the People tab:  invite, remove, groups (AUTH-DESIGN.md, phase 1)
+                  Effect: Allow
+                  Action: [cognito-idp:ListUsers, cognito-idp:AdminCreateUser, cognito-idp:AdminDeleteUser,
+                           cognito-idp:AdminListGroupsForUser, cognito-idp:AdminAddUserToGroup,
+                           cognito-idp:AdminRemoveUserFromGroup, cognito-idp:ListGroups, cognito-idp:CreateGroup]
+                  Resource: !Sub arn:aws:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/${PeoplePool}
+                - !Ref AWS::NoValue
+              - !If
+                - HavePeople
+                - Sid: PeopleTokens          # the access tokens the door reads, beside the tasks' addresses
+                  Effect: Allow
+                  Action: [cloudfront-keyvaluestore:DescribeKeyValueStore, cloudfront-keyvaluestore:ListKeys,
+                           cloudfront-keyvaluestore:UpdateKeys]
+                  Resource: !Ref TokenStore
+                - !Ref AWS::NoValue
               - Sid: LimitsWhyAChangeFailed
                 Effect: Allow
                 Action: cloudformation:DescribeStackEvents
@@ -613,6 +643,8 @@ Resources:
           SIGN_IN_RETURN: !If [HaveDomain, !Sub 'https://${DomainName}/', !Ref CallbackUrl]
           ALERT_TOPIC: !Ref AlertTopic
           LOG_BUCKET: !Ref LogBucket
+          PEOPLE_POOL: !Ref PeoplePool
+          TOKEN_STORE: !Ref TokenStore
 
   FunctionLogs:
     Type: AWS::Logs::LogGroup

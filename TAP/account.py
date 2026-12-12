@@ -12,8 +12,9 @@ token of any pool in any account).  The person is their email address.
 What a person may do here is about their own tokens only:  list them, make
 one (shown once), revoke one.  The tokens are kept as tools/access_token.py
 keeps them, in the door's key-value store, so the door checks them as it
-checks the administrator's.  No groups are given yet:  groups come with
-private tables (phase 2).
+checks the administrator's.  A token carries the person's groups as the
+sign-in names them (Cognito's claim cognito:groups, set by the panel's
+People tab);  the panel writes a change of groups into existing tokens.
 
 The header is one a page of another site cannot send without the service's
 leave, and the service never gives it (it sends no CORS headers), so
@@ -104,6 +105,13 @@ def who(token, cognito=None):
     return email, 'SOFTWARE_TOKEN_MFA' in (user.get('UserMFASettingList') or [])
 
 
+def groups_of(token):
+    """The groups a sign-in names (only after who() has had Cognito vouch for it)."""
+    said = claims(token).get('cognito:groups') or []
+    group = tool().GROUP
+    return sorted({g for g in said if isinstance(g, str) and group.fullmatch(g)})[:20]
+
+
 def theirs(kvs, arn, user):
     """The person's tokens, as the page shows them:  newest first."""
     at = tool()
@@ -118,7 +126,7 @@ def theirs(kvs, arn, user):
     return sorted(out, key=lambda t: -t['made'])
 
 
-def act(kvs, arn, user, asked):
+def act(kvs, arn, user, asked, groups=()):
     """
     Do what the page asked, for this person.  Returns (status, answer).
     asked is the page's JSON:  {"action": "list"}, {"action": "make",
@@ -127,7 +135,8 @@ def act(kvs, arn, user, asked):
     at = tool()
     action = asked.get('action') if isinstance(asked, dict) else None
     if action == 'list':
-        return 200, {'user': user, 'tokens': theirs(kvs, arn, user), 'most': MOST_TOKENS, 'mostDays': at.MOST_DAYS}
+        return 200, {'user': user, 'groups': list(groups), 'tokens': theirs(kvs, arn, user), 'most': MOST_TOKENS,
+                     'mostDays': at.MOST_DAYS}
     if action == 'make':
         name = ' '.join(str(asked.get('name') or '').split())[:60]
         try:
@@ -142,7 +151,7 @@ def act(kvs, arn, user, asked):
             return 400, {'error': 'A name may not hold < or >.'}
         if sum(not t['expired'] for t in theirs(kvs, arn, user)) >= MOST_TOKENS:
             return 400, {'error': f'You have {MOST_TOKENS} tokens in force, the most one person may hold.  Revoke one first.'}
-        token = at.make(kvs, arn, user, (), days, name)
+        token = at.make(kvs, arn, user, list(groups), days, name)
         return 200, {'token': token, 'id': at.key_of(token)[len(at.PREFIX):len(at.PREFIX) + SHOWN],
                      'tokens': theirs(kvs, arn, user)}
     if action == 'revoke':

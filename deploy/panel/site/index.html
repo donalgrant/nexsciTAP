@@ -103,7 +103,7 @@ footer { color: var(--quiet); font-size: 12px; text-align: center; padding: 0 24
 
 <script>
 'use strict';
-const TABS = ['Status', 'Activity', 'Load', 'Datasets', 'Cost', 'Components', 'Watch', 'Logs', 'Record'];
+const TABS = ['Status', 'Activity', 'Load', 'Datasets', 'People', 'Cost', 'Components', 'Watch', 'Logs', 'Record'];
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const num = (v) => v == null ? '' : Number(v).toLocaleString('en-US');
@@ -558,6 +558,58 @@ VIEW.Watch = async function (fresh) {
 
   h += '<div class="card gap"><h2>Alerts</h2>' + (w.log.length ? '<table><tr><th>When</th><th>Rule</th><th></th><th>What was seen</th></tr>' + w.log.map((a) => `<tr><td class="note" style="white-space:nowrap">${when(a.at)}</td><td>${esc((w.rules.find((r) => r.name === a.rule) || {}).what || a.rule)}</td><td class="${a.state === 'alert' ? 'badText' : 'goodText'}">${a.state === 'alert' ? 'alert' : 'cleared'}</td><td class="note">${esc(a.detail)}</td></tr>`).join('') + '</table>' : '<p class="note">None so far.</p>') + '</div>';
   return h;
+};
+// ---- People:  the service's accounts and every access token (panel.py, view_people) ----
+const PERSON_STATE = {FORCE_CHANGE_PASSWORD: 'invited, not signed in yet', CONFIRMED: 'signed in', RESET_REQUIRED: 'must reset the password'};
+const ymd = (t) => t ? new Date(t * 1000).toISOString().slice(0, 10) : '';
+VIEW.People = async function (fresh) {
+  const p = await get('people', null, fresh);
+  if (!p.configured) return '<div class="notice">The panel is not told of the people\'s pool or the store of tokens.  Deploy the panel again after stack aiab-people exists (deploy.sh finds both).</div>';
+  const count = {};
+  p.tokens.forEach((t) => { if (!t.expired) count[t.user] = (count[t.user] || 0) + 1; });
+  setTimeout(() => {
+    const inv = $('#pinvite');
+    if (inv) inv.onclick = () => {
+      const email = $('#pemail').value.trim(), groups = $('#pgroups').value.trim();
+      if (!email) { toast('Give the email address first.'); return; }
+      if (!confirm(`Invite ${email}${groups ? ' into ' + groups : ''}?\n\nCognito emails them a temporary password, good for seven days, and the address of the account page.`)) return;
+      act({action: 'people', do: 'invite', email, groups}, (o) => `Invited ${o.invited}.  The email is on its way.`);
+    };
+    document.querySelectorAll('[data-pgroups]').forEach((b) => { b.onclick = () => {
+      const email = b.dataset.pgroups, now = b.dataset.now;
+      const text = prompt(`Groups of ${email}, separated by spaces (letters, digits, _ and -).  Empty for none.\n\nTheir tokens get the new groups;  their sign-in on the account page does at its next sign-in.`, now);
+      if (text === null || text.trim() === now) return;
+      act({action: 'people', do: 'groups', email, groups: text}, (o) => `${o.email}:  ${o.groups.join(', ') || 'no groups'}.  ${o.tokens} token${o.tokens === 1 ? '' : 's'} changed.`);
+    }; });
+    document.querySelectorAll('[data-presend]').forEach((b) => { b.onclick = () => {
+      if (confirm(`Send ${b.dataset.presend} the invitation again, with a new temporary password?`)) act({action: 'people', do: 'resend', email: b.dataset.presend}, (o) => `Invitation sent again to ${o.reinvited}.`);
+    }; });
+    document.querySelectorAll('[data-premove]').forEach((b) => { b.onclick = () => {
+      const email = b.dataset.premove;
+      if (prompt(`Remove ${email}?  Their account goes, and every token of theirs is revoked.  This cannot be undone.\n\nType their email address to confirm.`) !== email) { toast('Not removed.'); return; }
+      act({action: 'people', do: 'remove', email, confirm: email}, (o) => `Removed ${o.removed} and ${o.tokens} token${o.tokens === 1 ? '' : 's'}.`);
+    }; });
+    document.querySelectorAll('[data-prevoke]').forEach((b) => { b.onclick = () => {
+      if (confirm(`Revoke token ${b.dataset.prevoke} of ${b.dataset.of}?  Whatever uses it is refused within about a minute.`)) act({action: 'people', do: 'revoke', id: b.dataset.prevoke}, (o) => `Revoked ${o.revoked} of ${o.of}.`);
+    }; });
+  });
+  const people = p.people.length ? '<div class="scroll"><table><tr><th>Person</th><th>State</th><th>Groups</th><th class="num">Tokens in force</th><th>Invited</th><th></th></tr>' +
+    p.people.map((x) => `<tr><td class="mono">${esc(x.email)}</td><td>${esc(PERSON_STATE[x.status] || x.status)}${x.enabled ? '' : ' <span class="warnText">(disabled)</span>'}</td>` +
+      `<td class="mono">${esc(x.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="num">${count[x.email] || 0}</td><td class="note" style="white-space:nowrap">${ymd(x.created)}</td>` +
+      `<td style="white-space:nowrap"><button class="sm" data-pgroups="${esc(x.email)}" data-now="${esc(x.groups.join(' '))}">Groups</button>` +
+      `${x.status === 'FORCE_CHANGE_PASSWORD' ? ` <button class="sm" data-presend="${esc(x.email)}">Invite again</button>` : ''} <button class="sm" data-premove="${esc(x.email)}">Remove</button></td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No one has an account yet.</p>';
+  const tokens = p.tokens.length ? '<div class="scroll"><table><tr><th>Owner</th><th>Name</th><th>Groups</th><th>Made</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
+    p.tokens.map((t) => `<tr><td class="mono">${esc(t.user)}</td><td>${esc(t.name)}</td><td class="mono">${esc((t.groups || []).join(', '))}</td><td class="note" style="white-space:nowrap">${ymd(t.made)}</td>` +
+      `<td class="${t.expired ? 'badText' : 'note'}" style="white-space:nowrap">${t.expired ? 'expired ' : ''}${ymd(t.until)}</td><td class="mono">${esc(t.id)}</td>` +
+      `<td><button class="sm" data-prevoke="${esc(t.id)}" data-of="${esc(t.user)}">Revoke</button></td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No access tokens.</p>';
+  return '<div class="card"><h2>Invite a person</h2><div class="form"><input id="pemail" type="email" placeholder="name@example.edu" style="min-width:18em">' +
+    '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><button id="pinvite" class="go">Invite</button></div>' +
+    '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table will be opened to (not built yet).</p></div>' +
+    `<div class="card gap"><h2>People (${p.people.length})</h2>${people}</div>` +
+    `<div class="card gap"><h2>Access tokens (${p.tokens.filter((t) => !t.expired).length} in force)</h2>${tokens}` +
+    '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  A token outlives nothing:  removing a person revokes theirs.</p></div>';
 };
 VIEW.Record = async function (fresh) {
   const r = await get('record', null, fresh);

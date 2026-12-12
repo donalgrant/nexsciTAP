@@ -102,7 +102,8 @@ tap = pyvo.dal.TAPService('${esc(location.origin)}/TAP', session=session)</pre>
 
   async function show(state, made) {
     const n = state.tokens.filter((t) => !t.expired).length;
-    main(`<div class="who"><span>Signed in as <b>${esc(state.user)}</b></span><button class="act" id="out">Sign out</button></div>
+    const groups = (state.groups || []).length ? `;  groups ${state.groups.map((g) => `<b>${esc(g)}</b>`).join(', ')}` : '';
+    main(`<div class="who"><span>Signed in as <b>${esc(state.user)}</b>${groups}</span><button class="act" id="out">Sign out</button></div>
       <section><h2>Access tokens</h2>
         <p>A token stands for you:  whoever holds it can query the service as you, until it expires or you revoke it.  Keep it out of notebooks and code you share.</p>
         ${made ? fresh(made) : ''}

@@ -57,7 +57,18 @@ printf 'class ClientError(Exception):\n    pass\n' > "$OUT/stubs/botocore/except
 (cd functions && PYTHONPATH="$OUT/stubs" python3 -c "import panel; panel.handler; panel.watch_handler") \
     || { echo "functions/panel.py does not load; nothing was deployed" >&2; exit 1; }
 
-aws cloudformation package --template-file stack.yaml --s3-bucket "$CATALOG_BUCKET" \
+# The People tab writes the door's store of access tokens, whose API is signed
+# with SigV4A:  boto3 needs awscrt for it, and Lambda's runtime has none.  So
+# the functions are packaged from a copy with awscrt beside them (the version
+# the service's image pins, built for Lambda's Linux on x86_64).
+mkdir -p "$OUT/src"
+cp stack.yaml "$OUT/src/" && cp -R functions "$OUT/src/functions"
+CRT=$(grep '^awscrt==' ../ec2/requirements.lock)
+python3 -m pip install --quiet --disable-pip-version-check --target "$OUT/src/functions" \
+    --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp --only-binary=:all: --no-deps "$CRT" \
+    || { echo "could not fetch $CRT for the functions;  nothing was deployed" >&2; exit 1; }
+
+aws cloudformation package --template-file "$OUT/src/stack.yaml" --s3-bucket "$CATALOG_BUCKET" \
     --s3-prefix deploy/panel --output-template-file "$OUT/packaged.yaml" > /dev/null
 
 # The conversion task runs in the service's network.
@@ -72,6 +83,16 @@ PARAMS=("ServiceStack=$SERVICE_STACK" "ServiceUrl=$SERVICE_URL" "AdminCidr=$ADMI
 CALLBACK=$(aws cloudformation describe-stacks --stack-name "$STACK" \
     --query "Stacks[0].Outputs[?OutputKey=='PanelUrl'].OutputValue" --output text 2>/dev/null || true)
 if [ -n "$CALLBACK" ] && [ "$CALLBACK" != "None" ]; then PARAMS+=("CallbackUrl=$CALLBACK"); fi
+# The people's pool (stack aiab-people) and the door's store of tokens, for the People tab.
+POOL=$(aws cloudformation describe-stacks --stack-name "${PEOPLE_STACK:-aiab-people}" \
+    --query "Stacks[0].Outputs[?OutputKey=='People'].OutputValue" --output text 2>/dev/null || true)
+STORE=$(aws cloudfront list-key-value-stores \
+    --query "KeyValueStoreList.Items[?Name=='${SERVICE_STACK}-task-addresses'].ARN | [0]" --output text 2>/dev/null || true)
+if [ -n "$POOL" ] && [ "$POOL" != "None" ] && [ -n "$STORE" ] && [ "$STORE" != "None" ]; then
+    PARAMS+=("PeoplePool=$POOL" "TokenStore=$STORE")
+else
+    echo "No people's pool or store of tokens found:  the People tab will say so." >&2
+fi
 if [ -n "${SIGN_IN:-}" ]; then PARAMS+=("SignIn=$SIGN_IN"); fi
 if [ -n "${ALERT_EMAIL:-}" ]; then PARAMS+=("AlertEmail=$ALERT_EMAIL"); fi
 if [ -n "${DOMAIN_NAME+x}" ]; then PARAMS+=("DomainName=$DOMAIN_NAME" "CertificateArn=${CERTIFICATE_ARN:-}"); fi

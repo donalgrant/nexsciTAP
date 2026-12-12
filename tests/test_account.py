@@ -111,3 +111,15 @@ def test_a_person_holds_at_most_so_many_tokens():
         assert account.act(s, 'arn', 'alice@example.edu', {'action': 'make', 'name': f't{i}'})[0] == 200
     status, out = account.act(s, 'arn', 'alice@example.edu', {'action': 'make', 'name': 'one more'})
     assert status == 400 and 'Revoke one' in out['error'] and len(s.items) == account.MOST_TOKENS
+
+
+def test_a_token_carries_the_groups_the_sign_in_names():
+    s = Store()
+    token = jwt(**dict(GOOD, **{'cognito:groups': ['hops_team', 'bad name!', 'cosmos']}))
+    groups = account.groups_of(token)
+    assert groups == ['cosmos', 'hops_team']
+    _, made = account.act(s, 'arn', 'alice@example.edu', {'action': 'make', 'name': 'a'}, groups)
+    (value,) = s.items.values()
+    assert json.loads(value)['groups'] == ['cosmos', 'hops_team']
+    assert account.act(s, 'arn', 'alice@example.edu', {'action': 'list'}, groups)[1]['groups'] == groups
+    assert account.groups_of(jwt(**GOOD)) == []

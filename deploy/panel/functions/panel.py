@@ -1852,6 +1852,8 @@ def control(body, who):
     action = body.get('action')
     if action == 'tasks':
         return set_tasks(int(body.get('count', -1)), who)
+    if action == 'people':
+        return people_control(body, who)
     if action == 'settle':
         return {'settled': settle()}
     if action == 'schedule':
@@ -3361,6 +3363,202 @@ def watch_handler(event, context):
 
 
 VIEWS['watch'] = view_watch
+
+
+# ---- people:  the service's accounts and their access tokens ----------------
+#
+# The people who use the service (AUTH-DESIGN.md, phase 1) have accounts in
+# a user pool of their own (stack aiab-people), apart from the panel's.  The
+# administrator invites them, removes them and puts them in groups here, and
+# sees and revokes every access token, which the service's door reads from
+# its key-value store (as tools/access_token.py and the account page keep
+# them:  key "t-" + the token's SHA-256, value the owner, groups, name and
+# times).  A person's groups are written into each of their tokens, so a
+# change of groups changes their tokens too.  The store's API is signed with
+# SigV4A, which needs awscrt:  deploy.sh puts it beside this file.
+
+PEOPLE_POOL = os.environ.get('PEOPLE_POOL', '')
+TOKEN_STORE = os.environ.get('TOKEN_STORE', '')
+TOKEN_KEY = 't-'
+PERSON = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+GROUP_NAME = re.compile(r'[A-Za-z0-9_-]{1,40}')
+MOST_GROUPS = 20
+
+
+def _pool():
+    return aws('cognito-idp', PEOPLE_POOL.split('_')[0]) if PEOPLE_POOL else None
+
+
+def _kvs():
+    return aws('cloudfront-keyvaluestore', 'us-east-1')
+
+
+def tokens_held():
+    """Every access token the door knows:  [(key, what is kept of it)]."""
+    out, more = [], {}
+    while True:
+        page = _kvs().list_keys(KvsARN=TOKEN_STORE, **more)
+        for item in page.get('Items', []):
+            if item['Key'].startswith(TOKEN_KEY):
+                try:
+                    out.append((item['Key'], json.loads(item['Value'])))
+                except ValueError:
+                    out.append((item['Key'], {}))
+        if not page.get('NextToken'):
+            return out
+        more = {'NextToken': page['NextToken']}
+
+
+def tokens_change(puts=(), deletes=()):
+    """Write to the store, again if something else wrote first (the tasks write their addresses there)."""
+    if not puts and not deletes:
+        return
+    for _ in range(5):
+        etag = _kvs().describe_key_value_store(KvsARN=TOKEN_STORE)['ETag']
+        try:
+            _kvs().update_keys(KvsARN=TOKEN_STORE, IfMatch=etag, Puts=[{'Key': k, 'Value': v} for k, v in puts],
+                               Deletes=[{'Key': k} for k in deletes])
+            return
+        except Exception as e:
+            if 'Conflict' not in type(e).__name__ and 'Conflict' not in str(e):
+                raise
+            time.sleep(1)
+    raise Refused('The store of tokens kept changing under five tries.  Try again.')
+
+
+def _person(user):
+    attrs = {a['Name']: a['Value'] for a in user.get('Attributes', user.get('UserAttributes', []))}
+    return (attrs.get('email') or user.get('Username') or '').lower()
+
+
+def people_list():
+    pool, out, more = _pool(), [], {}
+    while True:
+        page = pool.list_users(UserPoolId=PEOPLE_POOL, **more)
+        for u in page.get('Users', []):
+            out.append({'email': _person(u), 'username': u['Username'], 'status': u.get('UserStatus', ''),
+                        'enabled': u.get('Enabled', True), 'created': u['UserCreateDate'].timestamp()})
+        if not page.get('PaginationToken'):
+            break
+        more = {'PaginationToken': page['PaginationToken']}
+    for p in out:
+        groups = pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=p['username']).get('Groups', [])
+        p['groups'] = sorted(g['GroupName'] for g in groups)
+    return sorted(out, key=lambda p: p['email'])
+
+
+def view_people(params):
+    if not PEOPLE_POOL or not TOKEN_STORE:
+        return {'configured': False, 'people': [], 'tokens': [], 'groups': []}
+    now_ = time.time()
+    tokens = [{'id': k[len(TOKEN_KEY):len(TOKEN_KEY) + 12], 'user': v.get('user', '?'), 'name': v.get('name', ''),
+               'groups': v.get('groups', []), 'made': v.get('made', 0), 'until': v.get('until', 0),
+               'expired': v.get('until', 0) <= now_} for k, v in tokens_held()]
+    groups = [g['GroupName'] for g in _pool().list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])]
+    return {'configured': True, 'people': people_list(), 'tokens': sorted(tokens, key=lambda t: (t['user'], -t['made'])),
+            'groups': sorted(groups), 'pool': PEOPLE_POOL}
+
+
+def _groups_asked(body):
+    groups = body.get('groups') or []
+    if isinstance(groups, str):
+        groups = groups.replace(',', ' ').split()
+    groups = sorted({str(g).strip() for g in groups if str(g).strip()})
+    for g in groups:
+        if not GROUP_NAME.fullmatch(g):
+            raise Refused(f'Not a group name (letters, digits, _ and -, at most 40):  {g!r}')
+    if len(groups) > MOST_GROUPS:
+        raise Refused(f'At most {MOST_GROUPS} groups for one person.')
+    return groups
+
+
+def _find(email):
+    """The pool's user for this email address, or None."""
+    for p in people_list():
+        if p['email'] == email:
+            return p
+    return None
+
+
+def _set_groups(username, email, groups):
+    """Put the person in exactly these groups, and write them into the person's tokens."""
+    pool = _pool()
+    have = {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}
+    now_in = {g['GroupName'] for g in pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=username).get('Groups', [])}
+    for g in groups:
+        if g not in have:
+            pool.create_group(UserPoolId=PEOPLE_POOL, GroupName=g, Description='Made in the control panel')
+        if g not in now_in:
+            pool.admin_add_user_to_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
+    for g in now_in - set(groups):
+        pool.admin_remove_user_from_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
+    puts = []
+    for key, kept in tokens_held():
+        if kept.get('user') == email and sorted(kept.get('groups', [])) != groups:
+            kept['groups'] = groups
+            puts.append((key, json.dumps(kept, separators=(',', ':'))))
+    tokens_change(puts=puts)
+    return len(puts)
+
+
+def people_control(body, who):
+    """{"action": "people", "do": invite | resend | groups | remove | revoke, ...}"""
+    if not PEOPLE_POOL or not TOKEN_STORE:
+        raise Refused('This panel is not told of the people\'s pool or the store of tokens (PeoplePool, TokenStore).')
+    do = body.get('do')
+    if do == 'revoke':
+        ident = str(body.get('id') or '').lower()
+        if not re.fullmatch(r'[0-9a-f]{8,64}', ident):
+            raise Refused('Give the start of the token\'s hash, at least eight characters.')
+        gone = [(k, v) for k, v in tokens_held() if k.startswith(TOKEN_KEY + ident)]
+        if len(gone) != 1:
+            raise Refused('No one token starts so.' if not gone else 'More than one token starts so;  give more of it.')
+        tokens_change(deletes=[gone[0][0]])
+        record(who, 'people', {'revoked': ident, 'of': gone[0][1].get('user'), 'name': gone[0][1].get('name')})
+        return {'revoked': ident, 'of': gone[0][1].get('user')}
+
+    email = str(body.get('email') or '').strip().lower()
+    if not PERSON.fullmatch(email) or len(email) > 64:
+        raise Refused('Give an email address, at most 64 characters.')
+    pool = _pool()
+    if do == 'invite':
+        groups = _groups_asked(body)
+        if _find(email):
+            raise Refused(f'{email} has an account already.')
+        pool.admin_create_user(UserPoolId=PEOPLE_POOL, Username=email, DesiredDeliveryMediums=['EMAIL'],
+                               UserAttributes=[{'Name': 'email', 'Value': email}, {'Name': 'email_verified', 'Value': 'true'}])
+        person = _find(email)
+        if groups:
+            _set_groups(person['username'], email, groups)
+        record(who, 'people', {'invited': email, 'groups': groups})
+        return {'invited': email, 'groups': groups}
+    person = _find(email)
+    if not person:
+        raise Refused(f'{email} has no account.')
+    if do == 'resend':
+        if person['status'] != 'FORCE_CHANGE_PASSWORD':
+            raise Refused(f'{email} has signed in already;  there is no invitation to send again.')
+        pool.admin_create_user(UserPoolId=PEOPLE_POOL, Username=person['username'], MessageAction='RESEND',
+                               DesiredDeliveryMediums=['EMAIL'])
+        record(who, 'people', {'reinvited': email})
+        return {'reinvited': email}
+    if do == 'groups':
+        groups = _groups_asked(body)
+        changed = _set_groups(person['username'], email, groups)
+        record(who, 'people', {'groups of': email, 'before': person['groups'], 'after': groups, 'tokens': changed})
+        return {'email': email, 'groups': groups, 'tokens': changed}
+    if do == 'remove':
+        if body.get('confirm') != email:
+            raise Refused('To remove a person, confirm with their email address.')
+        mine = [k for k, v in tokens_held() if v.get('user') == email]
+        tokens_change(deletes=mine)
+        pool.admin_delete_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        record(who, 'people', {'removed': email, 'tokens': len(mine)})
+        return {'removed': email, 'tokens': len(mine)}
+    raise Refused('Not something the People tab does.')
+
+
+VIEWS['people'] = view_people
 
 
 VERIFY_WAIT = 20 * 60        # the service takes up to five minutes to see a change; allow several looks

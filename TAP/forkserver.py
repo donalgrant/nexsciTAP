@@ -571,7 +571,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             asked = json.loads(self.rfile.read(length))
         except ValueError:
             return answer(400, {'error': 'The page sent nothing this service can read.'})
-        user, mfa = account.who(self.headers.get(account.HEADER, ''))
+        signed = self.headers.get(account.HEADER, '')
+        user, mfa = account.who(signed)
         if not user:
             return answer(401, {'error': 'Sign in again.'}, note={'err': 'not signed in'})
         arn = os.environ.get('ADDRESS_STORE', '')
@@ -581,7 +582,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             import boto3
             kvs = boto3.client('cloudfront-keyvaluestore', region_name='us-east-1')
-            status, out = account.act(kvs, arn, user, asked)
+            status, out = account.act(kvs, arn, user, asked, account.groups_of(signed))
         except Exception as e:
             sys.stderr.write(f'account: {action} for {user} failed: {e!r}\n')
             return answer(503, {'error': 'The tokens could not be reached.  Try again shortly.'}, user,
