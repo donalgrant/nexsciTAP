@@ -10,6 +10,7 @@
 <header><div class="wrap">
   <img src="/about/ipac.png" alt="IPAC">
   <a class="name" href="/">Archive in a Box</a>
+  <a class="account" href="/account/">Your account</a>
   <img class="caltech" src="/about/caltech.png" alt="Caltech">
 </div></header>
 
@@ -65,9 +66,13 @@ cone = tap.search("""
       </ul>
       <p class="more"><a href="/about/examples.html#refused">What a refusal means, and what to do about it</a></p>
     </section>
+    <section id="account">
+      <h2>Accounts</h2>
+      <p style="margin:0">No account is needed to use the service from Caltech and IPAC.  Accounts are by invitation, for tables open only to named groups and for limits of your own.  Signed in on <a href="/account/">your account page</a>, you see your groups' tables here and in Firefly, and you can make personal access tokens for pyvo, TOPCAT or curl.</p>
+    </section>
     <section>
       <h2>About</h2>
-      <p style="margin:0">Catalogs are Parquet files in cloud storage, queried in place.  The TAP server is NExScI's nexsciTAP with an added engine, and the browser front end is IRSA's Firefly, unmodified.  Answers were compared query by query with IRSA's own service.</p>
+      <p style="margin:0">Catalogs are Parquet files in cloud storage, queried in place.  The TAP server is NExScI's nexsciTAP with an added engine, and the browser front end is IRSA's Firefly, with one small addition of ours that tells the service which viewer a request is for.  Answers were compared query by query with IRSA's own service.</p>
       <p style="margin:.6em 0 0">The service keeps a record of each request for 30 days:  the address it came from (and the account, for a request made with an access token), when, and the text of the query.  The record is used to run and protect the service and is seen only by its administrators.  Results and uploaded tables are removed after 7 days.</p>
     </section>
   </div>

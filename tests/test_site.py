@@ -26,6 +26,8 @@ def test_every_local_link_leads_somewhere():
             assert target.startswith('/'), f'{page}: {target} is not written from the root'
             path, _, anchor = target.partition('#')
             path = 'index.html' if path == '/' else path.lstrip('/')
+            if path.endswith('/'):
+                path += 'index.html'        # the proxy serves a folder's index.html (try_files $uri/index.html)
             assert os.path.isfile(os.path.join(SITE, path)), f'{page}: {target} has no file'
             if anchor:
                 assert f'id="{anchor}"' in read(SITE, path), f'{page}: {target} has no such place'
@@ -139,3 +141,9 @@ def test_the_account_page_is_served_and_asks_the_tap_server():
     assert 'add_header' not in block            # (it would drop the server's own headers)
     script = read(SITE, 'account', 'account.js')
     assert "'X-Account-Token': token()" in script and 'sessionStorage' in script and 'localStorage' not in script
+
+
+def test_the_front_page_leads_to_the_account_page():
+    """A person can find where to sign in from the front page:  the header and a section of its own."""
+    page = read(SITE, 'index.html')
+    assert page.count('href="/account/"') >= 2 and 'id="account"' in page
