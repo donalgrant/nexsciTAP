@@ -373,6 +373,36 @@ _ALIAS_RE = re.compile(r'\s+AS\s+(?:"(?:[^"]|"")*"|[^\s"]+)\s*$', re.IGNORECASE)
 _PART_RE = re.compile(r'"(?:[^"]|"")*"|[^."]+')
 
 
+# What may stand where a table stands in a query, by the engine's own parse tree (query_tables):  a
+# table by name, a join, a subquery, nothing, and a list of values.  Anything else is refused, a
+# table function first of all:  read_parquet of a private table's files, duckdb_views(), query()
+# and the like.  And the functions a query has no use for that tell it about the connection.
+_TABLE_KINDS = {'BASE_TABLE', 'JOIN', 'SUBQUERY', 'EMPTY', 'EXPRESSION_LIST'}
+_NO_FUNCTIONS = {'getvariable', 'getenv', 'current_setting', 'query', 'query_table'}
+
+
+class NotAllowed(Exception):
+    """A query that is read well enough, and holds what no query here may."""
+
+
+def _read_tree(node, found):
+    if isinstance(node, dict):
+        kind = node.get('type')
+        if isinstance(kind, str) and 'class' not in node and 'alias' in node and 'sample' in node:       # a table reference
+            if kind not in _TABLE_KINDS:
+                what = 'a function' if kind == 'TABLE_FUNCTION' else kind.lower().replace('_', ' ')
+                raise NotAllowed(f'A query here reads tables by their names only:  {what} may not stand where a table does.')
+            if kind == 'BASE_TABLE':
+                found.append('.'.join(part for part in (node.get('catalog_name'), node.get('schema_name'), node.get('table_name')) if part))
+        if node.get('class') == 'FUNCTION' and str(node.get('function_name', '')).lower() in _NO_FUNCTIONS:
+            raise NotAllowed(f"The function {node.get('function_name')} is not available in queries here.")
+        for value in node.values():
+            _read_tree(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _read_tree(value, found)
+
+
 def query_tables(conn, sql):
     """
     Every table a query names, as the engine's own parser reads it, schema
@@ -385,6 +415,17 @@ def query_tables(conn, sql):
     engine cannot parse raises.  It is asked of an empty connection of its
     own, with no access to files:  on the catalog's connection the engine
     looks through each view and names nothing (seen, DuckDB 2.0.1).
+
+    The query is first read as a tree (json_serialize_sql, which parses and
+    binds nothing), and refused (NotAllowed) if anything but a named table,
+    a join, a subquery or a list of values stands where a table does, or if
+    it calls a function that reads the connection's own variables.  Until
+    13 December 2026 a table function after a comma was seen by no check:
+    `FROM t AS x(a), query(CASE WHEN getvariable('aiab_all') IS NULL THEN
+    '<harmless>' ELSE '<read_parquet of a private table's files>' END)` read
+    one way here, where the variable is not set, and another on a request's
+    connection, and so read a private table whole for anyone (review of
+    13 December 2026, the critical finding).  The tree is the same for both.
     """
     global _BARE
     if _BARE is None:
@@ -393,7 +434,14 @@ def query_tables(conn, sql):
         _BARE.execute('SET enable_external_access = false')
         _BARE.execute('SET lock_configuration = true')
     duck = _BARE
+    import json
+    tree = json.loads(duck.execute('SELECT json_serialize_sql(?)', [sql]).fetchone()[0])
+    if tree.get('error') or len(tree.get('statements') or []) != 1:
+        raise NotAllowed('A query here is one SELECT statement.' if not tree.get('error')
+                         else str(tree.get('error_message') or 'The query could not be read.').split('\n')[0])
     found = []
+    _read_tree(tree, found)
+    known = {name.lower() for name in found}
     for name in duck.get_table_names(sql, qualified=True):
         name = _ALIAS_RE.sub('', name.strip())
         parts = []
@@ -401,7 +449,8 @@ def query_tables(conn, sql):
             if part.startswith('"'):
                 part = part[1:-1].replace('""', '"')
             parts.append(part)
-        found.append('.'.join(parts))
+        if '.'.join(parts).lower() not in known:
+            found.append('.'.join(parts))
     return found
 
 

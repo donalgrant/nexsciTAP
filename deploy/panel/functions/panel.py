@@ -253,12 +253,15 @@ def tap(query, timeout=50, anonymous=False):
     return list(csv.DictReader(io.StringIO(text))), took
 
 
-def service_get(path, params, n=65536, timeout=40):
-    """(status, the first n bytes of the answer) for a GET on the service through the panel's door."""
+def service_get(path, params, n=65536, timeout=40, anonymous=False):
+    """(status, the first n bytes of the answer) for a GET on the service through the panel's door;  anonymous, as nobody in particular."""
     if not SECRET:
         raise ServiceError('The panel has no way into the service yet (no panel secret set).')
-    url = SERVICE_URL + path + '?' + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={'X-Panel-Secret': SECRET, 'User-Agent': 'aiab-panel'})
+    url = SERVICE_URL + path + ('?' + urllib.parse.urlencode(params) if params else '')
+    headers = {'X-Panel-Secret': SECRET, 'User-Agent': 'aiab-panel'}
+    if anonymous:
+        headers['X-Panel-Anonymous'] = '1'
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read(n)
@@ -3704,15 +3707,85 @@ def set_access(folder, groups, who):
     return {'folder': folder, 'groups': after, 'note': 'The service sees the change within about five minutes.'}
 
 
+PRIVATE_TABLES_TRIED = 3                # private tables whose every way in the canary tries as nobody, on every run
+
+
 def hidden_check(private):
-    """The canary's question:  is every private table out of sight of someone with no groups?"""
+    """
+    The canary's question:  is every private table out of sight of someone
+    with no groups?  None may be listed.  And for the first few, every way
+    in is tried as nobody in particular (hidden_ways):  a query on the
+    table, and for an image collection its links, file, cutout, preview and
+    the image search.  (Until 13 December 2026 only the listing was asked.)
+    """
     rows, took = tap("SELECT table_name FROM TAP_SCHEMA.tables WHERE schema_name = 'main'", timeout=40, anonymous=True)
     seen = {r['table_name'] for r in rows}
     leaked = sorted(t for t in private if t in seen)
-    out = {'ms': int(took * 1000), 'got': len(leaked), 'expected': 0, 'ok': not leaked}
+    began, open_ways, tried = time.time(), [], 0
+    for table in sorted(private)[:PRIVATE_TABLES_TRIED]:
+        try:
+            ways = hidden_ways(table)
+        except ServiceError as e:
+            open_ways.append(f'{table} could not be tried ({e})')
+            continue
+        tried += len(ways)
+        open_ways += [f'{table}:  {name}' for name, shut in ways if not shut]
+    out = {'ms': int(took * 1000) + int((time.time() - began) * 1000), 'got': len(leaked) + len(open_ways), 'expected': 0,
+           'ok': not leaked and not open_ways, 'tried': tried}
+    said = []
     if leaked:
-        out['error'] = 'listed to nobody in particular:  ' + ', '.join(leaked)
+        said.append('listed to nobody in particular:  ' + ', '.join(leaked))
+    if open_ways:
+        said.append('answered to nobody in particular:  ' + ';  '.join(open_ways))
+    if said:
+        out['error'] = '.  '.join(said)[:400]
     return out
+
+
+def hidden_ways(table):
+    """
+    [(a way in, whether it is shut to nobody in particular)] for one private
+    table.  The panel, which sees everything, first reads one image of it
+    to have something to ask for;  a table that is no image collection is
+    asked only as a table.
+    """
+    if not re.fullmatch(r'\w+', table or ''):
+        raise ServiceError('not a table name')
+    ways = []
+    try:
+        tap(f'SELECT TOP 1 * FROM {table}', timeout=30, anonymous=True)
+        ways.append(('a query on it', False))
+    except ServiceError as e:
+        if 'error document' not in str(e) and 'answered 4' not in str(e):
+            raise                                           # no answer at all is no proof either way
+        ways.append(('a query on it', True))
+    try:
+        rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, access_url, s_ra, s_dec FROM {table} ORDER BY access_estsize, obs_publisher_did', timeout=30)
+    except ServiceError:
+        return ways                                         # not an image collection
+    if not rows or not rows[0].get('obs_publisher_did'):
+        return ways
+    ident, address = rows[0]['obs_publisher_did'], rows[0].get('access_url') or ''
+    lon, lat = rows[0].get('s_ra') or '0', rows[0].get('s_dec') or '0'
+    name = ident.encode()
+
+    def ask(path, params):
+        return service_get(path, params, anonymous=True)
+    status, body = ask('/datalink/links', {'ID': ident})
+    ways.append(('its links', b'NotFoundFault' in body and b'/preview/image' not in body and b'#cutout' not in body))
+    status, body = ask('/soda/sync', {'ID': ident, 'CIRCLE': f'{lon} {lat} 0.001'})
+    ways.append(('a cutout', status == 404))
+    status, body = ask('/preview/image', {'ID': ident, 'SIZE': '64'})
+    ways.append(('a preview', status == 404))
+    status, body = ask('/sia/query', {'ID': ident, 'MAXREC': '5'})
+    ways.append(('the image search', b'<TR>' not in body))
+    rows, _ = tap(f"SELECT count(*) AS n FROM ivoa.obscore WHERE obs_publisher_did = '{ident.replace(chr(39), chr(39) * 2)}'", timeout=30, anonymous=True)
+    ways.append(('its rows in ivoa.obscore', int(rows[0]['n']) == 0))
+    own = urllib.parse.urlsplit(address)
+    if own.netloc == urllib.parse.urlsplit(SERVICE_URL).netloc and own.path.startswith('/data/'):
+        status, body = ask(own.path, {})
+        ways.append(('its file', status == 404))
+    return ways
 
 
 VIEWS['people'] = view_people

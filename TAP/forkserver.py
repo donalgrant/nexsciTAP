@@ -73,6 +73,16 @@ from xml.sax.saxutils import escape as _xml_escape
 
 PRIVATE_FILES = ('upload_*.vot', 'worker', 'abort')
 
+
+def _groups(said):
+    """
+    The groups a header names:  whole names between commas, each a well-formed one, and no
+    others.  A name that is not well formed names no group;  it used to be read for the
+    well-formed pieces in it, so "team.g" made its holder a member of "g" (review of
+    13 December 2026).
+    """
+    return [g for g in (part.strip() for part in (said or '').split(',')) if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', g)]
+
 # How long the address of an image's picture, as its links give it, may be used by whoever holds it
 # (Handler._preview_sig):  long enough for a portal's download to fetch it after reading the links.
 PREVIEW_SIG_SECONDS = 15 * 60
@@ -207,7 +217,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         os.environ.pop('TAP_SEE_ALL', None)
         if '@' in owner and owner == said.strip() and client not in self.shared_clients:
             _FROM, client = client, owner
-            groups = re.findall(r'[A-Za-z0-9_-]{1,40}', self.headers.get('X-Groups', '') or '')
+            groups = _groups(self.headers.get('X-Groups', ''))
             os.environ['TAP_GROUPS'] = ','.join(sorted(set(groups))[:20])
         elif client == 'panel' and not self.headers.get('X-Panel-Anonymous'):
             os.environ['TAP_SEE_ALL'] = '1'
@@ -217,7 +227,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # passes on (deploy/fargate/firefly-adapter).  Read from a shared client only, and only
         # with an account named:  a person browsing anonymously has their address as their name.
         if client in self.shared_clients and '@' in _FOR:
-            groups = re.findall(r'[A-Za-z0-9_-]{1,40}', self.headers.get('X-Portal-Groups', '') or '')
+            groups = _groups(self.headers.get('X-Portal-Groups', ''))
             os.environ['TAP_GROUPS'] = ','.join(sorted(set(groups))[:20])
         return client
 
@@ -851,6 +861,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise cutout.Nothing()
                 if not self._admit_image():
                     raise cutout.CutoutError('This service is making as many cutouts and previews as it makes at once.  Try again shortly.', 503)
+                if not self._own_file_named(address):
+                    raise cutout.CutoutError('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
                 read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
                 self._out_of_time('/soda/sync', client, started, asked, read)
                 body, about = cutout.cut(read, int(hdu or 0), region, address)
@@ -955,7 +967,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sys.stderr.write(f'datalink: the images were not looked up: {e!r}\n')
                 return refuse('The images could not be looked up.  Try again shortly.', 503)
 
-            body = datalink.links(base, idents, found, overflow, public=public, sign=self._preview_sig)
+            body = datalink.links(base, idents, found, overflow, public=public, sign=self._sign_or_not())
             self.send_response(200)
             self.send_header('Content-Type', datalink.CONTENT_TYPE)
             self.send_header('Content-Length', str(len(body)))
@@ -976,21 +988,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _signing_key(self):
         """
         The key that signs pictures' addresses:  made once, in the shared work area, so every
-        task and every restart knows it.  A hidden file, which _static never serves.
+        task and every restart knows it.  A hidden file, which _static never serves.  It is
+        written whole beside its place and linked in, so no task ever reads a part of it, and a
+        file that is not a key (empty, cut short) is replaced (review of 13 December 2026:  made
+        in two steps, an empty one stopped every links document).
         """
         path = os.path.join(self.workdir, '.preview-key')
+        for _ in range(3):
+            try:
+                with open(path) as f:
+                    key = f.read().strip()
+                if re.fullmatch(r'[0-9a-f]{64}', key):
+                    return key.encode()
+                os.unlink(path)                         # not a key:  make another
+            except FileNotFoundError:
+                pass
+            new = f'{path}.{os.getpid()}.{os.urandom(4).hex()}'
+            fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    f.write(os.urandom(32).hex())
+                try:
+                    os.link(new, path)                  # fails if another task's is there first:  then theirs is read
+                except FileExistsError:
+                    pass
+            finally:
+                os.unlink(new)
+        raise OSError('no key for pictures could be made or read')
+
+    def _sign_or_not(self):
+        """The signer the links are given:  _preview_sig, or None (unsigned addresses) if there is no key to sign with."""
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, 'w') as f:
-                f.write(os.urandom(32).hex())
-        with open(path) as f:
-            key = f.read().strip()
-        if len(key) < 32:
-            raise OSError('the key for pictures is too short')
-        return key.encode()
+            self._signing_key()
+            return self._preview_sig
+        except OSError as e:
+            sys.stderr.write(f'links: the pictures\' addresses are not signed: {e!r}\n')
+            return None
 
     def _preview_sig(self, ident, now=None):
         """A signature for the pictures of this image, good for PREVIEW_SIG_SECONDS:  "<until>.<hex>"."""
@@ -1028,7 +1061,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         from TAP import cutout, preview
         started = time.time()
         client = self._client()
-        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+        # Not the signature:  whoever reads the record within its time would hold a working address.
+        asked = ' '.join(f'{k}={v}' for k, v in pairs if k.upper() != 'SIG')[:500]
 
         def refuse(message, status):
             self._refuse(message, None, status=status)
@@ -1072,7 +1106,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 note_signed = True
             else:
                 note_signed = False
-            if row is None:
+            if row is None or not self._own_file_named(row[1], see_all=note_signed):
                 return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
             _, address, hdu = row
 
@@ -1147,28 +1181,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _listing(self, rel):
         """
-        (listed, private):  is /data/<rel> the access_url of an image of ivoa.obscore that this
-        request may see, and is its table a private one (a label in the catalog's aiab.access)?
+        (listed, private):  is /data/<rel> the access_url of an image that this request may see
+        IN THE TABLE WHOSE FOLDER HOLDS IT, and is that table a private one (a label in the
+        catalog's aiab.access)?  The table is the folder's own, not any table of ivoa.obscore:
+        a row of a public table that named a file under a private table's folder would otherwise
+        hand that file to everyone (review of 13 December 2026;  no ingest makes such a row, and
+        nothing refused one).
         """
         from TAP import duckdbsupport
         from TAP.configparam import configParam
         info = configParam(self.conf).connectInfo
-        if str(info.get('dbms', '')).lower() != 'duckdb':
-            return False
+        table = rel.split('/', 1)[0]
+        if str(info.get('dbms', '')).lower() != 'duckdb' or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', table):
+            return False, False
         addresses = [f'{scheme}://{host}/data/{rel}' for host in self.own_hosts for scheme in ('https', 'http')]
         if not addresses:
             return False, False
         conn = duckdbsupport.connect(info)
         try:
             cursor = conn.cursor()
-            cursor.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa' AND view_name = 'obscore'")
+            cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ? "
+                           "AND column_name = 'access_url'", [table])
             if not cursor.fetchone()[0]:
                 return False, False
             marks = ', '.join('?' for _ in addresses)
-            cursor.execute(f'SELECT count(*) FROM ivoa.obscore WHERE access_url IN ({marks})', addresses)
+            cursor.execute(f'SELECT count(*) FROM main."{table}" WHERE access_url IN ({marks})', addresses)
             if not cursor.fetchone()[0]:
                 return False, False
-            table = rel.split('/', 1)[0]
             cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'aiab' AND table_name = 'access'")
             if not cursor.fetchone()[0]:
                 return True, False
@@ -1176,6 +1215,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True, bool(cursor.fetchone()[0])
         finally:
             conn.close()
+
+    def _own_file_named(self, address, see_all=False):
+        """
+        For a cutout or a picture:  if the image's address is a file of this service (/data/... on
+        one of its names), is it named by the table whose folder holds it, as this request sees
+        that table (see_all:  as the signed address of a picture is looked up)?  Any other address
+        is another archive's, and is as the row gives it.
+        """
+        parts = urlsplit(address or '')
+        if not (parts.path.startswith('/data/') and parts.hostname in self.own_hosts):
+            return True
+        if see_all:
+            os.environ['TAP_SEE_ALL'] = '1'
+        try:
+            return self._listing(unquote(parts.path[len('/data/'):]))[0]
+        except Exception as e:
+            sys.stderr.write(f'an image file was not looked up in its own table: {e!r}\n')
+            return False
+        finally:
+            if see_all:
+                os.environ.pop('TAP_SEE_ALL', None)
 
     def _choices(self, columns, most):
         """{column: its distinct values in ivoa.obscore, at most `most`}, for the image search's description of itself."""

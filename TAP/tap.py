@@ -713,6 +713,9 @@ class Tap:
                 self.__printError__('votable', 'Job not found: ' + self.id,
                                     errcode='404')
 
+            if self.request_method in ('POST', 'PUT', 'DELETE'):
+                jobworker.claim(self.userWorkdir, jobworker.holder(os.environ.get('TAP_CLIENT'), os.environ.get('TAP_USER')))
+
             if ((self.tapcontext == 'async') and
                     (self.statuskey.strip('/') == '') and
                     ((self.request_method == 'DELETE') or

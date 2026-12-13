@@ -162,6 +162,25 @@ def yours(jobdir, client):
         return False
 
 
+def claim(jobdir, client):
+    """
+    A signed-in person who changes an anonymous job (runs it, sets its parameters) makes it
+    theirs, before anything is done:  its status and result are then nobody else's.  Without
+    this, someone could make a job naming a private table as nobody, have a member's browser
+    run it (a form posted from another page of the same site carries the member's session),
+    and read the result with the job's id (review of 13 December 2026).  Nothing for an
+    anonymous client, or a job that has an owner.
+    """
+    if not client:
+        return
+    try:
+        fd = os.open(os.path.join(jobdir, OWNER), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return
+    with os.fdopen(fd, 'w') as f:
+        f.write(client)
+
+
 def owner(jobdir):
     """
     (host, pid, seconds since last sign of life), or None if not recorded.

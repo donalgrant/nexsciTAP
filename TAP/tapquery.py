@@ -595,6 +595,8 @@ class tapQuery:
         if str(self.dbms).lower() == 'duckdb' and self.tap_schema.lower() != 'none':
             try:
                 engine = duckdbsupport.query_tables(self.conn, footprint.plain(self.sql))
+            except duckdbsupport.NotAllowed as e:
+                raise Exception(str(e))
             except Exception as e:
                 raise Exception('The query could not be read for its tables:  ' + str(e).split('\n')[0])
             known = {t.lower() for t in tables}

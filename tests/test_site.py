@@ -114,9 +114,9 @@ def test_the_proxy_tells_the_portal_who_its_viewer_is():
     assert 'proxy_set_header X-Forwarded-User $portal_user;' in portal
     # A signed-in person's groups go to Firefly with them, and from nowhere else.
     assert 'proxy_set_header X-Forwarded-Groups $portal_groups;' in portal
-    assert "map $http_x_user $portal_groups {\n    ''      '';\n    default $http_x_groups;\n}" in conf
+    assert "map $door_user $portal_groups {\n    ''      '';\n    default $door_groups;\n}" in conf
     # The account where the door named one, and otherwise the viewer's address.
-    assert re.search(r"map \$http_x_user \$portal_user \{\s+''\s+\$viewer_ip;\s+default \$http_x_user;", conf)
+    assert re.search(r"map \$door_user \$portal_user \{\s+''\s+\$viewer_ip;\s+default \$door_user;", conf)
     # Firefly writes the browser's addresses from X-Forwarded-Host:  it must stay the public name,
     # so the proxy may only take away what a viewer sent, never write a name of its own.
     assert re.findall(r'proxy_set_header X-Forwarded-Host [^;]*;', portal) == ['proxy_set_header X-Forwarded-Host "";']
@@ -165,12 +165,20 @@ def test_the_proxy_believes_only_an_address_or_the_panel_as_the_viewer():
                 return hit.group('said') if value == '$said' else value.strip('"')
         return 'unverified'
     assert viewer('127.0.0.1', '') == ''                      # Firefly's own requests:  the portal
+    for said in ('panel', '131.215.9.9', 'health'):           # and whatever a request inside the task says of itself
+        assert viewer('127.0.0.1', said) == '', said
     assert viewer('172.31.1.2', '131.215.9.9') == '131.215.9.9'
     assert viewer('172.31.1.2', 'panel') == 'panel'
     for said in ('', 'health', '127.0.0.1x', 'firefly', 'a@b.edu', '1.2.3.4, 5.6.7.8'):
         assert viewer('172.31.1.2', said) == 'unverified', said
     # Every route to the TAP server sends what the map made of it.
     assert conf.count('proxy_pass http://127.0.0.1:8081;') == conf.count('proxy_pass http://127.0.0.1:8081;\n        proxy_set_header X-Viewer-IP $viewer_ip;')
+    # And what only the door may say goes on from the door's side alone, on every such route (13 December 2026).
+    named = ('proxy_set_header X-Viewer-IP $viewer_ip;\n        proxy_set_header X-User $door_user;\n'
+             '        proxy_set_header X-Groups $door_groups;\n        proxy_set_header X-Panel-Anonymous $door_anonymous;')
+    assert conf.count(named) == conf.count('proxy_set_header X-Viewer-IP $viewer_ip;') >= conf.count('proxy_pass http://127.0.0.1:8081;')
+    for name, header in (('door_user', 'http_x_user'), ('door_groups', 'http_x_groups'), ('door_anonymous', 'http_x_panel_anonymous')):
+        assert f'map $remote_addr ${name} {{\n    "127.0.0.1"   "";\n    default       ${header};\n}}' in conf
 
 
 def test_https_to_the_load_balancer_is_off_until_both_settings_are_given():

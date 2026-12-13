@@ -101,6 +101,8 @@ CASES = [
     ('8.8.8.8', '/preview/image', {}),                                       # 27 outside, a picture
     ('44.1.1.1', '/preview/other', {}),                                      # 28 a task, another path
     ('44.1.1.1', '/data/hops/a.fits', {':method': 'POST'}),                  # 29 a task, not a fetch
+    ('44.1.1.1', '/preview/image', {':method': 'POST'}),                     # 30 the same, for a picture
+    ('44.1.1.1', '/preview/image/', {}),                                     # 31 a task, nearly the path
 ]
 
 
@@ -116,7 +118,7 @@ def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
     assert said[23] == ('in', None, None, '134.4.64.176') and said[24][0] == 401
     assert said[25] == ('in', None, None, '127.0.0.1')                # in as the portal, naming nobody
     assert said[26] == ('in', None, None, '127.0.0.1')
-    for i in (27, 28, 29):
+    for i in (27, 28, 29, 30, 31):
         assert said[i] == (403, None), (i, said[i])
 
 
@@ -144,6 +146,7 @@ def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
     assert said[14] == (401, None)
     assert said[16] == ('in', None, None, '127.0.0.1') and said[18] == ('in', None, None, 'panel')
     assert said[26] == ('in', None, None, '127.0.0.1') and said[27] == (401, None) and said[28] == (401, None)
+    assert said[29] == (401, None) and said[30] == (401, None) and said[31] == (401, None)
 
 
 def test_the_switch_is_a_stack_setting_and_off_by_default():

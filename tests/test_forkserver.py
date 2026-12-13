@@ -1194,7 +1194,7 @@ def test_a_portal_passes_on_its_signed_in_persons_groups(monkeypatch):
     assert owner[0] == "bob@example.edu" and owner[2] == "a"
     # Only plain names, and the portal never sees everything.
     odd = _said({"Authorization": "Bearer alice@example.edu", "X-Portal-Groups": "a'; drop table x; --,b c"})
-    assert set(odd[2].split(",")) <= {"a", "drop", "table", "x", "--", "b", "c"} and odd[3] is None
+    assert odd[2] == "" and odd[3] is None             # a name that is not well formed names no group (13 December 2026)
 
 
 def test_a_portal_persons_job_is_theirs_alone(owner_server):
