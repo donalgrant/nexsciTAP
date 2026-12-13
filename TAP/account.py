@@ -121,7 +121,7 @@ def groups_of(token):
     """The groups a sign-in names (only after who() has had Cognito vouch for it)."""
     said = claims(token).get('cognito:groups') or []
     group = tool().GROUP
-    return sorted({g for g in said if isinstance(g, str) and group.fullmatch(g)})[:20]
+    return sorted({g for g in said if isinstance(g, str) and group.fullmatch(g)})[:tool().MOST_GROUPS]
 
 
 SESSION_KEY = 's-'              # a browser's session in the door's store;  tokens are under 't-'
@@ -283,9 +283,12 @@ def end_session(kvs, arn, user, ident):
 def cookie(token, until=None, now=None):
     """The Set-Cookie value:  the session, or (token None) its removal."""
     if token is None:
-        return f'{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax'
+        return f'{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict'
     age = max(0, int(until - (now or time.time())))
-    return f'{SESSION_COOKIE}={token}; Path=/; Max-Age={age}; HttpOnly; Secure; SameSite=Lax'
+    # Strict (security review of 12 December 2026, item 7;  Lax until then):  a link followed from
+    # another site, a query in it among them, arrives without the session, so it cannot run as the
+    # person.  The account host is the same site (caltech.edu), so the handoff still carries it.
+    return f'{SESSION_COOKIE}={token}; Path=/; Max-Age={age}; HttpOnly; Secure; SameSite=Strict'
 
 
 def theirs(kvs, arn, user):
@@ -302,6 +305,24 @@ def theirs(kvs, arn, user):
     return sorted(out, key=lambda t: -t['made'])
 
 
+EXPIRED_KEPT = 7 * 86400        # an expired token stays listed on the page this long, then goes
+
+
+def sweep(kvs, arn, user=None, now=None, most=40):
+    """
+    Remove tokens that expired more than EXPIRED_KEPT ago:  the person's, or
+    (user None) anyone's.  Until 12 December 2026 nothing removed them
+    (security review, item 5).  Returns how many went.
+    """
+    at = tool()
+    now = now or time.time()
+    gone = [k for k, kept in at.held(kvs, arn)
+            if (user is None or kept.get('user') == user) and kept.get('until', 0) <= now - EXPIRED_KEPT][:most]
+    if gone:
+        at.change(kvs, arn, deletes=gone)
+    return len(gone)
+
+
 def act(kvs, arn, user, asked, groups=()):
     """
     Do what the page asked, for this person.  Returns (status, answer).
@@ -314,7 +335,8 @@ def act(kvs, arn, user, asked, groups=()):
         return 200, {'user': user, 'groups': list(groups), 'tokens': theirs(kvs, arn, user), 'most': MOST_TOKENS,
                      'mostDays': at.MOST_DAYS}
     if action == 'make':
-        name = ' '.join(str(asked.get('name') or '').split())[:60]
+        said = str(asked.get('name') or '')
+        name = at.plain(said)
         try:
             days = int(DAYS if asked.get('days') in (None, '') else asked['days'])
         except (TypeError, ValueError):
@@ -323,11 +345,19 @@ def act(kvs, arn, user, asked, groups=()):
             return 400, {'error': f'A token lasts 1 to {at.MOST_DAYS} days.'}
         if not name:
             return 400, {'error': 'Give the token a name, so that you know it again (the laptop, a notebook, a script).'}
-        if re.search(r'[\x00-\x1f\x7f<>]', name):
-            return 400, {'error': 'A name may not hold < or >.'}
+        if re.search(r'[<>]', name) or any(not c.isprintable() for c in said):
+            return 400, {'error': 'A name may hold only printable characters, and not < or >.'}
+        sweep(kvs, arn, user)
         if sum(not t['expired'] for t in theirs(kvs, arn, user)) >= MOST_TOKENS:
             return 400, {'error': f'You have {MOST_TOKENS} tokens in force, the most one person may hold.  Revoke one first.'}
         token = at.make(kvs, arn, user, list(groups), days, name)
+        # Requests at once could each have counted room (security review of 12 December 2026,
+        # item 5):  count again with this one in, and take it back if the person is now over.
+        mine = sorted((kept.get('made', 0), k) for k, kept in at.held(kvs, arn)
+                      if kept.get('user') == user and kept.get('until', 0) > time.time())
+        if len(mine) > MOST_TOKENS:
+            at.change(kvs, arn, deletes=[at.key_of(token)])
+            return 409, {'error': f'You have {MOST_TOKENS} tokens in force, the most one person may hold.  Revoke one first.'}
         return 200, {'token': token, 'id': at.key_of(token)[len(at.PREFIX):len(at.PREFIX) + SHOWN],
                      'tokens': theirs(kvs, arn, user)}
     if action == 'revoke':

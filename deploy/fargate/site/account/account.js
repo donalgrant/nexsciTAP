@@ -81,7 +81,10 @@
     const q = new URLSearchParams(location.search);
     if (q.get('error')) {
       history.replaceState(null, '', '/account/');
-      main(`<div class="notice err">Sign-in was refused:  ${esc(q.get('error_description') || q.get('error'))}.</div><p><button class="act main" id="in">Sign in</button></p>`);
+      // Our own words, not the address's:  anyone can send a person a link to this page with text of
+      // their choosing in error_description (security review of 12 December 2026, item 5).
+      const code = /^[a-z_]{1,40}$/.test(q.get('error')) ? ` (${q.get('error')})` : '';
+      main(`<div class="notice err">Sign-in did not finish${esc(code)}.  Try again;  if it goes on failing, write to the service's administrator.</div><p><button class="act main" id="in">Sign in</button></p>`);
       $('#in').onclick = goSignIn;
       return false;
     }

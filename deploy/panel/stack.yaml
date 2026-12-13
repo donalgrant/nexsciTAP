@@ -30,7 +30,7 @@ Parameters:
     NoEcho: true
     Default: ''
     Description: >-
-      The same value as the service stack's PanelSecret.  The functions send it to get
+      The secret whose SHA-256 is the service stack's PanelSecretHash.  The functions send it to get
       through the service's access check.  Empty:  the canary and the table details wait.
   AdminCidr:
     Type: String

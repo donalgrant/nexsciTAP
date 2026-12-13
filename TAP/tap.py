@@ -635,7 +635,19 @@ class Tap:
 
 
             try:
-                self.userWorkdir = tempfile.mkdtemp(prefix='tap_', dir=tapdir)
+                # An anonymous job is anyone's who has its id, so the id is
+                # 128 random bits (security review of 12 December 2026, item 7:
+                # mkdtemp's eight characters were about 41).
+                import secrets
+                for _ in range(8):
+                    try:
+                        self.userWorkdir = os.path.join(tapdir, 'tap_' + secrets.token_hex(16))
+                        os.mkdir(self.userWorkdir, 0o700)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise OSError('no free job id')
 
             except Exception as e:
                 self.msg = 'tempfile.mkdtemp exception: ' + str(e)
@@ -3580,7 +3592,7 @@ class Tap:
 
         # The image collections as ivoa.obscore, where the service has any.
         images = (str(self.config.connectInfo.get('dbms', '')).lower() == 'duckdb'
-                  and sia.served(self.config.connectInfo))
+                  and sia.public(self.config.connectInfo))
         if images:
             print ('    <!-- ivoa.obscore:  the image collections in the ObsCore data model -->')
             print (sia.DATA_MODEL)

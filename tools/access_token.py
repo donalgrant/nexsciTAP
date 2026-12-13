@@ -31,6 +31,19 @@ PREFIX = 't-'                   # a token's key in the store;  the tasks' addres
 MOST_DAYS = 366
 USER = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+')
 GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
+MOST_GROUPS = 16                # a token's groups:  with the rest, well inside the store's 1 KB a value
+MOST_VALUE = 1024               # bytes:  the most the door's store keeps under one key
+
+
+def plain(text, most=60):
+    """A name as it is kept:  one line of printable characters, spaces collapsed (security review of
+    12 December 2026, item 5:  nothing that would act on the terminal of an administrator who lists it)."""
+    return ' '.join(''.join(c for c in str(text) if c.isprintable()).split())[:most]
+
+
+def shown(text):
+    """For a terminal:  anything not printable written as an escape, never as itself."""
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() for c in str(text))
 
 
 def key_of(token):
@@ -76,13 +89,18 @@ def make(kvs, arn, user, groups=(), days=90, name='', now=None):
     for g in groups:
         if not GROUP.fullmatch(g):
             raise ValueError(f'not a group name (letters, digits, _ and -): {g!r}')
+    if len(groups) > MOST_GROUPS:
+        raise ValueError(f'a token carries at most {MOST_GROUPS} groups')
     if not 1 <= days <= MOST_DAYS:
         raise ValueError(f'a token lasts 1 to {MOST_DAYS} days')
     now = int(now or time.time())
     token = 'aiab_' + secrets.token_urlsafe(32)
     kept = {'user': user, 'groups': groups, 'until': now + days * 86400, 'made': now,
-            'name': ' '.join(str(name).split())[:60]}
-    change(kvs, arn, puts=[(key_of(token), json.dumps(kept, separators=(',', ':')))])
+            'name': plain(name)}
+    value = json.dumps(kept, separators=(',', ':'))
+    if len(value.encode()) > MOST_VALUE:
+        raise ValueError('the token\'s groups and name are too long for the store (1 KB a token)')
+    change(kvs, arn, puts=[(key_of(token), value)])
     return token
 
 
@@ -106,8 +124,8 @@ def show(key, kept, now=None):
     now = now or time.time()
     left = (kept.get('until', 0) - now) / 86400
     when = f'{left:.0f} days left' if left > 0 else 'EXPIRED'
-    return (f"{key[len(PREFIX):len(PREFIX) + 12]}  {kept.get('user', '?'):32s} {when:14s} "
-            f"groups={','.join(kept.get('groups', [])) or '-'}  {kept.get('name', '')}")
+    return (f"{key[len(PREFIX):len(PREFIX) + 12]}  {shown(kept.get('user', '?')):32s} {when:14s} "
+            f"groups={shown(','.join(kept.get('groups', []))) or '-'}  {shown(kept.get('name', ''))}")
 
 
 def store_arn(name):

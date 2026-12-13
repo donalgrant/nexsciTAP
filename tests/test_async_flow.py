@@ -210,3 +210,10 @@ def test_async_detach_does_not_signal_the_web_server():
         "web server child serving the request; killing it drops the "
         "response and, behind a proxy, poisons the upstream connection."
     )
+
+
+def test_a_job_id_is_128_random_bits(tap_server):
+    # An anonymous job is anyone's who has its id (security review of 12 December 2026, item 7).
+    import re
+    ids = {_submit(tap_server).rstrip('/').rsplit('/', 1)[-1] for _ in range(2)}
+    assert len(ids) == 2 and all(re.fullmatch(r'tap_[0-9a-f]{32}', i) for i in ids)

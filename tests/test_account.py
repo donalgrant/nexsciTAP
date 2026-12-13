@@ -137,7 +137,7 @@ def test_a_session_is_kept_by_its_hash_and_handed_out_only_as_a_cookie():
     assert key == 's-' + hashlib.sha256(token.encode()).hexdigest() and key[2:].startswith(ident)
     assert token not in value and json.loads(value)['groups'] == ['cosmos']
     c = account.cookie(token, until, now=1000)
-    assert c.startswith(f'__Host-aiab_session={token};') and 'Domain' not in c and 'Path=/;' in c and 'HttpOnly' in c and 'Secure' in c and 'SameSite=Lax' in c
+    assert c.startswith(f'__Host-aiab_session={token};') and 'Domain' not in c and 'Path=/;' in c and 'HttpOnly' in c and 'Secure' in c and 'SameSite=Strict' in c
     assert f'Max-Age={account.SESSION_HOURS * 3600}' in c
     assert 'Max-Age=0' in account.cookie(None)
     # A session is no access token:  the account page does not list it.
@@ -259,3 +259,63 @@ def test_a_store_that_cannot_be_read_is_a_fault_not_a_bad_code():
     code = account.start_handoff(s, 'arn', 'alice@example.edu')
     with pytest.raises(Exception, match='no GetKey'):
         account.redeem(s, 'arn', code)
+
+
+# ---- security review of 12 December 2026, item 5 ---------------------------
+
+def test_requests_at_once_cannot_pass_the_cap(monkeypatch):
+    # Two requests that both counted room:  the second to write takes its own back.
+    s = Store()
+    for i in range(account.MOST_TOKENS - 1):
+        assert account.act(s, 'arn', 'alice@example.edu', {'action': 'make', 'name': f't{i}'})[0] == 200
+    at = account.tool()
+    make = at.make
+
+    def both(kvs, arn, user, groups, days, name):
+        make(kvs, arn, user, groups, days, 'the other request')       # the other one, written meanwhile
+        return make(kvs, arn, user, groups, days, name)
+    monkeypatch.setattr(at, 'make', both)
+    status, out = account.act(s, 'arn', 'alice@example.edu', {'action': 'make', 'name': 'this one'})
+    assert status == 409 and 'Revoke one' in out['error']
+    assert len(s.items) == account.MOST_TOKENS
+
+
+def test_tokens_long_expired_are_swept_and_recent_ones_shown():
+    import time
+    s = Store()
+    at = account.tool()
+    at.make(s, 'arn', 'alice@example.edu', [], 1, 'old', now=time.time() - 30 * 86400)
+    at.make(s, 'arn', 'alice@example.edu', [], 1, 'yesterday', now=time.time() - 2 * 86400)
+    at.make(s, 'arn', 'bob@example.edu', [], 1, 'his', now=time.time() - 30 * 86400)
+    assert account.sweep(s, 'arn', 'alice@example.edu') == 1
+    assert sorted(v['name'] for v in map(json.loads, s.items.values())) == ['his', 'yesterday']
+    assert account.sweep(s, 'arn') == 1
+
+
+@pytest.mark.parametrize('name', ['line\nbreak', 'bell\x07', 'right‮to left', 'esc\x1b[2J'])
+def test_a_name_with_what_a_terminal_would_act_on_is_refused(name):
+    s = Store()
+    status, out = account.act(s, 'arn', 'alice@example.edu', {'action': 'make', 'name': name})
+    assert status == 400 and 'printable' in out['error'] and not s.items
+
+
+def test_the_administrators_list_shows_no_raw_control_characters():
+    at = account.tool()
+    line = at.show('t-' + 'a' * 64, {'user': 'a@b.edu', 'name': 'x\x1b[2Jy', 'groups': [], 'until': 4e9})
+    assert '\x1b' not in line and '\\x1b' in line
+
+
+def test_a_token_carries_a_bounded_number_of_groups_and_fits_the_store():
+    at = account.tool()
+    s = Store()
+    many = [f'g{i:02d}' + 'x' * 36 for i in range(at.MOST_GROUPS + 4)]
+    assert len(account.groups_of(jwt(**dict(GOOD, **{'cognito:groups': many})))) == at.MOST_GROUPS
+    with pytest.raises(ValueError):
+        at.make(s, 'arn', 'alice@example.edu', many, 1, 'a')
+    at.make(s, 'arn', 'a' * 50 + '@example.edu', many[:at.MOST_GROUPS], 1, 'n' * 60)
+    (value,) = s.items.values()
+    assert len(value.encode()) <= at.MOST_VALUE
+
+
+def test_the_cookie_is_strict():
+    assert 'SameSite=Strict' in account.cookie('aiabs_x', 4e9, 0) and 'SameSite=Strict' in account.cookie(None)

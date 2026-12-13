@@ -5,7 +5,7 @@
 #
 #   ADMIN_CIDR     the address ranges admitted to the panel, comma-separated,
 #                  e.g. 203.0.113.7/32 or 134.4.0.0/16,131.215.0.0/16
-#   PANEL_SECRET   the service stack's PanelSecret; leave out to keep the value
+#   PANEL_SECRET   the panel's secret;  the service stack's PanelSecretHash is its SHA-256 (leave out to keep the value)
 #                  the panel's stack already has (empty on a first deployment)
 #
 # Environment:  STACK (default aiab-panel), SERVICE_STACK (aiab-fargate),

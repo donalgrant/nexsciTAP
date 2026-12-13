@@ -40,7 +40,7 @@ def _run(outside, cases, tmp_path):
     text = open(STACK).read()
     code = text[text.index("      FunctionCode: !Sub |\n") + len("      FunctionCode: !Sub |\n"):text.index("  Distribution:")]
     code = (textwrap.dedent(code).replace('${AllowedCidr1}', '134.4.0.0/16').replace('${AllowedCidr2}', '131.215.0.0/16')
-            .replace('${PanelSecret}', 'panelsecret').replace('${OutsideAccess}', outside))
+            .replace('${PanelSecretHash}', '5038c7555dd6ff8eb15facee3767eb94693e70e7f55630269943676dca91b845').replace('${OutsideAccess}', outside))
     assert '${' not in code
     code = code.replace("import cf from 'cloudfront';",
                         "const STORE = %s;\nconst cf = {kvs: () => ({get: async (k) => { if (k in STORE) return STORE[k]; throw new Error('not found'); }})};"

@@ -3433,7 +3433,7 @@ TOKEN_STORE = os.environ.get('TOKEN_STORE', '')
 TOKEN_KEY = 't-'
 PERSON = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
 GROUP_NAME = re.compile(r'[A-Za-z0-9_-]{1,40}')
-MOST_GROUPS = 20
+MOST_GROUPS = 16                # as many as a token carries (tools/access_token.py):  the store keeps 1 KB a key
 
 
 def _pool():
@@ -3528,8 +3528,10 @@ def _groups_asked(body):
 
 def _find(email):
     """The pool's user for this email address, or None."""
+    # Case aside (security review of 12 December 2026, item 6):  the pool's usernames tell case
+    # apart, and a person is their address in lower case everywhere else.
     for p in people_list():
-        if p['email'] == email:
+        if str(p['email']).lower() == email.lower():
             return p
     return None
 
@@ -3621,7 +3623,11 @@ def sweep_sessions():
     """Remove browser sessions that have expired (the timer, every five minutes).  How many went."""
     if not TOKEN_STORE:
         return 0
-    gone = [k for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) <= time.time()]
+    now = time.time()
+    gone = [k for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) <= now]
+    # And tokens a week past their end, which the account page has stopped showing (security
+    # review of 12 December 2026, item 5:  until then nothing removed them).
+    gone += [k for k, v in tokens_held((TOKEN_KEY,)) if v.get('until', 0) <= now - 7 * 86400]
     tokens_change(deletes=gone[:50])
     return len(gone[:50])
 

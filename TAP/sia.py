@@ -46,6 +46,22 @@ def served(connectInfo):
         return []
 
 
+def public(connectInfo):
+    """
+    The public image tables of ivoa.obscore:  the capabilities name ObsCore
+    only if there is one, so a service whose collections are all private does
+    not say it has any (security review of 12 December 2026, item 5).  A
+    catalog made before that keeps no such list:  then all of them.
+    """
+    try:
+        with open(str(connectInfo.get('db')) + '.obscore.public') as f:
+            return [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return served(connectInfo)
+    except (OSError, TypeError):
+        return []
+
+
 def columns():
     """ObsCore's columns, in its order:  what a query returns."""
     return ['dataproduct_type', 'calib_level', 'obs_collection', 'obs_id', 'obs_publisher_did',

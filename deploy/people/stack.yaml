@@ -36,6 +36,18 @@ Parameters:
     MinValue: 1
     MaxValue: 24
     Description: How long a sign-in lasts.
+  CommandLineSignIn:
+    Type: String
+    Default: 'off'
+    AllowedValues: ['on', 'off']
+    Description: >-
+      'on' lets someone with the account's AWS credentials sign a person in
+      from the command line (ADMIN_USER_PASSWORD_AUTH), which the live checks
+      of the account page use.  Off except while such a check runs (security
+      review of 12 December 2026, item 5).
+
+Conditions:
+  CommandLine: !Equals [!Ref CommandLineSignIn, 'on']
 
 Resources:
   # The accounts are kept if the stack is deleted, and the pool cannot be
@@ -104,8 +116,12 @@ Resources:
       LogoutURLs:
         - !Sub https://${ServiceName}/account/
         - !Sub https://${AccountName}/account/
-      # The admin flow is for a test from the command line by someone with the account's AWS credentials.
-      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+      # The admin flow is for a test from the command line by someone with the account's AWS
+      # credentials, and only while CommandLineSignIn is on.
+      ExplicitAuthFlows: !If
+        - CommandLine
+        - [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+        - [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
       PreventUserExistenceErrors: ENABLED
       # What a person may change of themselves with the page's token:  not their address.
       WriteAttributes: [name]

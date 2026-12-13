@@ -321,3 +321,22 @@ def test_the_service_host_sends_the_account_page_away_but_keeps_the_session():
     assert "location.hostname === CONFIG.account" in js and "action: 'handoff'" in js and "credentials: 'include'" in js
     back = read(SITE, 'account', 'back', 'back.js')
     assert "!asked.startsWith('/account')" in back and "credentials: 'same-origin'" in back
+
+
+_REPO = __import__('pathlib').Path(__file__).resolve().parent.parent
+
+def test_the_account_page_shows_no_words_from_its_address():
+    # Security review of 12 December 2026, item 5:  error_description is anyone's text.
+    js = (_REPO / 'deploy' / 'fargate' / 'site' / 'account' / 'account.js').read_text()
+    assert 'error_description' not in js.replace("text of\n      // their choosing in error_description", '')
+
+
+def test_the_command_line_sign_in_is_off_unless_asked_for():
+    text = (_REPO / 'deploy' / 'people' / 'stack.yaml').read_text()
+    assert "CommandLineSignIn:\n    Type: String\n    Default: 'off'" in text
+    assert text.count('ALLOW_ADMIN_USER_PASSWORD_AUTH') == 1 and '- CommandLine' in text
+
+
+def test_the_door_holds_only_a_hash_of_the_panels_secret():
+    text = (_REPO / 'deploy' / 'fargate' / 'stack.yaml').read_text()
+    assert '${PanelSecret}' not in text and "var panel = '${PanelSecretHash}'" in text

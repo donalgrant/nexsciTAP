@@ -234,3 +234,73 @@ def test_the_engine_reads_names_without_touching_a_path(catalog, monkeypatch):
         ['https://example.invalid/x.parquet']
     assert sorted(duckdbsupport.query_tables(conn, 'SELECT * FROM aiab."access" a JOIN tap_upload__t1 u ON 1=1')) == \
         ['aiab.access', 'tap_upload__t1']
+
+
+# ---- security review of 12 December 2026, item 5 ---------------------------
+
+def test_obscore_all_private_is_not_listed_or_named_to_others(tmp_path, monkeypatch):
+    from TAP import sia
+    base = tmp_path / 'catalogs'
+    base.mkdir()
+    _images(base, 'secret_images', 3, {'groups': ['hops_team']})
+    db = tmp_path / 'catalog.duckdb'
+    _build(base, db)
+    assert sia.served({'db': str(db)}) == ['secret_images']          # the image search, links and cutouts know it
+    assert sia.public({'db': str(db)}) == []                          # the capabilities do not name ObsCore
+    cur = _as(db, monkeypatch).cursor()
+    cur.execute("SELECT count(*) FROM tap_schema.tables WHERE table_name = 'ivoa.obscore'")
+    assert cur.fetchone()[0] == 0
+    cur.execute("SELECT count(*) FROM tap_schema.columns WHERE table_name = 'ivoa.obscore'")
+    assert cur.fetchone()[0] == 0
+    cur = _as(db, monkeypatch, ['hops_team']).cursor()
+    cur.execute("SELECT count(*) FROM tap_schema.tables WHERE table_name = 'ivoa.obscore'")
+    assert cur.fetchone()[0] == 1
+    cur.execute('SELECT count(*) FROM ivoa.obscore')
+    assert cur.fetchone()[0] == 3
+
+
+def test_obscore_with_a_public_collection_is_named_and_its_widths_hide_the_private(tmp_path, monkeypatch):
+    from TAP import sia
+    base = tmp_path / 'catalogs'
+    base.mkdir()
+    _images(base, 'open_images', 4)
+    _images(base, 'secret_images_with_a_much_longer_name_than_the_other', 3, {'groups': ['hops_team']})
+    db = tmp_path / 'catalog.duckdb'
+    _build(base, db)
+    assert sia.public({'db': str(db)}) == ['open_images']
+    cur = _as(db, monkeypatch).cursor()
+    cur.execute("SELECT format FROM tap_schema.columns WHERE table_name = 'ivoa.obscore' AND column_name = 'obs_collection'")
+    wide = int(cur.fetchone()[0].rstrip('s'))
+    assert wide & (wide - 1) == 0                                     # a power of two:  not the private one's own width
+
+
+def test_a_label_on_a_table_named_with_table_is_read(tmp_path, monkeypatch):
+    base = tmp_path / 'catalogs'
+    base.mkdir()
+    _folder(base, 'named_private', 12, {'groups': ['hops_team']})
+    db = tmp_path / 'catalog.duckdb'
+    subprocess.run([sys.executable, str(TOOL), '--db', str(db), '--table', f'named_private={base}/named_private/*.parquet',
+                    '--require-column', 'hpx29', '--no-index-check'], check=True, capture_output=True, cwd=str(ROOT / 'tools'))
+    assert _listed(_as(db, monkeypatch)) == []
+    assert 'named_private' in _listed(_as(db, monkeypatch, ['hops_team']))
+
+
+def test_dropping_the_last_public_collection_hides_obscore_from_others(tmp_path, monkeypatch):
+    import shutil
+    from TAP import sia
+    base = tmp_path / 'catalogs'
+    base.mkdir()
+    _images(base, 'open_images', 4)
+    _images(base, 'secret_images', 3, {'groups': ['hops_team']})
+    db = tmp_path / 'catalog.duckdb'
+    _build(base, db)
+    shutil.rmtree(base / 'open_images')
+    subprocess.run([sys.executable, str(TOOL), '--db', str(db), '--discover', str(base), '--require-column', 'hpx29',
+                    '--drop-missing'], check=True, capture_output=True, cwd=str(ROOT / 'tools'))
+    assert sia.served({'db': str(db)}) == ['secret_images'] and sia.public({'db': str(db)}) == []
+    cur = _as(db, monkeypatch).cursor()
+    cur.execute("SELECT count(*) FROM tap_schema.tables WHERE table_name = 'ivoa.obscore'")
+    assert cur.fetchone()[0] == 0
+    cur = _as(db, monkeypatch, ['hops_team']).cursor()
+    cur.execute('SELECT count(*) FROM ivoa.obscore')
+    assert cur.fetchone()[0] == 3

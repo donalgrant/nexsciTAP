@@ -160,6 +160,34 @@ def unseal(con, ts):
     return access
 
 
+def obscore_label(access, members):
+    """
+    The label ivoa.obscore itself takes:  when every image collection in it is
+    private, the groups of them all, so that to anyone else it is not listed
+    and the capabilities do not name it (security review of 12 December 2026,
+    item 5);  None when any is public.  access is {table: groups}.
+    """
+    if not members or any(access.get(t) is None for t in members):
+        return None
+    return sorted({g for t in members for g in access[t]})
+
+
+def write_markers(db, members, access):
+    """
+    Beside the catalog:  db.obscore lists the image collections of
+    ivoa.obscore (the service's image search, links and cutouts read it);
+    db.obscore.public lists the public ones, which decide whether the
+    capabilities name ObsCore.  Without members, neither file.
+    """
+    for path, names in ((db + '.obscore', list(members)), (db + '.obscore.public', [t for t in members if access.get(t) is None])):
+        if names or (path.endswith('.public') and members):
+            with open(path + '.new', 'w') as f:
+                f.write(''.join(n + '\n' for n in names))
+            os.replace(path + '.new', path)
+        elif os.path.exists(path):
+            os.remove(path)
+
+
 # ObsCore 1.1's columns (IVOA ObsCore, table 6), in its order:  name, type
 # here, unit, utype, UCD, and what it is.  ivoa.obscore has every one of
 # them;  one that an image table lacks is null there.
@@ -242,15 +270,23 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
 
     standard = {n: rest for n, *rest in OBSCORE}
     names = [t for t, _ in members]
-    marks = ', '.join('?' for _ in names)
 
     for i, (cname, ctype) in enumerate((r[0], r[1]) for r in con.execute('DESCRIBE ivoa.obscore').fetchall()):
         dtype, fmt = tap_type(ctype)
         if dtype == 'char':
-            # As wide as the widest of the tables it is made of.
-            wide = con.execute(f"SELECT max(TRY_CAST(replace(format, 's', '') AS INTEGER)) FROM {ts}.columns "
-                               f"WHERE column_name = ? AND datatype = 'char' AND table_name IN ({marks})",
-                               [cname] + names).fetchone()[0]
+            # As wide as the widest of the tables it is made of;  a private one's width counts only
+            # rounded up to a power of two, so the listing does not tell its widths (security review
+            # of 12 December 2026, item 5).
+            def widest(among):
+                if not among:
+                    return 0
+                return con.execute(f"SELECT max(TRY_CAST(replace(format, 's', '') AS INTEGER)) FROM {ts}.columns "
+                                   f"WHERE column_name = ? AND datatype = 'char' AND table_name IN ({', '.join('?' for _ in among)})",
+                                   [cname] + among).fetchone()[0] or 0
+            shut = [t for t in names if t in private]
+            wide = widest([t for t in names if t not in private])
+            if shut:
+                wide = max(wide, 1 << max(0, int(widest(shut)) - 1).bit_length())
             fmt = f'{wide or 32}s'
         if cname in (ra, dec, 's_ra', 's_dec'):
             fmt = '14.8f'
@@ -404,7 +440,9 @@ def drop_missing(args):
                 tindex = (con.execute(f'SELECT max(table_index) FROM {ts}.tables').fetchone()[0] or 0) + 1
                 obscore_view(con, ts, images, args.racol, args.deccol, (args.require_column or [None])[0], tindex, access)
             members = [t for t, _ in images]
-        seal(con, ts, {n: g for n, g in access.items() if n not in {m for m, _ in gone}})
+        labels = {n: g for n, g in access.items() if n not in {m for m, _ in gone} and n != 'ivoa.obscore'}
+        shut = obscore_label(labels, members) if had else access.get('ivoa.obscore')
+        seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})))
         con.execute('CHECKPOINT')
     finally:
         con.close()
@@ -416,12 +454,7 @@ def drop_missing(args):
     if os.path.exists(args.db + '.files'):
         os.remove(args.db + '.files')               # what is served is no longer what the last full run listed
     if had:
-        if members:
-            with open(marker + '.new', 'w') as f:
-                f.write('\n'.join(members) + '\n')
-            os.replace(marker + '.new', marker)
-        elif os.path.exists(marker):
-            os.remove(marker)
+        write_markers(args.db, members, labels)
     print('dropped from ' + args.db + ': ' + ', '.join(n for n, _ in gone))
     return [n for n, _ in gone]
 
@@ -507,6 +540,22 @@ def main():
             except Exception as e:
                 print(f'{folder}: its label {f} cannot be read ({e}), so it is not served', file=sys.stderr)
                 access[folder] = None
+    # And a table named with --table, from a label in its files' folder (until 12 December 2026 such
+    # a label was ignored and the table served to everyone:  security review, item 5).
+    for name, path, discovered in tables:
+        if discovered or name in access:
+            continue
+        label = path.rsplit('/', 1)[0] + '/' + ACCESS_FILE
+        try:
+            there = files_of(label)
+        except Exception:
+            there = []
+        for f in there[:1]:
+            try:
+                access[name] = parse_access(con.execute('SELECT content FROM read_text(?)', [f]).fetchone()[0])
+            except Exception as e:
+                print(f'{name}: its label {f} cannot be read ({e}), so it is not served', file=sys.stderr)
+                access[name] = None
 
     # What is being served: the tables and every file behind them.
     # Sizes, row counts and column types come from each file's footer, so
@@ -587,10 +636,10 @@ def main():
             if clash:
                 raise ValueError('columns named ' + ', '.join(clash) + ' clash with the ones the service adds')
 
-            if discovered and name in access and access[name] is None:
+            if name in access and access[name] is None:
                 raise ValueError('its access label cannot be read, so it is not served')
             # A private table's rows are only for a connection that may see them.
-            guard = f'\n                WHERE {sees(groups_sql(access[name]))}' if discovered and access.get(name) is not None else ''
+            guard = f'\n                WHERE {sees(groups_sql(access[name]))}' if access.get(name) is not None else ''
             con.execute(f"""CREATE VIEW {name} AS
                 SELECT *,
                        cos(radians({dec})) * cos(radians({ra})) AS {UNIT_VECTOR[0]},
@@ -701,7 +750,9 @@ def main():
 
     # The listings, per connection.  Only labels of tables served count.
     served = {r[0] for r in con.execute(f"SELECT table_name FROM {ts}.tables WHERE schema_name = 'main'").fetchall()}
-    seal(con, ts, {n: g for n, g in access.items() if g is not None and n in served})
+    labels = {n: g for n, g in access.items() if g is not None and n in served}
+    shut = obscore_label(labels, [t for t, _ in images])
+    seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})))
 
     con.close()
 
@@ -720,13 +771,7 @@ def main():
 
     # Whether the service has ivoa.obscore, for the capabilities document,
     # which is written without opening the database (TAP/obscore.py).
-    marker = args.db + '.obscore'
-    if images:
-        with open(marker + '.new', 'w') as f:
-            f.write('\n'.join(t for t, _ in images) + '\n')
-        os.replace(marker + '.new', marker)
-    elif os.path.exists(marker):
-        os.remove(marker)
+    write_markers(args.db, [t for t, _ in images], labels)
 
     print(f'wrote {args.db}')
 

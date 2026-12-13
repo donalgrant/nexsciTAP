@@ -1,5 +1,6 @@
 """The control panel's People tab (deploy/panel/functions/panel.py):  accounts in the people's pool, and every access token."""
 import json
+import time
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -159,9 +160,17 @@ def test_the_timer_clears_expired_sessions_only(people):
     panel, _, kvs, _ = people
     kvs.items['s-' + 'aa' * 32] = json.dumps({'user': 'a@b.edu', 'until': 10})
     kvs.items['s-' + 'bb' * 32] = json.dumps({'user': 'a@b.edu', 'until': 4e9})
-    token(kvs, 'cc' * 32, 'a@b.edu', until=10)                # an expired token stays, to be seen in the list
-    assert panel.sweep_sessions() == 1
+    token(kvs, 'cc' * 32, 'a@b.edu', until=time.time() - 86400)   # expired yesterday:  stays, to be seen in the list
+    token(kvs, 'dd' * 32, 'a@b.edu', until=10)                      # long expired:  goes (security review of 12 December, item 5)
+    assert panel.sweep_sessions() == 2
     assert sorted(kvs.items) == ['s-' + 'bb' * 32, 't-' + 'cc' * 32]
+
+
+def test_a_person_is_found_whatever_the_case_of_their_address(people):
+    panel, pool, kvs, _ = people
+    pool.users['Alice@Example.edu'] = 'CONFIRMED'
+    with pytest.raises(panel.Refused, match='has an account already'):
+        panel.people_control({'do': 'invite', 'email': 'alice@example.edu'}, 'me')
 
 
 def test_taking_a_person_out_of_a_group_ends_their_sign_in(people):

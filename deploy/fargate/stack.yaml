@@ -39,14 +39,18 @@ Parameters:
     NoEcho: true
     MinLength: 20
     Description: Random value CloudFront sends to the load balancer, which refuses requests without it.
-  PanelSecret:
+  PanelSecretHash:
     Type: String
-    NoEcho: true
     Default: ''
+    AllowedPattern: '^([0-9a-f]{64})?$'
     Description: >-
-      Lets the control panel's functions (deploy/panel) reach the service from outside
-      the allowed address ranges, by sending this value in the X-Panel-Secret header.
-      Empty closes that door.
+      The SHA-256, in hex, of the control panel's secret (the panel stack's PanelSecret),
+      which lets its functions (deploy/panel) reach the service from outside the allowed
+      address ranges by sending the secret in the X-Panel-Secret header.  Only the hash
+      is here, so the door's code, which anyone who may read the function can read, no
+      longer holds the secret (security review of 12 December 2026, item 7;  until then
+      the stack setting PanelSecret).  Empty closes that door.  To make it:
+      printf %s "$SECRET" | shasum -a 256
   AccessLogBucket:
     Type: String
     Default: ''
@@ -847,14 +851,14 @@ Resources:
         async function handler(event) {
             var allowed = ['${AllowedCidr1}', '${AllowedCidr2}'];
             // The control panel's test queries come from AWS's own addresses.
-            var panel = '${PanelSecret}';
+            var panel = '${PanelSecretHash}';
             var sent = event.request.headers['x-panel-secret'];
             delete event.request.headers['x-panel-secret'];
             // Who a request is for is said here and nowhere else.
             delete event.request.headers['x-user'];
             delete event.request.headers['x-groups'];
             delete event.request.headers['x-viewer-ip'];
-            if (panel !== '' && sent && sent.value === panel) {
+            if (panel !== '' && sent && crypto.createHash('sha256').update(sent.value).digest('hex') === panel) {
                 event.request.headers['x-viewer-ip'] = { value: 'panel' };
                 return event.request;
             }
