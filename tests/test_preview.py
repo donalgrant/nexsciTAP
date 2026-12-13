@@ -126,6 +126,7 @@ def test_previews_through_the_service(service):  # noqa: F811
     base, data, log = service
     r = requests.get(base + '/preview/image', params={'ID': 'ivo://t/a#1', 'SIZE': '100'}, timeout=30)
     assert r.status_code == 200 and r.headers['Content-Type'] == 'image/png'
+    assert r.headers['Content-Disposition'].startswith('inline; filename="') and r.headers['Content-Disposition'].endswith('_hdu1_thumbnail.png"')
     gray, alpha = _decode(r.content)
     assert gray.shape == (75, 100) and alpha.all() and gray.std() > 10
     assert r.content == preview.render(_reader(data), 1, size=100)[0]
@@ -180,3 +181,12 @@ def test_a_very_large_image_is_pictured_from_a_sample_of_its_rows(monkeypatch):
     assert 73 <= dark[:, 0].mean() <= 76 and 40 <= dark[:, 1].mean() <= 43           # the dark spot, a quarter up from the bottom
     with pytest.raises(cutout.CutoutError, match='shorter'):
         preview.render(_reader(_file(data)[:-2880 * 100]), 0, size=100)
+
+
+def test_a_picture_is_named_as_a_png_file():
+    """Firefly's "Prepare Download" names a saved picture by the answer's file name (13 December 2026)."""
+    from TAP import preview
+    assert preview.file_name('https://x/data/hops/t/Group_054_PACS70_mask.fits', 0, 512) == 'Group_054_PACS70_mask_preview.png'
+    assert preview.file_name('https://x/a/b.fits.gz', 2, 128) == 'b_hdu2_thumbnail.png'
+    assert preview.file_name('https://x/a/odd name".fits', None, 64) == 'odd_name__preview64.png'
+    assert preview.file_name('', 0, 1024) == 'image_preview1024.png'

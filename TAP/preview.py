@@ -229,6 +229,21 @@ def keep(path, body):
         pass
 
 
+def file_name(address, hdu, size):
+    """
+    The picture's file name, for a client that saves it (Firefly's "Prepare Download" names it by
+    this, and without one took the address's last part, "image", with no extension;  13 December
+    2026):  the image file's name, its HDU if not the first, and what the picture is.
+    """
+    import re
+    name = re.sub(r'[^A-Za-z0-9._-]', '_', (address or '').rsplit('/', 1)[-1])[:80]
+    name = re.sub(r'\.(fits|fit|fts)(\.(gz|fz))?$', '', name, flags=re.I) or 'image'
+    if hdu:
+        name += f'_hdu{int(hdu)}'
+    kind = 'thumbnail' if size == THUMBNAIL_SIZE else 'preview' if size == DEFAULT_SIZE else f'preview{int(size)}'
+    return f'{name}_{kind}.png'
+
+
 def address(base, ident, size=None):
     from urllib.parse import quote
     return f'{base}/preview/image?ID={quote(ident, safe="")}' + (f'&SIZE={size}' if size else '')

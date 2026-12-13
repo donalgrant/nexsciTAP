@@ -1102,6 +1102,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'image/png')
             self.send_header('Content-Length', str(len(body)))
+            # Inline, so a browser still shows it;  the name, so a download keeps it as a PNG.
+            self.send_header('Content-Disposition', f'inline; filename="{preview.file_name(address, hdu, size)}"')
             self.send_header('Cache-Control', 'private, max-age=3600')
             self.end_headers()
             sent = 0
