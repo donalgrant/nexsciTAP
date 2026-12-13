@@ -148,6 +148,10 @@ def holder(client, user=''):
     for who in (client or '', user or ''):
         if '@' in who:
             return who
+    # The control panel's own (only the door can name it):  it sees every private table, so what
+    # it leaves is nobody else's (review of 13 December 2026).  No account can be called this.
+    if client == 'panel':
+        return 'panel'
     return ''
 
 
@@ -171,8 +175,8 @@ def claim(jobdir, client):
     and read the result with the job's id (review of 13 December 2026).  Nothing for an
     anonymous client, or a job that has an owner.
     """
-    if not client:
-        return
+    if '@' not in (client or ''):
+        return                              # a person only:  the panel stopping someone's job does not take it from them
     try:
         fd = os.open(os.path.join(jobdir, OWNER), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError:

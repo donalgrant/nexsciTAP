@@ -86,6 +86,7 @@ def _groups(said):
 # How long the address of an image's picture, as its links give it, may be used by whoever holds it
 # (Handler._preview_sig):  long enough for a portal's download to fetch it after reading the links.
 PREVIEW_SIG_SECONDS = 15 * 60
+PREVIEW_KEY_DAYS = 7        # the key that signs them is changed this often (the one before is read for an hour more)
 
 # Imported on demand by the service; loading them here keeps that cost out of
 # the requests.  Missing optional packages are skipped.
@@ -985,22 +986,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             self._release()
 
-    def _signing_key(self):
+    def _signing_key(self, earlier=False):
         """
         The key that signs pictures' addresses:  made once, in the shared work area, so every
         task and every restart knows it.  A hidden file, which _static never serves.  It is
         written whole beside its place and linked in, so no task ever reads a part of it, and a
         file that is not a key (empty, cut short) is replaced (review of 13 December 2026:  made
         in two steps, an empty one stopped every links document).
+
+        After PREVIEW_KEY_DAYS a new one is made, and the one before is kept beside it
+        (.preview-key.old) and still read for an hour, for the addresses it signed;  earlier=True
+        gives that one, or None.
         """
         path = os.path.join(self.workdir, '.preview-key')
+        if earlier:
+            try:
+                if time.time() - os.stat(path + '.old').st_ctime > 3600:
+                    return None
+                with open(path + '.old') as f:
+                    key = f.read().strip()
+                return key.encode() if re.fullmatch(r'[0-9a-f]{64}', key) else None
+            except OSError:
+                return None
         for _ in range(3):
             try:
                 with open(path) as f:
                     key = f.read().strip()
                 if re.fullmatch(r'[0-9a-f]{64}', key):
-                    return key.encode()
-                os.unlink(path)                         # not a key:  make another
+                    if time.time() - os.stat(path).st_mtime < PREVIEW_KEY_DAYS * 86400:
+                        return key.encode()
+                    os.replace(path, path + '.old')     # its time is up:  kept for the addresses it signed
+                else:
+                    os.unlink(path)                     # not a key:  make another
             except FileNotFoundError:
                 pass
             new = f'{path}.{os.getpid()}.{os.urandom(4).hex()}'
@@ -1025,14 +1042,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sys.stderr.write(f'links: the pictures\' addresses are not signed: {e!r}\n')
             return None
 
-    def _preview_sig(self, ident, now=None):
-        """A signature for the pictures of this image, good for PREVIEW_SIG_SECONDS:  "<until>.<hex>"."""
+    def _preview_sig(self, ident, size=None, now=None):
+        """A signature for the picture of this image at this size, good for PREVIEW_SIG_SECONDS:  "<until>.<hex>"."""
+        from TAP import preview
         until = int((now or time.time()) + PREVIEW_SIG_SECONDS)
-        mac = hmac.new(self._signing_key(), f'{ident}|{until}'.encode(), 'sha256').hexdigest()[:32]
+        mac = hmac.new(self._signing_key(), f'{ident}|{int(size or preview.DEFAULT_SIZE)}|{until}'.encode(), 'sha256').hexdigest()[:32]
         return f'{until}.{mac}'
 
-    def _preview_signed(self, ident, pairs, now=None):
-        """Whether the request carries a signature, still good, for the pictures of this image."""
+    def _preview_signed(self, ident, pairs, size=None, now=None):
+        """Whether the request carries a signature, still good, for the picture of this image at this size."""
+        from TAP import preview
         said = [v for k, v in pairs if k.upper() == 'SIG']
         if len(said) != 1 or not re.fullmatch(r'[0-9]{1,12}\.[0-9a-f]{32}', said[0]):
             return False
@@ -1040,11 +1059,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if int(until) < (now or time.time()) or int(until) > (now or time.time()) + PREVIEW_SIG_SECONDS + 60:
             return False
         try:
-            want = hmac.new(self._signing_key(), f'{ident}|{until}'.encode(), 'sha256').hexdigest()[:32]
+            keys = [self._signing_key(), self._signing_key(earlier=True)]
         except OSError as e:
             sys.stderr.write(f'preview: no key for pictures: {e!r}\n')
             return False
-        return hmac.compare_digest(want, mac)
+        signed = f'{ident}|{int(size or preview.DEFAULT_SIZE)}|{until}'.encode()
+        return any(hmac.compare_digest(hmac.new(key, signed, 'sha256').hexdigest()[:32], mac) for key in keys if key)
 
     def _preview(self, what, query):
         """
@@ -1092,7 +1112,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 sys.stderr.write(f'preview: the image was not looked up: {e!r}\n')
                 return refuse('The image could not be looked up.  Try again shortly.', 503)
-            if row is None and self._preview_signed(ident, pairs):
+            if row is None and self._preview_signed(ident, pairs, size):
                 # An image this asker may not see, named by an address this service signed
                 # for someone who may (its links;  Handler._preview_sig).
                 os.environ['TAP_SEE_ALL'] = '1'
@@ -1342,6 +1362,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         byte_range, count = datafiles.asked(self.headers.get('Range'), size) if body else (None, 0)
         streamed = private and os.environ.get('PRIVATE_FILES', 'stream').strip().lower() != 'redirect'
         if client in self.shared_clients or streamed:
+            if body and datafiles.impossible(self.headers.get('Range'), size):
+                # (It used to be answered with the whole file;  the bucket itself says 416 to the others.)
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{size}')
+                self.send_header('Content-Length', '0')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
             return self._data_sent(rel, key, size, byte_range, count, client, started, body, private)
         try:
             where = datafiles.signed(key, 'GET' if body else 'HEAD', byte_range)
@@ -1763,7 +1791,9 @@ def _forget_sync(tap, workdir):
     if tap is None or os.environ.get('TAP_KEEP_SYNC', '') not in ('', '0'):
         return
     try:
-        if getattr(tap, 'tapcontext', '') != 'sync':
+        # (And a request for the table list:  its file names every table its asker may see, private
+        # ones for the panel, and stayed for anyone with its id;  review of 13 December 2026.)
+        if getattr(tap, 'tapcontext', '') not in ('sync', 'tables'):
             return
         mine = os.path.realpath(getattr(tap, 'userWorkdir', '') or '')
         home = os.path.realpath(os.path.join(workdir, 'TAP'))

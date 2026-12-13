@@ -217,6 +217,12 @@ def seal(con, ts, access, folders=None, db=None):
         con.execute(f'DROP TABLE {ts}.{t}')
         con.execute(f'CREATE VIEW {ts}.{t} AS SELECT x.* FROM {ACCESS_SCHEMA}.{t} x WHERE NOT EXISTS '
                     f'(SELECT 1 FROM {ACCESS_SCHEMA}.access a WHERE a.table_name = x.table_name AND NOT {sees("a.groups")})')
+    # And the schemas:  "ivoa" is listed only to those who are listed its one table.  With every image
+    # collection private, the schema's name alone said that there are some (review of 13 December 2026).
+    con.execute(f'CREATE TABLE {ACCESS_SCHEMA}.schemas AS SELECT * FROM {ts}.schemas')
+    con.execute(f'DROP TABLE {ts}.schemas')
+    con.execute(f'CREATE VIEW {ts}.schemas AS SELECT x.* FROM {ACCESS_SCHEMA}.schemas x WHERE NOT EXISTS '
+                f"(SELECT 1 FROM {ACCESS_SCHEMA}.access a WHERE x.schema_name = 'ivoa' AND a.table_name = 'ivoa.obscore' AND NOT {sees('a.groups')})")
 
 
 def unseal(con, ts):
@@ -224,7 +230,10 @@ def unseal(con, ts):
     if not con.execute(f"SELECT count(*) FROM duckdb_tables() WHERE schema_name = '{ACCESS_SCHEMA}' AND table_name = 'tables'").fetchone()[0]:
         return {}
     access = {n: list(g) for n, g in con.execute(f'SELECT table_name, groups FROM {ACCESS_SCHEMA}.access').fetchall()}
-    for t in ('tables', 'columns'):
+    sealed = {r[0] for r in con.execute(f"SELECT table_name FROM duckdb_tables() WHERE schema_name = '{ACCESS_SCHEMA}'").fetchall()}
+    for t in ('tables', 'columns', 'schemas'):
+        if t not in sealed:
+            continue                        # (schemas:  not in a catalog made before 13 December 2026)
         con.execute(f'DROP VIEW {ts}.{t}')
         con.execute(f'CREATE TABLE {ts}.{t} AS SELECT * FROM {ACCESS_SCHEMA}.{t}')
         con.execute(f'DROP TABLE {ACCESS_SCHEMA}.{t}')
@@ -345,20 +354,20 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
     for i, (cname, ctype) in enumerate((r[0], r[1]) for r in con.execute('DESCRIBE ivoa.obscore').fetchall()):
         dtype, fmt = tap_type(ctype)
         if dtype == 'char':
-            # As wide as the widest of the tables it is made of;  a private one's width counts only
-            # rounded up to a power of two, so the listing does not tell its widths (security review
-            # of 12 December 2026, item 5).
+            # As wide as the widest of the PUBLIC tables it is made of, and never less than a floor.  A
+            # private collection's widths do not count at all:  rounded up to a power of two, as they
+            # were, they still changed the public listing when a private collection came (review of
+            # 13 December 2026).  The floor is room for a private one's values in fixed-width output;
+            # with no public collection the listing is for its groups alone, and every width counts.
             def widest(among):
                 if not among:
                     return 0
                 return con.execute(f"SELECT max(TRY_CAST(replace(format, 's', '') AS INTEGER)) FROM {ts}.columns "
                                    f"WHERE column_name = ? AND datatype = 'char' AND table_name IN ({', '.join('?' for _ in among)})",
                                    [cname] + among).fetchone()[0] or 0
-            shut = [t for t in names if t in private]
-            wide = widest([t for t in names if t not in private])
-            if shut:
-                wide = max(wide, 1 << max(0, int(widest(shut)) - 1).bit_length())
-            fmt = f'{wide or 32}s'
+            open_to_all = [t for t in names if t not in private]
+            floor = 512 if cname in ('s_region', 'access_url') else 128 if cname in ('obs_publisher_did', 'obs_id', 'target_name', 'obs_title') else 64
+            fmt = f'{max(widest(open_to_all or names), floor)}s'
         if cname in (ra, dec, 's_ra', 's_dec'):
             fmt = '14.8f'
         if cname in standard:
@@ -366,7 +375,8 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
             row = [description, 'obscore:' + utype, unit, ucd, 1, 1]
         else:
             row = con.execute(f'SELECT description, utype, unit, ucd, 0, 0 FROM {ts}.columns '
-                              f'WHERE table_name = ? AND column_name = ?', [names[0], cname]).fetchone()
+                              f'WHERE table_name = ? AND column_name = ?',
+                              [([t for t in names if t not in private] or names)[0], cname]).fetchone()      # a public member's words, if there is one
         con.execute(f'INSERT INTO {ts}.columns VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
                     ['ivoa.obscore', cname, dtype] + list(row) + [fmt, i + 1])
 
@@ -653,7 +663,7 @@ def main():
 
     listing = [(name, path, files_of(path), footers_of(path)) for name, path, _ in tables]
     # (and what this tool makes of them:  raise the number when that changes.)
-    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:5').encode()).hexdigest()
+    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:6').encode()).hexdigest()
     signature_file = args.db + '.files'
 
     if (args.if_changed and os.path.exists(args.db) and os.path.exists(signature_file)

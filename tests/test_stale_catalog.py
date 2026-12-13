@@ -67,11 +67,13 @@ def test_with_no_new_catalog_the_error_is_the_querys_and_other_errors_are_untouc
     monkeypatch.setattr(duckdbsupport, 'REFRESH_WAIT', 0.6)
     conn = duckdbsupport.connect(info)
     began = time.time()
-    with pytest.raises(Exception, match='No files found'):
+    # In the service's own words, which name no table and no file (13 December 2026:  the engine's named the folder).
+    with pytest.raises(duckdbsupport.BeingChanged, match='is being changed') as said:
         conn.cursor().execute('SELECT count(*) FROM everything')
+    assert 'parquet' not in str(said.value) and str(folders) not in str(said.value)
     assert 0.5 < time.time() - began < 5 and os.path.exists(db + duckdbsupport.REFRESH_FLAG)     # it asked, and waited
     began = time.time()
-    with pytest.raises(Exception, match='No files found'):
+    with pytest.raises(duckdbsupport.BeingChanged):
         conn.cursor().execute('SELECT count(*) FROM everything')
     assert time.time() - began < 0.4                                                             # once for a connection
     os.remove(db + duckdbsupport.REFRESH_FLAG)

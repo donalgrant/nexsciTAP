@@ -87,7 +87,8 @@ def test_the_door_names_nobody_a_client_names():
     # Only an allowed address reaches the token check:  outside is refused as before, token or not.
     assert handler.count("known(event.request)") == 1
     assert handler.index("inRange(ip, allowed[i])") < handler.index("known(event.request)")
-    assert "${" not in known.replace("${AllowedCidr", "")        # nothing CloudFormation would fill in
+    # Nothing CloudFormation would fill in, but the account page's own host, whose pages may send a session's request (13 December 2026).
+    assert "${" not in known.replace("${AllowedCidr", "").replace("'https://${AccountDomainName}'", "")
 
 
 def test_the_door_and_the_tool_agree_on_what_a_token_and_an_owner_are():

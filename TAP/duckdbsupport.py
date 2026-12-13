@@ -194,6 +194,13 @@ REFRESH_FLAG = '.refresh'           # beside the catalog file;  the entry point 
 REFRESH_WAIT = 45.0                 # seconds a query waits for the new catalog (making one takes about 25, seen live)
 
 
+BEING_CHANGED = 'A table this query reads is being changed.  Try again in a minute.'
+
+
+class BeingChanged(Exception):
+    """A table's files went from under the catalog, and a catalog made again did not cure it."""
+
+
 def _files_gone(error):
     # The engine's own message, from its start:  a query can put the same words in a name or a string, which
     # the engine then quotes in another error, and so have the catalog made again at will.
@@ -385,10 +392,19 @@ class Cursor:
             self._run(sql, params)
         except Exception as e:
             # Files gone from under the catalog:  once, on a catalog made again (see ask_for_refresh).
-            if not _files_gone(e) or self._owner is None or not self._owner.renewed():
+            if not _files_gone(e):
                 raise
+            # In the service's own words:  the engine's name the table's files, and a table being
+            # taken away may be a private one (review of 13 December 2026).
+            if self._owner is None or not self._owner.renewed():
+                raise BeingChanged(BEING_CHANGED) from None
             self._open(self._owner._duck, self._owner._deadline)
-            self._run(sql, params)
+            try:
+                self._run(sql, params)
+            except Exception as again:
+                if _files_gone(again):
+                    raise BeingChanged(BEING_CHANGED) from None
+                raise
 
         # DECIMAL columns arrive as decimal.Decimal, which the result
         # writer cannot format; they are reported and returned as doubles.

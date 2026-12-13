@@ -325,3 +325,30 @@ def test_a_group_is_named_whole_or_not_at_all():
     assert forkserver._groups('g, other ,hops_team') == ['g', 'other', 'hops_team']
     for said in ('team.g', 'other g', 'x/g;drop', 'a' * 40 + 'g', '', None, 'g\nh'):
         assert 'g' not in forkserver._groups(said), said
+
+
+def test_the_panels_own_requests_leave_nothing_for_others(private_service):
+    """The panel sees every private table:  its table list leaves no file behind, and its jobs are its own."""
+    base, workdir = private_service
+    panel, nobody = {'X-Viewer-IP': 'panel'}, ASKERS['nobody'][0]
+    before = {p.name for p in (workdir / 'TAP').glob('tap_*')}
+    text = requests.get(base + '/TAP/tables', headers=panel, timeout=60).text
+    assert '<name>secret</name>' in text
+    assert {p.name for p in (workdir / 'TAP').glob('tap_*')} == before
+    r = requests.post(base + '/TAP/async', data={'QUERY': 'SELECT obs_id FROM secret', 'FORMAT': 'csv', 'LANG': 'ADQL', 'PHASE': 'RUN'},
+                      headers=panel, allow_redirects=False, timeout=60)
+    assert r.status_code == 303, r.text
+    job = r.headers['Location']
+    for _ in range(100):
+        phase = requests.get(job + '/phase', headers=panel, timeout=30).text.strip()
+        if phase in ('COMPLETED', 'ERROR', 'ABORTED'):
+            break
+        time.sleep(0.2)
+    assert phase == 'COMPLETED' and requests.get(job + '/results/result', headers=panel, timeout=30).status_code == 200
+    for who in (nobody, ASKERS['outsider'][0], ASKERS['member'][0]):
+        assert requests.get(job + '/results/result', headers=who, timeout=30).status_code == 404
+    # And the panel stopping an anonymous job does not take it from whoever made it.
+    r = requests.post(base + '/TAP/async', data={'QUERY': 'SELECT obs_id FROM hops', 'FORMAT': 'csv', 'LANG': 'ADQL'}, headers=nobody, allow_redirects=False, timeout=60)
+    theirs = r.headers['Location']
+    requests.post(theirs + '/phase', data={'PHASE': 'ABORT'}, headers=panel, allow_redirects=False, timeout=60)
+    assert requests.get(theirs + '/phase', headers=nobody, timeout=30).status_code == 200

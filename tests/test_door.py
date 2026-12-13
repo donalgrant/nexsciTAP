@@ -40,7 +40,7 @@ def _run(outside, cases, tmp_path):
     text = open(STACK).read()
     code = text[text.index("      FunctionCode: !Sub |\n") + len("      FunctionCode: !Sub |\n"):text.index("  Distribution:")]
     code = (textwrap.dedent(code).replace('${AllowedCidr1}', '134.4.0.0/16').replace('${AllowedCidr2}', '131.215.0.0/16')
-            .replace('${PanelSecretHash}', '5038c7555dd6ff8eb15facee3767eb94693e70e7f55630269943676dca91b845').replace('${OutsideAccess}', outside))
+            .replace('${PanelSecretHash}', '5038c7555dd6ff8eb15facee3767eb94693e70e7f55630269943676dca91b845').replace('${OutsideAccess}', outside).replace('${AccountDomainName}', 'aiab-account.ipac.caltech.edu'))
     assert '${' not in code
     code = code.replace("import cf from 'cloudfront';",
                         "const STORE = %s;\nconst cf = {kvs: () => ({get: async (k) => { if (k in STORE) return STORE[k]; throw new Error('not found'); }})};"
@@ -49,7 +49,7 @@ def _run(outside, cases, tmp_path):
     for ip, uri, headers in cases:
         events.append({'viewer': {'ip': ip}, 'request': {
             'method': headers.get(':method', 'GET'), 'uri': uri, 'querystring': {},
-            'headers': {h: {'value': v} for h, v in headers.items() if not h.startswith(('cookie:', ':'))},
+            'headers': dict({'host': {'value': 'aiab.ipac.caltech.edu'}}, **{h: {'value': v} for h, v in headers.items() if not h.startswith(('cookie:', ':'))}),
             'cookies': {h[7:]: {'value': v} for h, v in headers.items() if h.startswith('cookie:')}}})
     code += '\nconst out = [];\nfor (const e of %s) { out.push(await handler(e)); }\nconsole.log(JSON.stringify(out));\n' % json.dumps(events)
     path = tmp_path / ('door_%s.mjs' % outside)
@@ -103,6 +103,15 @@ CASES = [
     ('44.1.1.1', '/data/hops/a.fits', {':method': 'POST'}),                  # 29 a task, not a fetch
     ('44.1.1.1', '/preview/image', {':method': 'POST'}),                     # 30 the same, for a picture
     ('44.1.1.1', '/preview/image/', {}),                                     # 31 a task, nearly the path
+    # 13 December 2026:  a request that changes something carries the session only from this service's own pages.
+    ('131.215.9.9', '/TAP/async', {':method': 'POST', 'cookie:__Host-aiab_session': SESSION}),                                              # 32 a script or an old browser:  no Origin
+    ('131.215.9.9', '/TAP/async', {':method': 'POST', 'cookie:__Host-aiab_session': SESSION, 'origin': 'https://aiab.ipac.caltech.edu'}),   # 33 its own page
+    ('131.215.9.9', '/TAP/async', {':method': 'POST', 'cookie:__Host-aiab_session': SESSION, 'origin': 'https://evil.caltech.edu'}),        # 34 another site's page
+    ('131.215.9.9', '/TAP/async', {':method': 'POST', 'cookie:__Host-aiab_session': SESSION, 'origin': 'null'}),                            # 35 a sandboxed page
+    ('131.215.9.9', '/TAP/sync', {'cookie:__Host-aiab_session': SESSION, 'origin': 'https://evil.caltech.edu'}),                            # 36 a GET changes nothing
+    ('131.215.9.9', '/account/session', {':method': 'POST', 'cookie:__Host-aiab_session': SESSION, 'origin': 'https://aiab-account.ipac.caltech.edu'}),  # 37 the account page's own host
+    ('131.215.9.9', '/TAP/async', {':method': 'POST', 'authorization': 'Bearer ' + GOOD, 'origin': 'https://evil.caltech.edu'}),            # 38 a token is not a browser's to send
+    ('131.215.9.9', '/TAP/async', {':method': 'DELETE', 'cookie:__Host-aiab_session': SESSION, 'origin': 'http://aiab.ipac.caltech.edu'}),  # 39 nearly its own
 ]
 
 
@@ -120,6 +129,10 @@ def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
     assert said[26] == ('in', None, None, '127.0.0.1')
     for i in (27, 28, 29, 30, 31):
         assert said[i] == (403, None), (i, said[i])
+    bob, nobody = ('in', 'bob@example.edu', 'cosmos', '131.215.9.9'), ('in', None, None, '131.215.9.9')
+    assert said[32] == bob and said[33] == bob and said[36] == bob and said[37] == bob
+    assert said[34] == nobody and said[35] == nobody and said[39] == nobody
+    assert said[38] == ('in', 'alice@example.edu', 'hops_team', '131.215.9.9')
 
 
 def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):

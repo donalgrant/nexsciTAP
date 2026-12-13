@@ -142,7 +142,12 @@ def test_pictures_and_signatures(fixture_root: Path):
         assert r2.status_code == 404
         assert pic(base, {'ID': SECRET, 'sig': msig}, ANON).status_code == 200
         # replay across sizes: by design, noted
-        out['other size'] = pic(base, {'ID': SECRET, 'SIG': msig, 'SIZE': '1024'}, ANON).status_code
+        # A signature is for one size of the picture (13 December 2026:  it fetched every size).
+        assert pic(base, {'ID': SECRET, 'SIG': msig, 'SIZE': '1024'}, ANON).status_code == 404
+        assert pic(base, {'ID': SECRET, 'SIG': msig, 'SIZE': '128'}, ANON).status_code == 404
+        thumb = sigs(base, SECRET, MEMBER)[0][1]
+        assert pic(base, {'ID': SECRET, 'SIG': thumb, 'SIZE': '128'}, ANON).status_code == 200
+        assert pic(base, {'ID': SECRET, 'SIG': thumb}, ANON).status_code == 404
         # an outsider's cutout of the private image, with and without '#0', and with a SIG
         for ident in (SECRET, 'ivo://t/secret'):
             c = requests.get(base + '/soda/sync', params={'ID': ident, 'CIRCLE': '150 20 0.01', 'SIG': msig}, headers=ANON, timeout=30)
@@ -185,6 +190,27 @@ def test_expiry_unit():
     until, mac = sig.split('.')
     s2 = h._preview_sig('X|%s' % until, now=t0)
     assert not h._preview_signed('X', [('SIG', s2)], now=t0)
+    # One size's signature is no other's.
+    assert h._preview_signed('X', [('SIG', h._preview_sig('X', 128, now=t0))], 128, now=t0)
+    assert not h._preview_signed('X', [('SIG', h._preview_sig('X', 128, now=t0))], 512, now=t0)
+
+
+def test_the_key_is_changed_and_the_one_before_read_a_while():
+    import os
+    import tempfile
+    from TAP import forkserver
+    h = forkserver.Handler.__new__(forkserver.Handler); h.workdir = tempfile.mkdtemp()
+    first = h._signing_key()
+    sig = h._preview_sig('X')
+    assert h._signing_key() == first and h._signing_key(earlier=True) is None
+    old = time.time() - (forkserver.PREVIEW_KEY_DAYS + 1) * 86400
+    os.utime(os.path.join(h.workdir, '.preview-key'), (old, old))
+    second = h._signing_key()
+    assert second != first and h._signing_key(earlier=True) == first and h._signing_key() == second
+    assert h._preview_signed('X', [('SIG', sig)])                               # what the one before signed, within its hour
+    assert h._preview_signed('X', [('SIG', h._preview_sig('X'))])
+    os.remove(os.path.join(h.workdir, '.preview-key.old'))
+    assert not h._preview_signed('X', [('SIG', sig)])
 
 def test_stream_edges(fixture_root):
     data = bytes(i % 251 for i in range(600_000))
@@ -204,9 +230,16 @@ def test_stream_edges(fixture_root):
                 c = requests.get(base + bad, headers=who, allow_redirects=False, timeout=20).status_code
                 assert c in (404, 400), (bad, who, c)
         out['%2F for the member'] = requests.get(base + '/data/secret/t%2Fa.fits', headers=MEMBER, allow_redirects=False, timeout=20).status_code
-        for rng in ('bytes=700000-', 'bytes=-0', 'bytes=0-0,5-6', 'bytes=5-2', 'bytes=-10', 'bytes=599990-999999999'):
-            p = requests.get(base + '/data/secret/t/a.fits', headers=dict(MEMBER, Range=rng), allow_redirects=False, timeout=20)
-            out['Range ' + rng] = (p.status_code, len(p.content), p.headers.get('Content-Range'))
+        def ranged(rng, who=MEMBER):
+            p = requests.get(base + '/data/secret/t/a.fits', headers=dict(who, Range=rng), allow_redirects=False, timeout=20)
+            return p.status_code, len(p.content), p.headers.get('Content-Range')
+        # A range the file has none of is 416, not the whole file (13 December 2026).
+        for rng in ('bytes=700000-', 'bytes=-0', 'bytes=5-2', 'bytes=600000-600001'):
+            assert ranged(rng) == (416, 0, 'bytes */600000'), rng
+        assert ranged('bytes=0-9') == (206, 10, 'bytes 0-9/600000')
+        assert ranged('bytes=599990-999999999') == (206, 10, 'bytes 599990-599999/600000')
+        assert ranged('bytes=0-0,5-6')[0] == 200                            # not a single range:  the whole file
+        assert ranged('bytes=700000-', OUTSIDER)[0] == 404                  # and nothing of it to anyone else
     finally:
         proc.terminate(); proc.wait(timeout=10); s3.shutdown()
 

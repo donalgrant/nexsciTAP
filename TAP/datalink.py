@@ -146,7 +146,7 @@ def links(base, idents, found, overflow=False, public=None, sign=None):
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
                                    ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
                                     % preview.THUMBNAIL_SIZE)):
-            where = preview.address(public or base, ident, size) + ('&SIG=' + sign(ident) if sign else '')
+            where = preview.address(public or base, ident, size) + ('&SIG=' + sign(ident, size or preview.DEFAULT_SIZE) if sign else '')
             rows.append(_row((ident, where, None, None, about, local, None,
                               'image/png', None, None, 'false', 'true')))
         name = 'cutout%d' % (len(services) + 1)

@@ -811,6 +811,11 @@ Resources:
             // (security review of 12 December 2026).  The old name is taken off and not read.
             var c = request.cookies ? request.cookies['__Host-aiab_session'] : null;
             if (request.cookies) { delete request.cookies['__Host-aiab_session']; delete request.cookies.aiab_session; }
+            // A request that changes something, sent by a page of another origin, is nobody's:
+            // any page under caltech.edu could have a person's browser send one (13 Dec 2026).
+            var o = request.headers.origin, m = request.method;
+            if (c && o && m !== 'GET' && m !== 'HEAD' && o.value !== 'https://' + request.headers.host.value
+                && o.value !== 'https://${AccountDomainName}') { c = null; }
             var token = tokenOf(request);
             if (token === null) {
                 var s = c ? (c.value || '') : '';

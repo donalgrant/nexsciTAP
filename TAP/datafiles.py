@@ -113,6 +113,17 @@ def asked(range_header, size):
     return f'bytes={a}-{b}', b - a + 1
 
 
+def impossible(range_header, size):
+    """Is this a range of bytes that the file has none of (416)?  A header that is no single range is not one:  the whole file answers it."""
+    m = _RANGE.fullmatch((range_header or '').strip())
+    if not m or (not m.group(1) and not m.group(2)):
+        return False
+    if not m.group(1):
+        return int(m.group(2)) == 0 or size == 0
+    a = int(m.group(1))
+    return a >= size or (bool(m.group(2)) and a > int(m.group(2)))
+
+
 def opened(key, byte_range=None, s3=None):
     """The file itself, from the bucket:  get_object's answer (Body, ContentLength, ContentRange when a range)."""
     bucket, prefix = configured()

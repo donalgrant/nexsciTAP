@@ -142,3 +142,28 @@ def test_a_removed_private_table_is_dropped_quickly_and_the_wall_stays(tmp_path)
         con.close()
     got = _ask(there, {'the union': 'SELECT count(*) FROM ivoa.obscore', 'the public table': 'SELECT count(*) FROM hops'}, 'other')
     assert got['the union, connection'] == ['rows', [[1]]] and got['the public table, cursor'] == ['rows', [[1]]]
+
+
+def test_nothing_public_tells_that_a_private_collection_is_there(tmp_path):
+    """The public listing of ivoa.obscore is the same with and without a private collection, and with only private
+    ones the schema ivoa is listed to nobody else (13 December 2026)."""
+    import duckdb
+    import shutil
+    both = _private_images(tmp_path, 'both')
+    tool = [sys.executable, str(REPO / 'tools' / 'make_duckdb_catalog.py')]
+    alone = tmp_path / 'alone'
+    shutil.copytree(both / 'hops', alone / 'hops')
+    subprocess.run(tool + ['--db', str(alone / 'catalog.duckdb'), '--table', f'hops={alone}/hops/*.parquet'], check=True, capture_output=True)
+    only = tmp_path / 'only'
+    shutil.copytree(both / 'secret', only / 'secret')
+    subprocess.run(tool + ['--db', str(only / 'catalog.duckdb'), '--table', f'secret={only}/secret/*.parquet'], check=True, capture_output=True)
+
+    def listing(there, groups=None):
+        got = _ask(there, {'columns': "SELECT column_name, datatype, format, description FROM tap_schema.columns WHERE table_name = 'ivoa.obscore' ORDER BY column_index",
+                           'schemas': 'SELECT schema_name FROM tap_schema.schemas ORDER BY 1',
+                           'tables': "SELECT table_name FROM tap_schema.tables WHERE schema_name <> 'tap_schema' ORDER BY 1"}, groups)
+        return {k.split(',')[0]: v[1] for k, v in got.items() if k.endswith('connection')}
+    assert listing(both)['columns'] == listing(alone)['columns'] and listing(both)['columns']
+    assert listing(both)['schemas'] == listing(alone)['schemas'] == [['ivoa'], ['main'], ['tap_schema']]
+    assert listing(only)['schemas'] == [['main'], ['tap_schema']] and listing(only)['tables'] == [] and listing(only)['columns'] == []
+    assert listing(only, 'g')['schemas'] == [['ivoa'], ['main'], ['tap_schema']] and listing(only, 'g')['tables'] == [['ivoa.obscore'], ['secret']]
