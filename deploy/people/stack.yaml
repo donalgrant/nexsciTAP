@@ -22,6 +22,14 @@ Parameters:
     Type: String
     Default: aiab.ipac.caltech.edu
     Description: The service's public name;  the account page is https://<this>/account/ .
+  AccountName:
+    Type: String
+    Default: aiab-account.ipac.caltech.edu
+    Description: >-
+      The account page's own host name (the service's stack setting
+      AccountDomainName;  security review of 12 December 2026, item 2), to
+      which sign-in also returns.  Allowing a return there before the name
+      exists changes nothing.
   SessionHours:
     Type: Number
     Default: 8
@@ -92,8 +100,10 @@ Resources:
       AllowedOAuthScopes: [openid, email, aws.cognito.signin.user.admin]
       CallbackURLs:
         - !Sub https://${ServiceName}/account/
+        - !Sub https://${AccountName}/account/
       LogoutURLs:
         - !Sub https://${ServiceName}/account/
+        - !Sub https://${AccountName}/account/
       # The admin flow is for a test from the command line by someone with the account's AWS credentials.
       ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
       PreventUserExistenceErrors: ENABLED

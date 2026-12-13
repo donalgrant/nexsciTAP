@@ -18,7 +18,13 @@ Now the task may only call this function, which writes:
         One request of the account page (TAP/account.py, keep()):  Cognito
         vouches for the token here, and the person may touch only their own
         tokens and sessions.  Returns {"status", "body", "user", "mfa",
-        "note", "cookie"}.
+        "note", "cookie"}.  Its action "handoff" makes a code good once and for
+        a minute, which the service's host redeems (below):  the account page
+        has a host of its own (security review of 12 December 2026, item 2).
+
+    {"do": "redeem", "code": <a handoff code>}
+        The code becomes the person's browser session, once;  returns as
+        "account" does, the cookie for the service's host to set.
 
 It is packaged with copies of TAP/account.py, tools/access_token.py and
 deploy/ec2/register_address.py (deploy/panel/deploy.sh).
@@ -100,5 +106,10 @@ def handler(event, context=None):
         out = account.keep(token, asked, kvs(), TOKEN_STORE)
         if out['status'] >= 500:
             print(json.dumps({'keeper': 'account', 'status': out['status']}))
+        return out
+    if what == 'redeem':
+        import account
+        out = account.redeemed(kvs(), TOKEN_STORE, event.get('code'))
+        print(json.dumps({'keeper': 'redeem', 'status': out['status']}))
         return out
     raise ValueError('Not something the store keeper does.')

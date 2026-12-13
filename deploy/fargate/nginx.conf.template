@@ -101,6 +101,7 @@ server {
     # and its questions go to the TAP server (TAP/account.py).
     location = /account { return 301 /account/; }
     location = /account/api {
+        if ($account_host) { return 404; }     # served on the account host only (account-host.sh)
         limit_except POST { deny all; }
         client_max_body_size 16k;
         proxy_pass http://127.0.0.1:8081;
@@ -110,11 +111,35 @@ server {
         proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
     }
+    # With the account page on a host of its own (ACCOUNT_HOST, account-host.sh;
+    # security review of 12 December 2026, item 2), the browser's session is still
+    # this host's cookie:  the page hands it a code here (TAP/account.py), and a
+    # person sent to sign in comes back by way of /account/back/.
+    location = /account/session {
+        limit_except POST { deny all; }
+        client_max_body_size 1k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+    }
+    location /account/back/ {
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cache-Control "no-store" always;
+        ${HSTS_HEADER}
+        try_files $uri $uri/index.html =404;
+    }
     # The page holds a person's sign-in in its memory;  it runs no script but
     # its own, talks to nothing but this service and the people's pool, is
     # never framed, sends no referrer and is never kept (security review of
     # 12 December 2026).  The pool's sign-in host is the one in config.json.
     location /account/ {
+        if ($account_host) { return 301 ${PUBLIC_SCHEME}://$account_host$request_uri; }
         add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cognito-idp.us-west-2.amazonaws.com https://aiab-people-024489621410.auth.us-west-2.amazoncognito.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
         add_header X-Frame-Options "DENY" always;
         add_header X-Content-Type-Options "nosniff" always;

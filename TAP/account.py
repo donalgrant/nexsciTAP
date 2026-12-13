@@ -130,19 +130,10 @@ SESSIONS_HELD = 5               # a person's sessions at once;  a new one ends t
 SESSION_HOURS = 8               # as long as a sign-in to the people's pool lasts
 
 
-def start_session(kvs, arn, user, groups=(), now=None):
-    """
-    A session for this person's browser:  a token of its own kind, which
-    the door reads from the cookie SESSION_COOKIE as it reads an access
-    token from a header.  The browser holds it in a cookie its pages'
-    scripts cannot read;  the store keeps only its hash.  The person's
-    sessions that have expired are removed at the same time.  Returns the
-    token (for the cookie only) and the start of its hash (to end it by).
-    """
+def _new_session(kvs, arn, user, groups, now):
+    """A session's token, its key and what is kept, and the person's sessions to remove with it."""
     import hashlib
     import secrets
-    at = tool()
-    now = int(now or time.time())
     token = 'aiabs_' + secrets.token_urlsafe(32)
     key = SESSION_KEY + hashlib.sha256(token.encode()).hexdigest()
     kept = {'user': user, 'groups': list(groups), 'until': now + SESSION_HOURS * 3600, 'made': now,
@@ -153,8 +144,108 @@ def start_session(kvs, arn, user, groups=(), now=None):
     # 12 December 2026);  and a bounded number of deletions in one call to the store.
     live = sorted(((v.get('made', 0), k) for k, v in mine if v.get('until', 0) > now), reverse=True)
     stale += [k for _, k in live[SESSIONS_HELD - 1:]]
-    at.change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale[:40])
+    return token, key, kept, stale[:40]
+
+
+def start_session(kvs, arn, user, groups=(), now=None):
+    """
+    A session for this person's browser:  a token of its own kind, which
+    the door reads from the cookie SESSION_COOKIE as it reads an access
+    token from a header.  The browser holds it in a cookie its pages'
+    scripts cannot read;  the store keeps only its hash.  The person's
+    sessions that have expired are removed at the same time.  Returns the
+    token (for the cookie only) and the start of its hash (to end it by).
+    """
+    now = int(now or time.time())
+    token, key, kept, stale = _new_session(kvs, arn, user, groups, now)
+    tool().change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale)
     return token, key[len(SESSION_KEY):len(SESSION_KEY) + SHOWN], kept['until']
+
+
+# The account page's own host name (security review of 12 December 2026, item 2).  The page
+# is served on a host of its own, so that no script of the service's host (Firefly's among
+# them) can reach into it;  but the browser's session is a cookie of the service's host,
+# which the account host cannot set ("__Host-").  So the page asks here for a code good
+# once and for a minute, and hands it to the service's host (/account/session), which
+# redeems it for the session and sets the cookie.  The code is kept by its hash under "c-".
+HANDOFF_KEY = 'c-'
+HANDOFF_SECONDS = 60
+CODE = re.compile(r'[A-Za-z0-9_-]{40,60}')
+
+
+def start_handoff(kvs, arn, user, groups=(), now=None):
+    """A code good once, for HANDOFF_SECONDS, that becomes this person's session where it is redeemed."""
+    import hashlib
+    import secrets
+    now = int(now or time.time())
+    code = secrets.token_urlsafe(32)
+    key = HANDOFF_KEY + hashlib.sha256(code.encode()).hexdigest()
+    kept = {'user': user, 'groups': list(groups), 'until': now + HANDOFF_SECONDS}
+    stale, more = [], {}
+    while True:                         # codes never redeemed go with the next one made
+        page = kvs.list_keys(KvsARN=arn, **more)
+        for item in page.get('Items', []):
+            if item['Key'].startswith(HANDOFF_KEY):
+                try:
+                    if json.loads(item['Value']).get('until', 0) > now:
+                        continue
+                except ValueError:
+                    pass
+                stale.append(item['Key'])
+        if not page.get('NextToken'):
+            break
+        more = {'NextToken': page['NextToken']}
+    tool().change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale[:40])
+    return code
+
+
+def redeem(kvs, arn, code, now=None):
+    """
+    Turn a handoff code into a session, once:  the code's key goes and the
+    session's comes in one write to the store, made only if nothing else
+    wrote since the code was read, so two redemptions cannot both succeed.
+    Returns (token, the start of its hash, until, user), or None.
+    """
+    import hashlib
+    if not isinstance(code, str) or not CODE.fullmatch(code):
+        return None
+    key = HANDOFF_KEY + hashlib.sha256(code.encode()).hexdigest()
+    now = int(now or time.time())
+    for _ in range(5):
+        etag = kvs.describe_key_value_store(KvsARN=arn)['ETag']
+        try:
+            kept = json.loads(kvs.get_key(KvsARN=arn, Key=key)['Value'])
+        except Exception:
+            return None                 # no such code, or already redeemed
+        user = kept.get('user', '')
+        if not isinstance(user, str) or not tool().USER.fullmatch(user):
+            return None
+        groups = [g for g in kept.get('groups') or [] if isinstance(g, str) and tool().GROUP.fullmatch(g)]
+        if kept.get('until', 0) <= now:
+            tool().change(kvs, arn, deletes=[key])
+            return None
+        token, skey, skept, stale = _new_session(kvs, arn, user, groups, now)
+        try:
+            kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': skey, 'Value': json.dumps(skept, separators=(',', ':'))}],
+                            Deletes=[{'Key': k} for k in [key] + stale])
+        except Exception as e:
+            if 'Conflict' not in type(e).__name__ and 'Conflict' not in str(e):
+                raise
+            time.sleep(0.5)
+            continue
+        return token, skey[len(SESSION_KEY):len(SESSION_KEY) + SHOWN], skept['until'], user
+    raise RuntimeError('the store kept changing under five tries')
+
+
+def redeemed(kvs, arn, code):
+    """redeem() as the service's host answers it:  {"status", "body", "user", "note", "cookie"}."""
+    got = redeem(kvs, arn, code)
+    if not got:
+        return {'status': 403, 'body': {'error': 'That sign-in code is not good:  sign in again.'}, 'user': '',
+                'note': {'act': 'redeem', 'err': 'bad code'}, 'cookie': None}
+    token, ident, until, user = got
+    return {'status': 200, 'body': {'session': ident, 'until': until}, 'user': user,
+            'note': {'act': 'redeem', 'id': ident}, 'cookie': cookie(token, until)}
 
 
 def sessions(kvs, arn):
@@ -269,6 +360,10 @@ def keep(signed, asked, kvs, arn, cognito=None):
         token, ident, until = start_session(kvs, arn, user, groups_of(signed))
         return dict(out, status=200, body={'session': ident, 'until': until}, note={'act': action, 'id': ident},
                     cookie=cookie(token, until))
+    if action == 'handoff':
+        # For the service's host, which sets the session's cookie (above, HANDOFF_KEY).
+        return dict(out, status=200, body={'code': start_handoff(kvs, arn, user, groups_of(signed))},
+                    note={'act': action})
     if action == 'endsession':
         ended = end_session(kvs, arn, user, asked.get('id'))
         return dict(out, status=200, body={'ended': ended}, cookie=cookie(None),
@@ -284,17 +379,18 @@ def keep(signed, asked, kvs, arn, cognito=None):
     return dict(out, status=status, body=body, note=note)
 
 
-def through_keeper(name, signed, asked, lam=None):
+def through_keeper(name, signed, asked, lam=None, do=None):
     """
     Ask the store keeper, a function of the panel's stack (STORE_KEEPER),
-    to do keep() for the page.  The TAP task may call it and may not write
-    the store.  Raises on a failure to reach it.
+    to do keep() for the page (or, with do={"do": "redeem", "code": ...},
+    redeemed()).  The TAP task may call it and may not write the store.
+    Raises on a failure to reach it.
     """
     if lam is None:
         import boto3
         from botocore.config import Config
         lam = boto3.client('lambda', config=Config(connect_timeout=5, read_timeout=30, retries={'max_attempts': 2}))
-    r = lam.invoke(FunctionName=name, Payload=json.dumps({'do': 'account', 'token': signed, 'asked': asked}).encode())
+    r = lam.invoke(FunctionName=name, Payload=json.dumps(do or {'do': 'account', 'token': signed, 'asked': asked}).encode())
     out = json.loads(r['Payload'].read())
     if r.get('FunctionError') or not isinstance(out, dict) or 'status' not in out:
         raise RuntimeError(f'the store keeper failed: {str(out)[:300]}')

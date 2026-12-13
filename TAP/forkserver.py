@@ -570,6 +570,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/account/api':
             return self._account()
 
+        if path == '/account/session':
+            return self._session()
+
         self.send_error(404)
 
     def _account(self):
@@ -637,6 +640,76 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sys.stderr.write(f'account: {action} failed: {e!r}\n')
             return answer(503, {'error': 'The tokens could not be reached.  Try again shortly.'}, '',
                           {'act': action, 'err': 'store'})
+        answer(out['status'], out['body'], out.get('user') or '', out.get('note'), out.get('cookie'))
+
+    def _session(self):
+        """
+        The browser's session, set on the service's host for the account page,
+        which has a host of its own (ACCOUNT_HOST;  security review of 12 December
+        2026, item 2).  The page, signed in, gets a code good once (TAP/account.py,
+        "handoff") and posts it here from its own host;  this sets the session's
+        cookie.  Or it posts "end", and the cookie goes.  Only the account host's
+        own page may ask:  the browser names it in Origin, which no other page can
+        forge, so another site cannot sign a person's browser in as someone else.
+        """
+        from TAP import account
+        started = time.time()
+        addr = self._client()
+        host = os.environ.get('ACCOUNT_HOST', '')
+        origin = f'https://{host}'
+
+        def answer(status, out, who='', note=None, cookie=None):
+            global _FROM
+            body = json.dumps(out).encode()
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                if self.headers.get('Origin') == origin:
+                    self.send_header('Access-Control-Allow-Origin', origin)
+                    self.send_header('Access-Control-Allow-Credentials', 'true')
+                self.send_header('Vary', 'Origin')
+                if cookie:
+                    self.send_header('Set-Cookie', cookie)
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                self.close_connection = True
+            if who and who != addr:
+                _FROM = addr
+            log_query(self.command, '/account/session', who or addr, started, 0, None, False,
+                      sent=len(body), note=note)
+
+        if not host:
+            return self.send_error(404)
+        if self.command != 'POST':
+            return self.send_error(405)
+        if self.headers.get('Origin') != origin:
+            return answer(403, {'error': 'Only the account page may ask this.'}, note={'err': 'origin'})
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = -1
+        if not 0 < length <= 1024:
+            return answer(400, {'error': 'Nothing this service can read.'})
+        asked = dict(parse_qsl(self.rfile.read(length).decode('latin-1')))
+        if asked.get('end') == '1':
+            return answer(200, {'ended': True}, note={'act': 'end'}, cookie=account.cookie(None))
+        code = asked.get('code', '')
+        keeper = os.environ.get('STORE_KEEPER', '')
+        arn = os.environ.get('ADDRESS_STORE', '')
+        try:
+            if keeper:
+                out = account.through_keeper(keeper, '', {}, do={'do': 'redeem', 'code': code})
+            elif arn:
+                import boto3
+                out = account.redeemed(boto3.client('cloudfront-keyvaluestore', region_name='us-east-1'), arn, code)
+            else:
+                return answer(503, {'error': 'Sessions are not kept by this deployment.'})
+        except Exception as e:
+            sys.stderr.write(f'account: redeem failed: {e!r}\n')
+            return answer(503, {'error': 'The sign-in could not be finished.  Try again shortly.'}, note={'act': 'redeem', 'err': 'store'})
         answer(out['status'], out['body'], out.get('user') or '', out.get('note'), out.get('cookie'))
 
     def _sia(self, what, query):

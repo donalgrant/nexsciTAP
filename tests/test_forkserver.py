@@ -1114,3 +1114,32 @@ def test_a_named_secret_that_is_missing_stops_the_server(fixture_root: Path):
     proc = subprocess.run([sys.executable, "-m", "TAP.forkserver", "--conf", str(conf), "--port", str(_free_port())],
                           env=env, cwd=str(fixture_root), capture_output=True, timeout=60)
     assert proc.returncode != 0
+
+
+def test_the_service_host_sets_the_session_only_for_the_account_hosts_page(fixture_root: Path):
+    # Security review of 12 December 2026, item 2:  the account page has a host of its own, and the
+    # service's host sets the session's cookie when that page (and no other) hands it a code.
+    proc, base, _ = _serve(fixture_root, "accounthost", environ={"ACCOUNT_HOST": "acct.example.edu"})
+    try:
+        page = {"Origin": "https://acct.example.edu"}
+        assert requests.get(base + "/account/session", headers=page, timeout=10).status_code == 405
+        for other in ({}, {"Origin": "https://evil.example.com"}, {"Origin": "http://acct.example.edu"}):
+            r = requests.post(base + "/account/session", data={"end": "1"}, headers=other, timeout=10)
+            assert r.status_code == 403 and "Set-Cookie" not in r.headers and "Access-Control-Allow-Origin" not in r.headers
+        r = requests.post(base + "/account/session", data={"end": "1"}, headers=page, timeout=10)
+        assert r.status_code == 200 and r.headers["Set-Cookie"].startswith("__Host-aiab_session=;")
+        assert r.headers["Access-Control-Allow-Origin"] == "https://acct.example.edu"
+        assert r.headers["Access-Control-Allow-Credentials"] == "true"
+        # No store in this test:  a code cannot be redeemed, and nothing is set.
+        r = requests.post(base + "/account/session", data={"code": "x" * 43}, headers=page, timeout=10)
+        assert r.status_code == 503 and "Set-Cookie" not in r.headers
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+    proc, base, _ = _serve(fixture_root, "noaccounthost")
+    try:
+        r = requests.post(base + "/account/session", data={"end": "1"}, headers={"Origin": "https://x"}, timeout=10)
+        assert r.status_code == 404
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

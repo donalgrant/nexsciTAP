@@ -18,6 +18,19 @@
   const token = () => held;
   sessionStorage.removeItem(KEY);                  // where an earlier version of this page kept it
   const main = (html) => { $('#main').innerHTML = html; };
+  // The page has a host of its own (config.json "account";  security review of 12 December
+  // 2026, item 2), so that no script of the service's host, Firefly's among them, shares its
+  // origin.  The browser's session is still the service's own cookie:  the page hands the
+  // service a code good once (TAP/account.py, "handoff"), and the service sets the cookie.
+  const apart = () => !!(CONFIG && CONFIG.account && location.hostname === CONFIG.account);
+  const service = () => (apart() ? 'https://' + CONFIG.service : location.origin);
+  async function toService(asked) {
+    const r = await fetch(service() + '/account/session', {method: 'POST', credentials: 'include', cache: 'no-store',
+      body: new URLSearchParams(asked)});
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
+    return out;
+  }
 
   async function goSignIn() {
     const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
@@ -32,6 +45,7 @@
     // The browser's session at the door ends too (its cookie goes, and its key in the store).
     const id = sessionStorage.getItem('sessionId');
     if (id && token()) await ask({action: 'endsession', id}).catch(() => {});
+    if (apart()) await toService({end: '1'}).catch(() => {});
     held = ''; sessionStorage.removeItem('sessionId'); sessionStorage.removeItem('sessionUntil');
     location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: returnTo}));
   }
@@ -52,6 +66,7 @@
     const back = sessionStorage.getItem('returnTo');
     sessionStorage.removeItem('returnTo');
     if (!back) return false;
+    if (apart()) { location.assign(service() + '/account/back/?' + new URLSearchParams({return: back})); return true; }
     main(`<div class="notice">Signed in.  Taking you back to <code>${esc(back)}</code> as soon as the service knows your sign-in, usually within a minute.</div>`);
     for (let i = 0; i < 24; i++) {
       const r = await fetch(back, {redirect: 'manual', cache: 'no-store', credentials: 'same-origin'}).catch(() => null);
@@ -86,7 +101,8 @@
       // A session for this browser at the service's door:  the service sees the pages, Firefly and TAP
       // asked from this browser as this person's, not the address's.  Its token is a cookie no script reads.
       try {
-        const o = await ask({action: 'session'}); sessionStorage.setItem('sessionId', o.session); sessionStorage.setItem('sessionUntil', o.until);
+        const o = apart() ? await toService({code: (await ask({action: 'handoff'})).code}) : await ask({action: 'session'});
+        sessionStorage.setItem('sessionId', o.session); sessionStorage.setItem('sessionUntil', o.until);
         if (await goBack()) return false;
       } catch (e) { /* the page works without it */ }
       return true;
@@ -138,7 +154,7 @@
 <pre>import pyvo, requests
 session = requests.Session()
 session.headers['Authorization'] = 'Bearer ' + TOKEN
-tap = pyvo.dal.TAPService('${esc(location.origin)}/TAP', session=session)</pre>
+tap = pyvo.dal.TAPService('${esc(service())}/TAP', session=session)</pre>
       <p>From curl:  <code>curl -H "Authorization: Bearer $TOKEN"</code> and the rest of the request as usual.  From TOPCAT:  its TAP window's Log In, any user name, the token as the password.</p></div>`;
   }
 
@@ -146,7 +162,7 @@ tap = pyvo.dal.TAPService('${esc(location.origin)}/TAP', session=session)</pre>
     const n = state.tokens.filter((t) => !t.expired).length;
     const until = +sessionStorage.getItem('sessionUntil');
     const session = until > Date.now() / 1000
-      ? `<p class="notice">This browser is signed in to the service until ${new Date(until * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}:  what you ask of it here, in <a href="/firefly/">Firefly</a> and through TAP, is counted as yours, not your address's.  Signing out ends it.</p>`
+      ? `<p class="notice">This browser is signed in to the service until ${new Date(until * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}:  what you ask of it here, in <a href="${esc(service())}/firefly/">Firefly</a> and through TAP, is counted as yours, not your address's.  Signing out ends it.</p>`
       : '<p class="notice">This browser is not signed in to the service itself, only to this page.  Sign out and in again to have the service know you.</p>';
     const groups = (state.groups || []).length ? `;  groups ${state.groups.map((g) => `<b>${esc(g)}</b>`).join(', ')}` : '';
     main(`<div class="who"><span>Signed in as <b>${esc(state.user)}</b>${groups}</span><button class="act" id="out">Sign out</button></div>

@@ -186,3 +186,66 @@ def test_a_person_holds_at_most_a_few_sessions_and_the_oldest_go(monkeypatch):
     mine = [json.loads(v) for v in store.values() if json.loads(v)['user'] == 'a@b.edu']
     assert len(mine) == account.SESSIONS_HELD and min(v['made'] for v in mine) == 1000 + 12 - account.SESSIONS_HELD
     assert sum(json.loads(v)['user'] == 'other@b.edu' for v in store.values()) == 1
+
+
+class Keyed(Store):
+    """The store, with the one key read the handoff needs."""
+    def get_key(self, KvsARN, Key):
+        if Key not in self.items:
+            raise type('ResourceNotFoundException', (Exception,), {})(Key)
+        return {'Key': Key, 'Value': self.items[Key]}
+
+
+def test_a_handoff_code_becomes_one_session_once():
+    # Security review of 12 December 2026, item 2:  the account page has a host of its own, and hands
+    # the service's host a code that it redeems for the session's cookie.
+    s = Keyed()
+    out = account.keep(jwt(**GOOD), {'action': 'handoff'}, s, 'arn', Cognito())
+    code = out['body']['code']
+    assert out['status'] == 200 and out['cookie'] is None and set(out['body']) == {'code'}
+    (key, value), = s.items.items()
+    assert key.startswith('c-') and code not in value and json.loads(value)['user'] == 'alice@example.edu'
+    got = account.redeemed(s, 'arn', code)
+    assert got['status'] == 200 and got['user'] == 'alice@example.edu'
+    assert got['cookie'].startswith('__Host-aiab_session=aiabs_') and got['body']['session']
+    assert [k[:2] for k in s.items] == ['s-']                 # the code is gone, the session is there
+    assert account.redeemed(s, 'arn', code)['status'] == 403    # once only
+    assert [k[:2] for k in s.items] == ['s-']
+
+
+@pytest.mark.parametrize('code', ['', None, 'short', 'x' * 43 + '<', 7])
+def test_what_is_no_code_redeems_nothing(code):
+    s = Keyed({'c-x': '{}'})
+    assert account.redeem(s, 'arn', code) is None and s.items == {'c-x': '{}'}
+
+
+def test_an_old_code_is_no_good_and_old_codes_go():
+    s = Keyed()
+    code = account.start_handoff(s, 'arn', 'alice@example.edu', now=1000)
+    assert account.redeem(s, 'arn', code, now=1000 + account.HANDOFF_SECONDS) is None and s.items == {}
+    account.start_handoff(s, 'arn', 'alice@example.edu', now=1000)
+    account.start_handoff(s, 'arn', 'bob@example.edu', now=2000)
+    assert [json.loads(v)['user'] for v in s.items.values()] == ['bob@example.edu']
+
+
+def test_a_redeemed_session_carries_the_sign_ins_groups():
+    s = Keyed()
+    code = account.keep(jwt(**dict(GOOD, **{'cognito:groups': ['cosmos', 'bad group']})), {'action': 'handoff'}, s, 'arn',
+                        Cognito())['body']['code']
+    account.redeem(s, 'arn', code)
+    (value,) = s.items.values()
+    assert json.loads(value)['groups'] == ['cosmos'] and json.loads(value)['name'] == 'browser session'
+
+
+def test_two_redemptions_at_once_make_one_session():
+    class Racing(Keyed):
+        def update_keys(self, KvsARN, IfMatch, Puts, Deletes):
+            if not getattr(self, 'raced', False) and any(d['Key'].startswith('c-') for d in Deletes):
+                self.raced = True
+                code_key = next(d['Key'] for d in Deletes if d['Key'].startswith('c-'))
+                super().update_keys(KvsARN, IfMatch, [{'Key': 's-other', 'Value': '{}'}], [{'Key': code_key}])
+                raise type('ConflictException', (Exception,), {})('changed')
+            return super().update_keys(KvsARN, IfMatch, Puts, Deletes)
+    s = Racing()
+    code = account.start_handoff(s, 'arn', 'alice@example.edu')
+    assert account.redeem(s, 'arn', code) is None and list(s.items) == ['s-other']

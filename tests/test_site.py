@@ -7,7 +7,7 @@ import subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 FARGATE = os.path.join(HERE, '..', 'deploy', 'fargate')
 SITE = os.path.join(FARGATE, 'site')
-PAGES = ['index.html', 'about/examples.html', 'account/index.html']
+PAGES = ['index.html', 'about/examples.html', 'account/index.html', 'account/back/index.html']
 # Paths the proxy hands to Firefly or to TAP, not files of the site.
 ELSEWHERE = ('/firefly/', '/TAP/')
 # Firefly opens its TAP panel when asked this way (seen with Firefly 2026.4.1).
@@ -262,3 +262,62 @@ def test_the_proxy_takes_the_secret_or_none(tmp_path):
     assert run({'PROXY_SECRET_FILE': str(secret)}).returncode == 0
     assert out.read_text() == 'map $host $tap_secret { default "abc_DEF-123evil"; }\n'
     assert run({'PROXY_SECRET_FILE': str(tmp_path / 'none')}).returncode != 0
+
+
+def _account_host(tmp_path, **env):
+    script = os.path.join(FARGATE, 'account-host.sh')
+    r = subprocess.run(['sh', script], env=dict(os.environ, NGINX_CONF_D=str(tmp_path), **env), capture_output=True, text=True)
+    out = tmp_path / '00-account-host.conf'
+    return r.returncode, out.read_text() if out.exists() else ''
+
+
+def test_without_an_account_host_nothing_changes(tmp_path):
+    code, conf = _account_host(tmp_path, ACCOUNT_HOST='', PUBLIC_HOST='svc.example.org')
+    assert code == 0 and conf == 'map $host $account_host { default ""; }\n'
+
+
+def test_the_account_page_is_served_on_its_own_host_only(tmp_path):
+    # Security review of 12 December 2026, item 2.
+    code, conf = _account_host(tmp_path, ACCOUNT_HOST='acct.example.org";evil', PUBLIC_HOST='svc.example.org',
+                               PUBLIC_SCHEME='https', HSTS_HEADER='add_header Strict-Transport-Security "max-age=1" always;')
+    assert code == 0
+    assert conf.startswith('map $host $account_host { default "acct.example.orgevil"; }')
+    assert 'server_name acct.example.orgevil;' in conf
+    csp = re.search(r'add_header Content-Security-Policy "([^"]+)" always;', conf).group(1)
+    rules = dict((r.split()[0], r.split()[1:]) for r in csp.split('; '))
+    assert rules['script-src'] == ["'self'"] and rules['frame-ancestors'] == ["'none'"]
+    assert 'https://svc.example.org' in rules['connect-src']
+    host = json.load(open(os.path.join(SITE, 'account', 'config.json')))['host']
+    assert 'https://' + host in rules['connect-src']
+    # The page, its API, the style and the notice;  everything else goes to the service's host.
+    assert 'location = /account/api {' in conf and 'location /about/ {' in conf
+    assert 'location = /account/session { return 404; }' in conf
+    assert 'return 301 https://svc.example.org$request_uri;' in conf
+    assert conf.count('proxy_set_header X-Proxy-Secret $tap_secret;') == 2
+    assert 'proxy_set_header Authorization "";' in conf and '$http_authorization' not in conf
+    assert conf.count('Strict-Transport-Security') == 2
+    assert _account_host(tmp_path, ACCOUNT_HOST='acct.example.org', PUBLIC_HOST='')[0] != 0
+
+
+def test_the_service_host_sends_the_account_page_away_but_keeps_the_session():
+    conf = read(FARGATE, 'nginx.conf.template')
+    api = conf[conf.index('    location = /account/api {'):]
+    assert api.split('\n')[1].strip().startswith('if ($account_host) { return 404; }')
+    page = conf[conf.index('    location /account/ {'):]
+    assert 'if ($account_host) { return 301 ${PUBLIC_SCHEME}://$account_host$request_uri; }' in page.split('\n')[1]
+    session = conf[conf.index('    location = /account/session {'):]
+    session = session[:session.index('\n    }')]
+    assert 'limit_except POST { deny all; }' in session and 'proxy_pass http://127.0.0.1:8081;' in session
+    assert 'location /account/back/ {' in conf
+    docker = read(FARGATE, 'Dockerfile.proxy')
+    assert 'COPY account-host.sh /docker-entrypoint.d/31-aiab-account-host.sh' in docker
+    assert 'nginx -t' in docker
+    stack = read(FARGATE, 'stack.yaml')
+    assert stack.count("{Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}") == 2
+    assert '[!Ref DomainName, !Ref AccountDomainName]' in stack
+    people = read(FARGATE, '..', 'people', 'stack.yaml')
+    assert people.count('!Sub https://${AccountName}/account/') == 2
+    js = read(SITE, 'account', 'account.js')
+    assert "location.hostname === CONFIG.account" in js and "action: 'handoff'" in js and "credentials: 'include'" in js
+    back = read(SITE, 'account', 'back', 'back.js')
+    assert "!asked.startsWith('/account')" in back and "credentials: 'same-origin'" in back

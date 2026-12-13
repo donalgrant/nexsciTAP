@@ -129,3 +129,14 @@ def test_with_a_keeper_the_task_may_not_write_the_store():
     assert 'lambda:InvokeFunction' in keep and 'cloudfront-keyvaluestore' not in keep
     assert 'UpdateKeys' in otherwise
     assert 'STORE_KEEPER' in stack and 'register_address.py --keeper' in (ROOT / 'deploy' / 'ec2' / 'tap-entrypoint.sh').read_text()
+
+
+def test_the_keeper_redeems_a_code_for_the_service_host(monkeypatch):
+    from test_account import Keyed
+    s = Keyed()
+    monkeypatch.setattr(keeper, 'TOKEN_STORE', 'arn')
+    monkeypatch.setattr(keeper, 'kvs', lambda: s)
+    code = account.start_handoff(s, 'arn', 'alice@example.edu')
+    out = keeper.handler({'do': 'redeem', 'code': code})
+    assert out['status'] == 200 and out['cookie'].startswith('__Host-aiab_session=')
+    assert keeper.handler({'do': 'redeem', 'code': code})['status'] == 403

@@ -66,7 +66,18 @@ Parameters:
     Default: ''
     Description: >-
       A certificate for DomainName from AWS Certificate Manager, issued in
-      us-east-1 (the only region CloudFront reads).  Needed with DomainName.
+      us-east-1 (the only region CloudFront reads).  Needed with DomainName,
+      and it must also name AccountDomainName when that is given.
+  AccountDomainName:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional, with DomainName:  a host name of the account page's own, e.g.
+      aiab-account.ipac.caltech.edu, as a second name of the distribution
+      (security review of 12 December 2026, item 2).  The page and its API
+      are then served there only, so that no script of the service's host
+      shares its origin.  Its DNS entry is a CNAME to the distribution's name,
+      and the people's pool must return to it (deploy/people/stack.yaml).
   OriginDomainName:
     Type: String
     Default: ''
@@ -359,6 +370,7 @@ Conditions:
   HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, '']]
   HaveAccessLog: !Not [!Equals [!Ref AccessLogBucket, '']]
   HaveDomain: !Not [!Equals [!Ref DomainName, '']]
+  HaveAccountName: !And [!Condition HaveDomain, !Not [!Equals [!Ref AccountDomainName, '']]]
   HaveWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
   HaveKeeper: !Not [!Equals [!Ref StoreKeeper, '']]
   HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]
@@ -898,7 +910,7 @@ Resources:
         HttpVersion: http2
         IPV6Enabled: false          # the access check understands IPv4 only
         PriceClass: PriceClass_100
-        Aliases: !If [HaveDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        Aliases: !If [HaveAccountName, [!Ref DomainName, !Ref AccountDomainName], !If [HaveDomain, [!Ref DomainName], !Ref AWS::NoValue]]
         WebACLId: !If [HaveWebAcl, !Ref WebAclArn, !Ref AWS::NoValue]
         ViewerCertificate: !If
           - HaveDomain
@@ -1022,6 +1034,7 @@ Resources:
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
             - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
             - {Name: STORE_KEEPER, Value: !Ref StoreKeeper}
+            - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
             - {Name: TABLES, Value: !Ref Tables}
             - {Name: DISCOVER, Value: !Ref DiscoverTables}
             - {Name: DISCOVER_INTERVAL, Value: !Ref DiscoverInterval}
@@ -1122,6 +1135,7 @@ Resources:
               Value: 'add_header Strict-Transport-Security "max-age=31536000" always;'
             - {Name: HIPS_URL, Value: !Ref HipsUrl}
             - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
+            - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
           MountPoints:
             - {SourceVolume: handshake, ContainerPath: /handshake, ReadOnly: true}
           LogConfiguration:
