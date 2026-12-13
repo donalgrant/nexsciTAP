@@ -1062,7 +1062,12 @@ def view_datasets(params):
 
     served, problem = {}, None
     held = load_state('datasets')
-    if held and held.get('signature') == signature and time.time() - held.get('at', 0) < 86400:
+    # Kept for a day while the files are the same, unless a table in the bucket is missing from it:  then
+    # it was asked before the service had taken the table up (up to five minutes after a publish or a
+    # restore), and kept, it went on saying "not served yet" for a day (seen 13 December 2026).  Such a
+    # description is good for five minutes only.
+    whole = held and all(t in held.get('tables', {}) for t in by_table)
+    if held and held.get('signature') == signature and time.time() - held.get('at', 0) < (86400 if whole else 300):
         served = held['tables']
     else:
         try:
