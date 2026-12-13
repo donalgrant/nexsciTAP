@@ -283,3 +283,70 @@ def test_the_account_pages_record_is_read_from_the_keepers_log(people, monkeypat
 
 def test_refused_tokens_and_sign_ins_make_the_accounts_rule(panel):
     assert 'accounts' in panel.RULES and panel.ACCOUNTS_MAX == 20
+
+
+# ---- 13 December 2026:  a backup of the door's store ----
+
+@pytest.fixture
+def backed(people, monkeypatch):
+    panel, pool, kvs, rec = people
+    state = {}
+    monkeypatch.setattr(panel, 'load_state', lambda name, default=None: json.loads(state[name]) if name in state else default)
+    monkeypatch.setattr(panel, 'save_state', lambda name, value: state.__setitem__(name, json.dumps(value)))
+    monkeypatch.setattr(panel, 'today', lambda: '2026-12-13')
+    return panel, kvs, rec, state
+
+
+def test_the_tokens_are_copied_when_they_change_and_once_a_day(backed, monkeypatch):
+    panel, kvs, _, state = backed
+    token(kvs, 'aa' * 32, 'alice@example.edu', ['hops_team'])
+    kvs.items['s-' + 'cc' * 32] = json.dumps({'user': 'alice@example.edu', 'groups': [], 'until': 4e9})
+    kvs.items['44-1-1-1'] = '1797000000'
+    assert panel.backup_store() == 1
+    snap = json.loads(state['store-backup/latest'])
+    assert list(snap['tokens']) == ['t-' + 'aa' * 32] and snap['day'] == '2026-12-13' and snap['days'] == ['2026-12-13']     # tokens only
+    assert state['store-backup/days/2026-12-13'] == state['store-backup/latest']
+    assert panel.backup_store() == 0                                            # nothing changed:  nothing written
+    token(kvs, 'ab' * 32, 'bob@example.edu')
+    assert panel.backup_store() == 2
+    monkeypatch.setattr(panel, 'today', lambda: '2026-12-14')
+    assert panel.backup_store() == 2                                            # a new day:  a copy of its own
+    assert json.loads(state['store-backup/latest'])['days'] == ['2026-12-13', '2026-12-14'] and 'store-backup/days/2026-12-14' in state
+    seen = panel.backup_seen()
+    assert (seen['tokens'], seen['missing'], seen['days']) == (2, 0, ['2026-12-13', '2026-12-14'])
+
+
+def test_an_emptied_store_does_not_empty_the_backup_and_is_put_back_from_it(backed):
+    panel, kvs, rec, state = backed
+    token(kvs, 'aa' * 32, 'alice@example.edu', ['hops_team'])
+    token(kvs, 'ab' * 32, 'bob@example.edu')
+    token(kvs, 'ac' * 32, 'carol@example.edu', until=5)                       # past its end
+    panel.backup_store()
+    kvs.items.clear()                                                           # the store lost
+    assert panel.backup_store() == 'kept' and len(json.loads(state['store-backup/latest'])['tokens']) == 3
+    assert panel.backup_seen()['missing'] == 2
+    with pytest.raises(panel.Refused, match='restore'):
+        panel.people_control({'do': 'restoretokens'}, 'me')
+    with pytest.raises(panel.Refused, match='no backup'):
+        panel.people_control({'do': 'restoretokens', 'confirm': 'restore', 'day': '2026-01-01'}, 'me')
+    out = panel.people_control({'do': 'restoretokens', 'confirm': 'restore'}, 'me')
+    assert out == {'restored': 2, 'of': 3, 'day': '2026-12-13'}
+    assert sorted(kvs.items) == ['t-' + 'aa' * 32, 't-' + 'ab' * 32]            # not the one past its end
+    assert json.loads(kvs.items['t-' + 'aa' * 32])['groups'] == ['hops_team']
+    assert rec[-1][1]['tokens restored'] == 2
+    assert panel.people_control({'do': 'restoretokens', 'confirm': 'restore', 'day': '2026-12-13'}, 'me')['restored'] == 0     # nothing is put back twice
+
+
+def test_a_restore_changes_nothing_that_is_there_and_takes_only_tokens(backed):
+    panel, kvs, _, state = backed
+    token(kvs, 'aa' * 32, 'alice@example.edu', ['old'])
+    panel.backup_store()
+    token(kvs, 'aa' * 32, 'alice@example.edu', ['new'])                         # changed since the copy
+    snap = json.loads(state['store-backup/latest'])
+    snap['tokens'].update({'s-' + 'dd' * 32: {'user': 'x@example.edu', 'until': 4e9},        # what a copy should never hold
+                           't-short': {'user': 'x@example.edu', 'until': 4e9},
+                           't-' + 'ee' * 32: {'user': 'not an address', 'until': 4e9},
+                           '44-1-1-1': {'until': 4e9}})
+    state['store-backup/latest'] = json.dumps(snap)
+    assert panel.people_control({'do': 'restoretokens', 'confirm': 'restore'}, 'me')['restored'] == 0
+    assert list(kvs.items) == ['t-' + 'aa' * 32] and json.loads(kvs.items['t-' + 'aa' * 32])['groups'] == ['new']

@@ -589,6 +589,13 @@ VIEW.People = async function (fresh) {
       if (prompt(`Remove ${email}?  Their account goes, and every token of theirs is revoked.  This cannot be undone.\n\nType their email address to confirm.`) !== email) { toast('Not removed.'); return; }
       act({action: 'people', do: 'remove', email, confirm: email}, (o) => `Removed ${o.removed} and ${o.tokens} token${o.tokens === 1 ? '' : 's'}.`);
     }; });
+    const rs = $('#prestore');
+    if (rs) rs.onclick = () => {
+      const day = prompt('Put back the tokens of the backup that the store does not hold?\n\nNothing in the store is changed, and a token past its end stays out.  A token revoked after the copy was made comes back with it.\n\nGive a day (YYYY-MM-DD) to use that day\'s copy, or leave this empty for the latest.', '');
+      if (day === null) return;
+      if (prompt('Type the word restore to confirm.') !== 'restore') { toast('Nothing put back.'); return; }
+      act({action: 'people', do: 'restoretokens', confirm: 'restore', day: day.trim()}, (o) => `Put back ${o.restored} of the ${o.of} tokens in the backup of ${o.day}.  The door knows them within about a minute.`);
+    };
     document.querySelectorAll('[data-pend]').forEach((b) => { b.onclick = () => {
       if (confirm(`End session ${b.dataset.pend} of ${b.dataset.of}?  That browser is anonymous to the service within about a minute, until they sign in again.`)) act({action: 'people', do: 'endsession', id: b.dataset.pend}, (o) => `Ended session ${o.ended} of ${o.of}.`);
     }; });
@@ -632,6 +639,12 @@ VIEW.People = async function (fresh) {
         `<td>${esc(ACT[x.act] || x.act)}</td><td class="${x.status >= 400 ? 'badText' : 'note'}">${x.status >= 400 ? 'refused (' + x.status + ')' : ''}</td></tr>`).join('') + '</table></div>' +
       (p.activity.length > 60 ? `<p class="note">The latest 60 of ${p.activity.length}.</p>` : '')
     : '<p class="note">Nothing on the account page in the last 24 hours.</p>';
+  const bk = p.backup;
+  const backup = p.backupProblem ? `<p class="note warnText">${esc(p.backupProblem)}</p>`
+    : !bk ? '<p class="note">No backup has been made yet;  the timer makes one within five minutes.</p>'
+    : `<p>The latest copy was made ${when(bk.at)} and holds ${bk.tokens} token${bk.tokens === 1 ? '' : 's'}.  There are copies for ${bk.days.length} day${bk.days.length === 1 ? '' : 's'}${bk.days.length ? ' (' + esc(bk.days[0]) + ' to ' + esc(bk.days[bk.days.length - 1]) + ')' : ''}.</p>` +
+      (bk.missing ? `<p class="warnText">${bk.missing} token${bk.missing === 1 ? '' : 's'} of that copy ${bk.missing === 1 ? 'is' : 'are'} not in the store now:  revoked since it was made, or lost with the store.</p>` : '') +
+      '<div class="form"><button id="prestore">Put back tokens from the backup</button></div>';
   return '<div class="card"><h2>Invite a person</h2><div class="form"><input id="pemail" type="email" placeholder="name@example.edu" style="min-width:18em">' +
     '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><button id="pinvite" class="go">Invite</button></div>' +
     '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table is opened to (Datasets, Access).</p></div>' +
@@ -642,6 +655,8 @@ VIEW.People = async function (fresh) {
     '<p class="note">A session starts when a person signs in on the account page and lasts eight hours.  Ending one makes that browser anonymous to the service within about a minute.</p></div>' +
     `<div class="card gap"><h2>Access tokens (${p.tokens.filter((t) => !t.expired).length} in force)</h2>${tokens}` +
     '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  Removing a person revokes their tokens.</p></div>' +
+    `<div class="card gap"><h2>Backup of the access tokens</h2>${backup}` +
+    '<p class="note">The tokens live only in the store the service\'s door reads, which goes if the service\'s stack is ever deleted or replaced.  The panel copies them to its own bucket when they change and once a day, and keeps 35 days.  Only what the store holds is copied (a hash, never a token).  Sessions are not copied:  people sign in again.</p></div>' +
     `<div class="card gap"><h2>On the account page, last 24 hours</h2>${p.activityProblem ? `<p class="note warnText">${esc(p.activityProblem)}</p>` : ''}${activity}` +
     '<p class="note">Sign-ins, and tokens made and revoked, from the store keeper\'s own record.  Queries are in Activity.</p></div>';
 };

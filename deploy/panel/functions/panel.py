@@ -3651,6 +3651,10 @@ def view_people(params):
     if problem:
         out['access']['problem'] = problem
     try:
+        out['backup'] = backup_seen()
+    except Exception as e:
+        out['backup'], out['backupProblem'] = None, f'The backup could not be read:  {e!r}'[:200]
+    try:
         out['activity'] = account_activity()
     except Exception as e:
         out['activity'], out['activityProblem'] = [], f'The account page\'s record could not be read:  {e!r}'[:200]
@@ -3721,6 +3725,8 @@ def people_control(body, who):
         record(who, 'people', {'revoked': ident, 'of': gone[0][1].get('user'), 'name': gone[0][1].get('name')})
         return {'revoked': ident, 'of': gone[0][1].get('user')}
 
+    if do == 'restoretokens':
+        return restore_store(body, who)
     if do == 'endsession':
         ident = str(body.get('id') or '').lower()
         if not re.fullmatch(r'[0-9a-f]{8,64}', ident):
@@ -3788,6 +3794,77 @@ def people_control(body, who):
         record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': len(mine) - tokens})
         return {'removed': email, 'tokens': tokens}
     raise Refused('Not something the People tab does.')
+
+
+# ---- a backup of the door's store ---------------------------------------------
+#
+# The access tokens live only in the key-value store the door reads, and that store belongs to
+# the service's stack:  deleting or replacing the stack would lose every token, and each person
+# would have to make theirs again.  So the timer keeps a copy of the tokens in the panel's own
+# bucket:  the latest, and one for each of the last 35 days.  What is copied is what the store
+# holds (a token's hash, owner, groups, name and dates), never a token itself, which nothing has.
+# Sessions (eight hours), sign-in codes (a minute) and the tasks' addresses are not copied.
+
+BACKUP_LATEST, BACKUP_DAY, BACKUP_DAYS = 'store-backup/latest', 'store-backup/days/', 35
+
+
+def backup_store():
+    """
+    Called by the timer.  Writes the tokens to the panel's bucket when they have changed, and
+    once a day in any case.  A store that holds no token while the last copy held some is NOT
+    copied over it:  that is what a lost store looks like, and the copy is what would bring it
+    back (it also follows every token being revoked, which the People tab says).  How many were
+    written, 0 for nothing to do, or 'kept' for that case.
+    """
+    if not TOKEN_STORE:
+        return None
+    held = {k: v for k, v in tokens_held()}
+    digest = hashlib.sha256(json.dumps(held, sort_keys=True).encode()).hexdigest()
+    last = load_state(BACKUP_LATEST, {}) or {}
+    day = today()
+    if last.get('digest') == digest and last.get('day') == day:
+        return 0
+    if not held and last.get('tokens'):
+        return 'kept'
+    days = sorted(set((last.get('days') or []) + [day]))[-BACKUP_DAYS:]
+    snap = {'at': time.time(), 'day': day, 'digest': digest, 'days': days, 'tokens': held}
+    save_state(BACKUP_DAY + day, snap)
+    save_state(BACKUP_LATEST, snap)
+    return len(held)
+
+
+def backup_seen():
+    """For the People tab:  when the last copy was made, how many tokens it holds, the days there are copies of, and how many of its tokens the store lacks."""
+    last = load_state(BACKUP_LATEST, None)
+    if not last:
+        return None
+    now_, have = time.time(), {k for k, _ in tokens_held()}
+    missing = [k for k, v in (last.get('tokens') or {}).items() if k not in have and v.get('until', 0) > now_]
+    return {'at': last.get('at'), 'tokens': len(last.get('tokens') or {}), 'days': last.get('days') or [], 'missing': len(missing)}
+
+
+def restore_store(body, who):
+    """
+    Put back the tokens of a copy that the store does not hold:  the latest copy, or a day's.
+    Nothing in the store is changed or removed, and a token past its end is not put back.  A
+    token revoked after the copy was made comes back with it, so the caller confirms.
+    """
+    if body.get('confirm') != 'restore':
+        raise Refused('To put tokens back from the backup, confirm with the word restore.')
+    day = str(body.get('day') or '').strip()
+    if day and not UNTIL.fullmatch(day):
+        raise Refused('Give the day as YYYY-MM-DD, or none for the latest copy.')
+    snap = load_state(BACKUP_DAY + day if day else BACKUP_LATEST, None)
+    if not snap or not isinstance(snap.get('tokens'), dict):
+        raise Refused(f'There is no backup{" of " + day if day else ""}.')
+    now_, have = time.time(), {k for k, _ in tokens_held()}
+    puts = [(k, json.dumps(v, separators=(',', ':'))) for k, v in sorted(snap['tokens'].items())
+            if k.startswith(TOKEN_KEY) and re.fullmatch(r'[0-9a-f]{64}', k[len(TOKEN_KEY):]) and k not in have
+            and isinstance(v, dict) and v.get('until', 0) > now_ and PERSON.fullmatch(str(v.get('user') or ''))]
+    for i in range(0, len(puts), 40):
+        tokens_change(puts=puts[i:i + 40])
+    record(who, 'people', {'tokens restored': len(puts), 'from the backup of': snap.get('day'), 'made': int(snap.get('at') or 0)})
+    return {'restored': len(puts), 'of': len(snap['tokens']), 'day': snap.get('day')}
 
 
 def sweep_sessions():
@@ -4138,7 +4215,7 @@ def tick():
     """The timer: keep the schedule, give the service back once it answers, run the canary."""
     out = {}
     for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch),
-                       ('sessions', sweep_sessions)):
+                       ('sessions', sweep_sessions), ('backup', backup_store)):
         try:
             out[name] = step()
         except Exception as e:
