@@ -998,7 +998,7 @@ def _private_images(fixture_root, name):
         con.execute("""CREATE TABLE t(obs_publisher_did VARCHAR, obs_collection VARCHAR, obs_id VARCHAR, dataproduct_type VARCHAR,
                        calib_level BIGINT, access_url VARCHAR, access_format VARCHAR, ra DOUBLE, dec DOUBLE, s_ra DOUBLE, s_dec DOUBLE,
                        s_fov DOUBLE, s_region VARCHAR, hdu BIGINT)""")
-        con.execute(f"INSERT INTO t VALUES ('ivo://t/{table}#0', 'T', 'a', 'image', 2, 'https://127.0.0.1/data/{table}/t/a.fits', "
+        con.execute(f"INSERT INTO t VALUES ('ivo://t/{table}#0', '{table.upper()}', 'a', 'image', 2, 'https://127.0.0.1/data/{table}/t/a.fits', "
                     "'image/fits', 150, 20, 150, 20, 0.5, 'POLYGON ICRS 150.2 19.8 150.2 20.2 149.8 20.2 149.8 19.8', 0)")
         con.execute(f"COPY t TO '{there / table}/p.parquet' (FORMAT parquet)")
         con.close()
@@ -1041,6 +1041,41 @@ def test_a_private_collections_file_is_sent_by_the_server_to_its_group_only(fixt
             assert head.status_code == 200 and head.headers['Content-Length'] == '600000'
         else:
             assert r.status_code == 302 and '/images/secret/t/a.fits?' in r.headers['Location']
+    finally:
+        proc.terminate(); proc.wait(timeout=10); s3.shutdown()
+
+def test_the_image_search_offers_a_member_their_private_collections_and_a_cutout_takes_an_id_without_its_hdu(fixture_root: Path):
+    """The image search's own description (MAXREC=0) lists the collections as the person asking sees them, so a
+    member is offered their private ones (Firefly's menu;  seen 13 December 2026, offered public ones only).  And
+    an ID that lost its "#0" on the way (Firefly's "Prepare Download") still names the file's first image."""
+    pytest.importorskip("boto3")
+    s3 = _fake_s3({'hops', 'secret'}, {'images/hops/t/a.fits': 1000, 'images/secret/t/a.fits': 1000})
+    environ = {'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
+               'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2',
+               'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
+    there = _private_images(fixture_root, "private-choices")
+    proc, base, workdir = _serve(fixture_root, "privatechoices", web_extra="CLIENT_HEADER=X-Viewer-IP\nUSER_HEADER=X-User\n", environ=environ,
+                                 dbms=f"[DBMS]\n    DBMS=duckdb\n    DB={there}/catalog.duckdb\n    ALLOWED_DIRECTORIES={there}/\n"
+                                      "[SPTIND]\n    MODE=HPX\n    LEVEL=14\n    XCOL=aiab_x\n    YCOL=aiab_y\n    ZCOL=aiab_z\n"
+                                      "    COLNAME=hpx14\n    ENCODING=BASE10\n")
+    try:
+        member = {'X-Viewer-IP': '10.1.2.3', 'X-User': 'alice@example.edu', 'X-Groups': 'g'}
+        outsider = {'X-Viewer-IP': '10.1.2.4', 'X-User': 'bob@example.edu', 'X-Groups': 'other'}
+
+        def offered(who):
+            text = requests.get(base + "/sia/query", params={'MAXREC': '0'}, headers=who, timeout=30).text
+            part = text[text.index('<PARAM name="COLLECTION"'):]
+            return set(re.findall(r'<OPTION[^>]*value="([^"]*)"', part[:part.index('</PARAM>')]))
+        assert offered(member) == {'HOPS', 'SECRET'}
+        assert offered(outsider) == {'HOPS'} and offered({'X-Viewer-IP': '10.1.2.5'}) == {'HOPS'}
+
+        def cutout(ident, who):
+            return requests.get(base + "/soda/sync", params={'ID': ident, 'CIRCLE': '150 20 0.01'}, headers=who, timeout=30)
+        missing = 'No image of this service has that ID'
+        assert missing not in cutout('ivo://t/hops', outsider).text             # found as ivo://t/hops#0
+        assert missing not in cutout('ivo://t/secret', member).text
+        assert missing in cutout('ivo://t/secret', outsider).text               # still nothing to anyone else
+        assert missing in cutout('ivo://t/none', member).text
     finally:
         proc.terminate(); proc.wait(timeout=10); s3.shutdown()
 

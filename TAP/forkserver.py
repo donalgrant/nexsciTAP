@@ -743,6 +743,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # Asked for no rows, the service says what may be asked of it, with the collections,
         # telescopes and instruments it has, and a portal builds its search form from that.
         if asked.get('MAXREC') == '0':
+            # Who is asking first:  the choices are read as that person (their private
+            # collections among them), which _client() sets up (seen 13 December 2026:
+            # read before it, a member was offered public collections only).
+            self._client()
             try:
                 os.environ['SIA_SELF'] = json.dumps(self._choices(_sia.CHOICE_COLUMNS, _sia.MOST_CHOICES))
             except Exception as e:                  # the description then has no lists to choose from
@@ -1172,7 +1176,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore' AND column_name = 'hdu'")
             hdu = 'hdu' if cursor.fetchone()[0] else '0'
             cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident])
-            return cursor.fetchone()
+            row = cursor.fetchone()
+            # An ID that has lost its "#<hdu>":  Firefly's "Prepare Download" writes the ID
+            # into the cutout's address without encoding its "#", so what follows it never
+            # reaches a server (seen 13 December 2026).  It is then the file's first image.
+            if row is None and '#' not in ident:
+                cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident + '#0'])
+                row = cursor.fetchone()
+            return row
         finally:
             conn.close()
 
