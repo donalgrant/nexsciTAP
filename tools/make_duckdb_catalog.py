@@ -51,6 +51,12 @@ so to everyone else it does not exist.  The service sets the two variables
 on each connection from the request (TAP/duckdbsupport.py);  a query cannot,
 being one SELECT.  A label that cannot be read keeps the table out of
 service altogether, never public.
+
+A label may end:  {"groups": [...], "until": "2027-06-01"} is a proprietary
+period.  From 00:00 UTC on that date the label counts for nothing and the
+table is public, as if the file were not there;  this tool, run on its
+timer, makes the catalog again within its interval of the date.  A date that
+cannot be read is a label that cannot be read.
 """
 
 import argparse
@@ -123,12 +129,27 @@ def groups_sql(groups):
     return '[' + ', '.join("'" + g + "'" for g in groups) + ']::VARCHAR[]'
 
 
-def parse_access(text):
-    """The groups of a label, or ValueError:  {"groups": [...]} of plain names, at most 20."""
+ENDED = 'ended'             # what parse_access gives for a label whose proprietary period is over:  the table is public
+UNTIL = re.compile(r'\d{4}-\d{2}-\d{2}')
+
+
+def parse_access(text, now=None):
+    """
+    The groups of a label, or ValueError:  {"groups": [...]} of plain names, at most 20.
+    With "until": "YYYY-MM-DD" the label holds only before 00:00 UTC of that date;  from
+    then on this gives ENDED, and the table is served to everyone.
+    """
     held = json.loads(text)
     groups = held.get('groups') if isinstance(held, dict) else None
     if not isinstance(groups, list) or len(groups) > 20 or not all(isinstance(g, str) and GROUP.fullmatch(g) for g in groups):
         raise ValueError('not a label of groups')
+    until = held.get('until')
+    if until is not None:
+        if not isinstance(until, str) or not UNTIL.fullmatch(until):
+            raise ValueError('its "until" is not a date written YYYY-MM-DD')
+        time.strptime(until, '%Y-%m-%d')                # a real date, or ValueError
+        if time.strftime('%Y-%m-%d', time.gmtime(time.time() if now is None else now)) >= until:
+            return ENDED
     return sorted(set(groups))
 
 
@@ -643,6 +664,12 @@ def main():
             except Exception as e:
                 print(f'{name}: its label {f} cannot be read ({e}), so it is not served', file=sys.stderr)
                 access[name] = None
+
+    # A label whose proprietary period is over is no label:  the table is public from here on.  (And the
+    # run's signature below changes with it, so the catalog is made again when the date comes.)
+    for name in [n for n, g in access.items() if g == ENDED]:
+        print(f'{name}: its private period has ended;  it is public')
+        del access[name]
 
     # What is being served: the tables and every file behind them.
     # Sizes, row counts and column types come from each file's footer, so

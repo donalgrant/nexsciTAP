@@ -1120,7 +1120,18 @@ def view_datasets(params):
             'staged': later['staged'].result(), 'ingests': later['ingests'].result(),
             'hidden': later['hidden'].result(),
             'incoming': later['incoming'].result(), 'uploadArea': f's3://{STATE_BUCKET}/{INCOMING}',
-            'versions': later['versions'].result(), 'moves': later['moves'].result(), 'access': _labels_or_none()}
+            'versions': later['versions'].result(), 'moves': later['moves'].result(), 'access': _labels_or_none(), **_label_dates()}
+
+
+def _label_dates():
+    """{'accessUntil': {folder: date} of private tables with an end, 'accessEnded': {folder: date} of those whose period is over}."""
+    try:
+        full = labels(full=True)
+    except Exception as e:
+        print(f'label dates not read: {e!r}')
+        return {}
+    return {'accessUntil': {f: x['until'] for f, x in full.items() if x.get('until') and not x['ended']},
+            'accessEnded': {f: x['until'] for f, x in full.items() if x['ended']}}
 
 
 def _labels_or_none():
@@ -1910,9 +1921,9 @@ def control(body, who):
         return ask_again(body.get('folder'), who)
     if action in ('publish', 'discard', 'hide', 'unhide', 'remove', 'restore'):
         return start_move(action, body.get('folder'), who, confirm=body.get('confirm'), version=body.get('version'),
-                          access=body.get('access'))
+                          access=body.get('access'), until=body.get('until'))
     if action == 'access':
-        return set_access(body.get('folder'), body.get('groups'), who)
+        return set_access(body.get('folder'), body.get('groups'), who, body.get('until'))
     raise Refused(f'No control named {action!r}.')
 
 
@@ -2353,6 +2364,9 @@ def start_move(action, folder, who, **more):
             'started': time.time(), 'status': 'RUNNING', **{k: v for k, v in more.items() if k == 'version'}}
     if action == 'publish' and more.get('access') is not None:
         move['access'] = label_asked(more['access'])     # [] or [groups]:  [] is public
+        move['until'] = until_asked(more.get('until'))   # and, private, until when (None:  no end)
+        if move['access'] is None and move['until']:
+            raise Refused('A date needs groups:  it is when the table stops being private to them.')
     if action == 'publish':
         move['expect'] = {'rows': report.get('rows'), 'cone': report.get('checkCone')}
         if check_file_of(with_images(folder, report)):
@@ -2458,18 +2472,21 @@ def do_move(move):
                 copy_folder(here, detail['kept'])
                 keep_checks(detail['kept'].split('/')[2], folder)
             label = read_label(folder)          # (before the new files go in:  a publish keeps who may see the table)
+            until = (read_label_raw(folder) or {}).get('until') if label is not None else None      # and until when
             names = copy_folder(f'staging/{folder}/', here)
             if not names:
                 raise RuntimeError('Staging held no files.')
             if 'access' in move:
-                label = move['access']          # asked for with the publish
+                label, until = move['access'], move.get('until')        # asked for with the publish
             elif ACCESS_FILE in names:
                 label = 'staged'
             if label != 'staged':
-                write_label(folder, label)
+                write_label(folder, label, until)
                 if label is not None:
                     names.append(ACCESS_FILE)
                 detail['access'] = 'public' if label is None else label
+                if label is not None and until:
+                    detail['until'] = until
             empty_folder(here, keep=names)
             # The report of the checks goes with the table, to be read for as long as these files are served.
             save_state(f'checks/{folder}', {'ingest': slim(report) if report else None, 'compare': move.get('compare'),
@@ -3619,13 +3636,18 @@ def view_people(params):
                  'made': v.get('made', 0), 'until': v.get('until', 0)} for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) > now_]
     groups = [g['GroupName'] for g in _pool().list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])]
     people = people_list()
+    untils = {}
     try:
-        private, problem = labels(), None
+        full = labels(full=True)
+        private, problem = {f: x['groups'] for f, x in full.items() if not x['ended']}, None
+        untils = {f: x['until'] for f, x in full.items() if x.get('until') and not x['ended']}
     except Exception as e:
         private, problem = {}, f'The private tables could not be listed:  {e!r}'[:200]
     out = {'configured': True, 'people': people, 'tokens': sorted(tokens, key=lambda t: (t['user'], -t['made'])),
            'sessions': sorted(sessions, key=lambda x: (x['user'], -x['until'])),
            'groups': sorted(groups), 'pool': PEOPLE_POOL, 'access': access_picture(people, tokens, sessions, groups, private)}
+    for t in out['access']['tables']:
+        t['until'] = untils.get(t['table'])
     if problem:
         out['access']['problem'] = problem
     try:
@@ -3806,28 +3828,73 @@ def label_asked(groups):
     return groups or None
 
 
-def read_label(folder):
-    """The groups a served table is open to, or None if it is public."""
+UNTIL = re.compile(r'\d{4}-\d{2}-\d{2}')
+MOST_YEARS_PRIVATE = 10
+
+
+def today():
+    return time.strftime('%Y-%m-%d', time.gmtime())
+
+
+def until_asked(text):
+    """
+    None (no end) or the date a table's private period ends, 'YYYY-MM-DD':  from 00:00 UTC that
+    day the table is public (tools/make_duckdb_catalog.py).  Refused if it is not a date to come.
+    """
+    text = str(text or '').strip()
+    if not text:
+        return None
+    try:
+        if not UNTIL.fullmatch(text):
+            raise ValueError
+        time.strptime(text, '%Y-%m-%d')
+    except ValueError:
+        raise Refused(f'Give the date as YYYY-MM-DD:  {text!r} is not one.')
+    if text <= today():
+        raise Refused(f'{text} is not a date to come (dates are UTC, and today is {today()}).  To make the table public now, give no groups.')
+    if int(text[:4]) > int(today()[:4]) + MOST_YEARS_PRIVATE:
+        raise Refused(f'At most {MOST_YEARS_PRIVATE} years ahead.')
+    return text
+
+
+def read_label_raw(folder):
+    """A served table's label as it is written, {'groups': [...], 'until': date or None}, or None if it has none."""
     try:
         body = aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=f'{CATALOG_PREFIX}/{folder}/{ACCESS_FILE}')['Body'].read()
     except Exception as e:
         if 'NoSuchKey' in type(e).__name__ or 'NoSuchKey' in str(e) or '404' in str(e):
             return None
         raise
-    return sorted(json.loads(body).get('groups') or [])
+    held = json.loads(body)
+    return {'groups': sorted(held.get('groups') or []), 'until': held.get('until')}
 
 
-def write_label(folder, groups):
+def ended(raw):
+    """Is this label's proprietary period over?  (The service takes up to five minutes more to say so.)"""
+    return bool(raw and raw.get('until') and str(raw['until']) <= today())
+
+
+def read_label(folder):
+    """The groups a served table is open to, or None if it is public (it has no label, or its label has ended)."""
+    raw = read_label_raw(folder)
+    return None if raw is None or ended(raw) else raw['groups']
+
+
+def write_label(folder, groups, until=None):
     key = f'{CATALOG_PREFIX}/{folder}/{ACCESS_FILE}'
     if groups is None:
         aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=key)
     else:
         aws('s3').put_object(Bucket=CATALOG_BUCKET, Key=key, ContentType='application/json',
-                             Body=json.dumps({'groups': list(groups)}).encode())
+                             Body=json.dumps(dict({'groups': list(groups)}, **({'until': until} if until else {}))).encode())
 
 
-def labels():
-    """{folder: groups} of every private table served."""
+def labels(full=False):
+    """
+    {folder: groups} of every private table served.  A table whose private period has ended is
+    public and is not among them.  full:  {folder: {'groups', 'until', 'ended'}} of every label
+    there is, ended ones too.
+    """
     out, prefix = {}, CATALOG_PREFIX + '/'
     for page in aws('s3').get_paginator('list_objects_v2').paginate(Bucket=CATALOG_BUCKET, Prefix=prefix):
         for o in page.get('Contents', []):
@@ -3835,22 +3902,32 @@ def labels():
             if rest.count('/') == 1 and rest.endswith('/' + ACCESS_FILE):
                 folder = rest.split('/')[0]
                 try:
-                    out[folder] = read_label(folder) or []
+                    raw = read_label_raw(folder)
                 except Exception:
-                    out[folder] = ['(cannot be read)']
+                    raw = {'groups': ['(cannot be read)'], 'until': None}
+                if raw is None:
+                    continue
+                if full:
+                    out[folder] = dict(raw, ended=ended(raw))
+                elif not ended(raw):
+                    out[folder] = raw['groups']
     return out
 
 
-def set_access(folder, groups, who):
-    """Open a served table to these groups only, or (none given) to everyone."""
+def set_access(folder, groups, who, until=None):
+    """Open a served table to these groups only, until a date if one is given, or (no groups) to everyone."""
     folder = folder_name(folder)
     if not any(o['Key'].endswith('.parquet') for o in keys_under(f'{CATALOG_PREFIX}/{folder}/')):
         raise Refused(f'There is no served folder named {folder}.')
-    before = read_label(folder)
+    before = read_label_raw(folder)
     after = label_asked(groups)
-    write_label(folder, after)
-    record(who, 'access', {'table': folder, 'before': before or 'public', 'after': after or 'public'})
-    return {'folder': folder, 'groups': after, 'note': 'The service sees the change within about five minutes.'}
+    date = until_asked(until)
+    if after is None and date:
+        raise Refused('A date needs groups:  it is when the table stops being private to them.')
+    write_label(folder, after, date)
+    said = lambda raw: 'public' if raw is None or ended(raw) else raw['groups'] if not raw.get('until') else {'groups': raw['groups'], 'until': raw['until']}
+    record(who, 'access', {'table': folder, 'before': said(before), 'after': said(None if after is None else {'groups': after, 'until': date})})
+    return {'folder': folder, 'groups': after, 'until': date, 'note': 'The service sees the change within about five minutes.'}
 
 
 PRIVATE_TABLES_TRIED = 3                # private tables whose every way in the canary tries as nobody, on every run

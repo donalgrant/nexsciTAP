@@ -194,7 +194,8 @@ def test_an_unknown_action_on_a_known_person_is_refused(people):
 # ---- 13 December 2026:  who can see what, sessions, the account page's record, deleting a group ----
 
 def _private(panel, monkeypatch, private):
-    monkeypatch.setattr(panel, 'labels', lambda: dict(private))
+    monkeypatch.setattr(panel, 'labels', lambda full=False: ({t: {'groups': g, 'until': None, 'ended': False} for t, g in private.items()}
+                                                             if full else dict(private)))
 
 
 def test_who_can_see_what_with_the_warnings_an_administrator_needs(people, monkeypatch):

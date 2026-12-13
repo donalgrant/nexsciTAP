@@ -174,3 +174,60 @@ def test_the_canary_fails_when_a_private_table_cannot_be_tried(panel, monkeypatc
     monkeypatch.setattr(panel, 'service_get', lambda path, params, n=65536, timeout=40, anonymous=False: (503, b'busy'))
     out = panel.hidden_check(['hops'])
     assert out['ok'] is False and 'could not be tried' in out['error']
+
+
+# ---- a proprietary period:  private until a date (13 December 2026) ----
+
+def test_a_label_with_a_date_holds_until_that_day_and_is_public_from_it(bucket, monkeypatch):
+    panel, b, _ = bucket
+    b.objects['catalogs/hops/a.parquet'] = b'x'
+    monkeypatch.setattr(panel, 'today', lambda: '2026-12-13')
+    out = panel.set_access('hops', 'hops_team', 'me', '2027-06-01')
+    assert out['groups'] == ['hops_team'] and out['until'] == '2027-06-01'
+    assert json.loads(b.objects['catalogs/hops/_access.json']) == {'groups': ['hops_team'], 'until': '2027-06-01'}
+    assert panel.read_label('hops') == ['hops_team'] and panel.labels() == {'hops': ['hops_team']}
+    assert panel.labels(full=True) == {'hops': {'groups': ['hops_team'], 'until': '2027-06-01', 'ended': False}}
+    assert panel._label_dates() == {'accessUntil': {'hops': '2027-06-01'}, 'accessEnded': {}}
+    # The day before, still private;  on the day, public:  no label in force, so the canary's check of hidden tables leaves it out.
+    monkeypatch.setattr(panel, 'today', lambda: '2027-05-31')
+    assert panel.read_label('hops') == ['hops_team']
+    monkeypatch.setattr(panel, 'today', lambda: '2027-06-01')
+    assert panel.read_label('hops') is None and panel.labels() == {}
+    assert panel._label_dates() == {'accessUntil': {}, 'accessEnded': {'hops': '2027-06-01'}}
+
+
+@pytest.mark.parametrize('date', ['2026-12-13', '2026-12-12', '2027-13-01', '2027-02-30', 'June 2027', '20270601', '2037-01-01'])
+def test_a_date_that_is_not_one_to_come_is_refused(bucket, monkeypatch, date):
+    panel, b, _ = bucket
+    b.objects['catalogs/hops/a.parquet'] = b'x'
+    monkeypatch.setattr(panel, 'today', lambda: '2026-12-13')
+    with pytest.raises(panel.Refused):
+        panel.set_access('hops', 'hops_team', 'me', date)
+    assert 'catalogs/hops/_access.json' not in b.objects
+
+
+def test_a_date_needs_groups_and_no_date_is_no_end(bucket, monkeypatch):
+    panel, b, _ = bucket
+    b.objects['catalogs/hops/a.parquet'] = b'x'
+    monkeypatch.setattr(panel, 'today', lambda: '2026-12-13')
+    with pytest.raises(panel.Refused, match='needs groups'):
+        panel.set_access('hops', '', 'me', '2027-06-01')
+    panel.set_access('hops', 'hops_team', 'me', '2027-06-01')
+    panel.set_access('hops', 'hops_team', 'me', '')                       # the date taken away:  private with no end
+    assert json.loads(b.objects['catalogs/hops/_access.json']) == {'groups': ['hops_team']}
+
+
+def test_a_publish_keeps_the_date_and_a_new_table_may_be_given_one(bucket, monkeypatch):
+    panel, b, _ = bucket
+    monkeypatch.setattr(panel, 'today', lambda: '2026-12-13')
+    panel.write_label('hops', ['hops_team'], '2027-06-01')
+    _publish(panel, b, monkeypatch, ['b.parquet'])
+    assert json.loads(b.objects['catalogs/hops/_access.json']) == {'groups': ['hops_team'], 'until': '2027-06-01'}
+    del b.objects['catalogs/hops/_access.json']
+    del b.objects['catalogs/hops/b.parquet']
+    detail = _publish(panel, b, monkeypatch, ['c.parquet'], {'access': ['cosmos'], 'until': '2028-01-01'})
+    assert json.loads(b.objects['catalogs/hops/_access.json']) == {'groups': ['cosmos'], 'until': '2028-01-01'} and detail['until'] == '2028-01-01'
+    # A table whose period has ended is public, and a publish over it leaves no label behind.
+    monkeypatch.setattr(panel, 'today', lambda: '2028-01-01')
+    _publish(panel, b, monkeypatch, ['d.parquet'])
+    assert 'catalogs/hops/_access.json' not in b.objects

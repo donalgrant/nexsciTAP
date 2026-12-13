@@ -167,3 +167,58 @@ def test_nothing_public_tells_that_a_private_collection_is_there(tmp_path):
     assert listing(both)['schemas'] == listing(alone)['schemas'] == [['ivoa'], ['main'], ['tap_schema']]
     assert listing(only)['schemas'] == [['main'], ['tap_schema']] and listing(only)['tables'] == [] and listing(only)['columns'] == []
     assert listing(only, 'g')['schemas'] == [['ivoa'], ['main'], ['tap_schema']] and listing(only, 'g')['tables'] == [['ivoa.obscore'], ['secret']]
+
+
+# ---- a proprietary period:  private until a date (13 December 2026) ----
+
+def test_a_label_ends_at_the_start_of_its_date():
+    import calendar
+    sys.path.insert(0, str(REPO / 'tools'))
+    import make_duckdb_catalog as tool
+    at = lambda text: calendar.timegm(__import__('time').strptime(text, '%Y-%m-%d %H:%M:%S'))
+    label = '{"groups": ["g", "a"], "until": "2027-06-01"}'
+    assert tool.parse_access(label, now=at('2027-05-31 23:59:59')) == ['a', 'g']
+    assert tool.parse_access(label, now=at('2027-06-01 00:00:00')) == tool.ENDED
+    assert tool.parse_access(label, now=at('2030-01-01 00:00:00')) == tool.ENDED
+    assert tool.parse_access('{"groups": ["g"]}', now=at('2099-01-01 00:00:00')) == ['g']                 # no date:  no end
+    assert tool.parse_access('{"groups": [], "until": "2027-06-01"}', now=at('2027-01-01 00:00:00')) == []
+    for bad in ('"June 2027"', '"2027-13-01"', '"2027-02-30"', '20270601', '"2027-6-1"', '""', 'true'):
+        with pytest.raises(ValueError):
+            tool.parse_access('{"groups": ["g"], "until": %s}' % bad, now=at('2027-01-01 00:00:00'))
+
+
+def _catalog_with_label(tmp_path, name, label):
+    there = _private_images(tmp_path, name)
+    (there / 'secret' / '_access.json').write_text(label)
+    out = subprocess.run([sys.executable, str(REPO / 'tools' / 'make_duckdb_catalog.py'), '--db', str(there / 'catalog.duckdb'),
+                          '--table', f'hops={there}/hops/*.parquet', '--discover', str(there)], capture_output=True, text=True)
+    return there, out
+
+
+def test_a_table_whose_period_is_over_is_served_to_everyone(tmp_path):
+    there, out = _catalog_with_label(tmp_path, 'over', '{"groups": ["g"], "until": "2026-01-01"}')
+    assert out.returncode == 0 and 'its private period has ended' in out.stdout, out.stderr[-1500:]
+    got = _ask(there, {'the view': 'SELECT count(*) FROM secret', 'the union': 'SELECT count(*) FROM ivoa.obscore',
+                       'listed': "SELECT count(*) FROM tap_schema.tables WHERE table_name = 'secret'",
+                       'its files': f"SELECT count(*) FROM read_parquet('{there}/secret/p.parquet')"}, None)
+    assert got['the view, cursor'] == ['rows', [[1]]] and got['the union, connection'] == ['rows', [[2]]]
+    assert got['listed, connection'] == ['rows', [[1]]] and got['its files, connection'] == ['rows', [[1]]]          # a public table's folder is open
+    import duckdb
+    con = duckdb.connect(str(there / 'catalog.duckdb'), read_only=True)
+    try:
+        assert con.execute('SELECT count(*) FROM aiab.access').fetchone()[0] == 0
+        assert con.execute("SELECT private FROM aiab.folders WHERE table_name = 'secret'").fetchone()[0] is False
+    finally:
+        con.close()
+
+
+def test_a_table_whose_period_is_not_over_is_private_and_a_bad_date_serves_nothing(tmp_path):
+    there, out = _catalog_with_label(tmp_path, 'running', '{"groups": ["g"], "until": "2999-01-01"}')
+    assert out.returncode == 0, out.stderr[-1500:]
+    assert _ask(there, {'the view': 'SELECT count(*) FROM secret'}, 'other')['the view, connection'] == ['rows', [[0]]]
+    assert _ask(there, {'the view': 'SELECT count(*) FROM secret'}, 'g')['the view, connection'] == ['rows', [[1]]]
+    (tmp_path / 'bad').mkdir()
+    there, out = _catalog_with_label(tmp_path / 'bad', 'bad', '{"groups": ["g"], "until": "soon"}')
+    assert out.returncode == 0 and 'cannot be read' in out.stderr
+    got = _ask(there, {'the view': 'SELECT count(*) FROM secret'}, None, see_all=True)
+    assert got['the view, connection'][0] == 'error'                                # not served at all, never public
