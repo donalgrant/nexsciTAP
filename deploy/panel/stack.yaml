@@ -54,6 +54,14 @@ Parameters:
     Type: String
     Default: ''
     Description: The account page's client in the people's pool (stack aiab-people, output AccountPageClient), for the store keeper.
+  ServiceDistribution:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Z0-9]*$'
+    Description: >-
+      The id of the service's CloudFront distribution, which alone may call the store
+      keeper's function URL (the account page's requests, which so never pass through
+      the TAP task:  security review of 12 December 2026, item 3).  deploy.sh finds it.
   TokenStore:
     Type: String
     Default: ''
@@ -131,6 +139,7 @@ Conditions:
   HaveCallback: !Not [!Equals [!Ref CallbackUrl, '']]
   HaveDomain: !Not [!Equals [!Ref DomainName, '']]
   HavePeople: !And [!Not [!Equals [!Ref PeoplePool, '']], !Not [!Equals [!Ref TokenStore, '']]]
+  HaveKeeperUrl: !And [!Condition HavePeople, !Not [!Equals [!Ref ServiceDistribution, '']]]
 
 Resources:
 
@@ -905,6 +914,34 @@ Resources:
           ACCOUNT_POOL: !Ref PeoplePool
           ACCOUNT_CLIENT: !Ref AccountClient
 
+  # The account page's two requests reach the keeper from the service's distribution, and from
+  # nothing else:  the URL needs a request signed by that distribution (its origin access control).
+  KeeperUrl:
+    Type: AWS::Lambda::Url
+    Condition: HaveKeeperUrl
+    Properties:
+      TargetFunctionArn: !GetAtt KeeperFunction.Arn
+      AuthType: AWS_IAM
+
+  KeeperUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HaveKeeperUrl
+    Properties:
+      FunctionName: !GetAtt KeeperFunction.Arn
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      FunctionUrlAuthType: AWS_IAM
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${ServiceDistribution}
+
+  KeeperInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HaveKeeperUrl
+    Properties:
+      FunctionName: !GetAtt KeeperFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${ServiceDistribution}
+
   KeeperLogs:
     Type: AWS::Logs::LogGroup
     Condition: HavePeople
@@ -1035,3 +1072,7 @@ Outputs:
     Condition: HavePeople
     Description: The store keeper's ARN, for the service's stack setting StoreKeeper.
     Value: !GetAtt KeeperFunction.Arn
+  KeeperUrl:
+    Condition: HaveKeeperUrl
+    Description: The store keeper's function URL's host, for the service's stack setting KeeperUrl.
+    Value: !Select [2, !Split ['/', !GetAtt KeeperUrl.FunctionUrl]]

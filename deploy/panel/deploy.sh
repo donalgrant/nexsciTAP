@@ -97,6 +97,10 @@ if [ -n "$POOL" ] && [ "$POOL" != "None" ] && [ -n "$STORE" ] && [ "$STORE" != "
     CLIENT=$(aws cloudformation describe-stacks --stack-name "${PEOPLE_STACK:-aiab-people}" \
         --query "Stacks[0].Outputs[?OutputKey=='AccountPageClient'].OutputValue" --output text 2>/dev/null || true)
     PARAMS+=("PeoplePool=$POOL" "TokenStore=$STORE" "AccountClient=$CLIENT")
+    # The service's distribution, the only caller of the store keeper's function URL.
+    DIST=$(aws cloudformation describe-stack-resource --stack-name "$SERVICE_STACK" --logical-resource-id Distribution \
+        --query StackResourceDetail.PhysicalResourceId --output text 2>/dev/null || true)
+    if [ -n "$DIST" ] && [ "$DIST" != "None" ]; then PARAMS+=("ServiceDistribution=$DIST"); fi
 else
     echo "No people's pool or store of tokens found:  the People tab will say so." >&2
 fi

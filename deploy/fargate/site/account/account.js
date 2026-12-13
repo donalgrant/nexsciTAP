@@ -24,9 +24,18 @@
   // service a code good once (TAP/account.py, "handoff"), and the service sets the cookie.
   const apart = () => !!(CONFIG && CONFIG.account && location.hostname === CONFIG.account);
   const service = () => (apart() ? 'https://' + CONFIG.service : location.origin);
+  // The SHA-256 of a request's body, in hex:  the page's two requests go from CloudFront to the
+  // store keeper, signed by the distribution, and that signing needs the body's hash from the sender
+  // (an origin access control does not hash a body).  Harmless where they go to the service instead.
+  async function digest(text) {
+    const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
   async function toService(asked) {
+    const body = new URLSearchParams(asked).toString();
     const r = await fetch(service() + '/account/session', {method: 'POST', credentials: 'include', cache: 'no-store',
-      body: new URLSearchParams(asked)});
+      headers: {'Content-Type': 'application/x-www-form-urlencoded', 'x-amz-content-sha256': await digest(body)}, body});
     const out = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
     return out;
@@ -116,8 +125,9 @@
   }
 
   async function ask(asked) {
+    const body = JSON.stringify(asked);
     const r = await fetch('/account/api', {method: 'POST', cache: 'no-store',
-      headers: {'Content-Type': 'application/json', 'X-Account-Token': token()}, body: JSON.stringify(asked)});
+      headers: {'Content-Type': 'application/json', 'X-Account-Token': token(), 'x-amz-content-sha256': await digest(body)}, body});
     if (r.status === 401) { held = ''; sessionStorage.removeItem('sessionId'); signedOut('Your sign-in has ended.'); throw new Error('signed out'); }
     const out = await r.json().catch(() => ({error: `The service could not answer (${r.status}).  If the service is paused, try again in its hours.`}));
     if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);

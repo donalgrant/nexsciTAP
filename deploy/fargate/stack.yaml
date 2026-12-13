@@ -114,6 +114,18 @@ Parameters:
       tasks' addresses.  Given, the task may call it and may not write the
       store itself (security review of 12 December 2026, item 3).  Empty:  the
       task writes the store, as before.
+  KeeperUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws)?$'
+    Description: >-
+      Optional:  the host of the store keeper's function URL (stack aiab-panel,
+      output KeeperUrl).  Given, the account page's two requests, /account/api
+      and /account/session, go from CloudFront to the keeper and never reach
+      the TAP task, which so never sees a person's Cognito sign-in or a handoff
+      code (security review of 12 December 2026, item 3's remainder).  The
+      door's check runs on them as on everything else.  Empty:  through the
+      task, as before.
   WebAclArn:
     Type: String
     Default: ''
@@ -377,6 +389,7 @@ Conditions:
   HaveAccountName: !And [!Condition HaveDomain, !Not [!Equals [!Ref AccountDomainName, '']]]
   HaveWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
   HaveKeeper: !Not [!Equals [!Ref StoreKeeper, '']]
+  HaveKeeperUrl: !Not [!Equals [!Ref KeeperUrl, '']]
   HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]
   HavePublicOriginCert: !And [!Condition HaveOriginTls, !Not [!Equals [!Ref PublicOriginCertificateArn, '']]]
 
@@ -939,6 +952,21 @@ Resources:
               OriginKeepaliveTimeout: 60
             OriginCustomHeaders:
               - {HeaderName: X-Origin-Secret, HeaderValue: !Ref OriginSecret}
+          - !If
+            - HaveKeeperUrl
+            - Id: keeper
+              DomainName: !Ref KeeperUrl
+              CustomOriginConfig:
+                OriginProtocolPolicy: https-only
+                OriginSSLProtocols: [TLSv1.2]
+                OriginReadTimeout: 30
+              OriginAccessControlId: !Ref KeeperAccess
+              # Which host's page may ask for the session (no viewer can set an origin's header).
+              OriginCustomHeaders: !If
+                - HaveAccountName
+                - [{HeaderName: X-Account-Host, HeaderValue: !Ref AccountDomainName}]
+                - !Ref AWS::NoValue
+            - !Ref AWS::NoValue
         DefaultCacheBehavior:
           TargetOriginId: alb
           ViewerProtocolPolicy: redirect-to-https
@@ -958,6 +986,30 @@ Resources:
         # runs before a kept copy is served.  AllViewer stays, because nginx
         # answers by the Host name;  it is not part of what a copy is kept by.
         CacheBehaviors:
+          - !If
+            - HaveKeeperUrl
+            - PathPattern: /account/api
+              TargetOriginId: keeper
+              ViewerProtocolPolicy: redirect-to-https
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              Compress: false
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # managed: AllViewerExceptHostHeader
+              FunctionAssociations:
+                - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+            - !Ref AWS::NoValue
+          - !If
+            - HaveKeeperUrl
+            - PathPattern: /account/session
+              TargetOriginId: keeper
+              ViewerProtocolPolicy: redirect-to-https
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              Compress: false
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # managed: AllViewerExceptHostHeader
+              FunctionAssociations:
+                - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+            - !Ref AWS::NoValue
           - PathPattern: /firefly/firefly-*.js
             TargetOriginId: alb
             ViewerProtocolPolicy: redirect-to-https
@@ -976,6 +1028,18 @@ Resources:
             OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # managed: AllViewer
             FunctionAssociations:
               - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+
+  # The account page's requests to the store keeper are signed by this distribution, which
+  # alone may call its function URL (the panel's stack, KeeperUrlPermission).
+  KeeperAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: HaveKeeperUrl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-keeper
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
 
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
