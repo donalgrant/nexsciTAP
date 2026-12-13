@@ -589,6 +589,12 @@ VIEW.People = async function (fresh) {
       if (prompt(`Remove ${email}?  Their account goes, and every token of theirs is revoked.  This cannot be undone.\n\nType their email address to confirm.`) !== email) { toast('Not removed.'); return; }
       act({action: 'people', do: 'remove', email, confirm: email}, (o) => `Removed ${o.removed} and ${o.tokens} token${o.tokens === 1 ? '' : 's'}.`);
     }; });
+    document.querySelectorAll('[data-pend]').forEach((b) => { b.onclick = () => {
+      if (confirm(`End session ${b.dataset.pend} of ${b.dataset.of}?  That browser is anonymous to the service within about a minute, until they sign in again.`)) act({action: 'people', do: 'endsession', id: b.dataset.pend}, (o) => `Ended session ${o.ended} of ${o.of}.`);
+    }; });
+    document.querySelectorAll('[data-pdelgroup]').forEach((b) => { b.onclick = () => {
+      if (confirm(`Delete the group ${b.dataset.pdelgroup}?  Nobody is in it and no table is open to it.`)) act({action: 'people', do: 'delgroup', group: b.dataset.pdelgroup}, (o) => `Deleted the group ${o.deleted}.`);
+    }; });
     document.querySelectorAll('[data-prevoke]').forEach((b) => { b.onclick = () => {
       if (confirm(`Revoke token ${b.dataset.prevoke} of ${b.dataset.of}?  Whatever uses it is refused within about a minute.`)) act({action: 'people', do: 'revoke', id: b.dataset.prevoke}, (o) => `Revoked ${o.revoked} of ${o.of}.`);
     }; });
@@ -604,12 +610,40 @@ VIEW.People = async function (fresh) {
       `<td class="${t.expired ? 'badText' : 'note'}" style="white-space:nowrap">${t.expired ? 'expired ' : ''}${ymd(t.until)}</td><td class="mono">${esc(t.id)}</td>` +
       `<td><button class="sm" data-prevoke="${esc(t.id)}" data-of="${esc(t.user)}">Revoke</button></td></tr>`).join('') + '</table></div>'
     : '<p class="note">No access tokens.</p>';
+  const warn = (w) => (w || []).map((x) => `<div class="warnText">${esc(x)}</div>`).join('');
+  const a = p.access || {groups: [], tables: []};
+  const few = (list) => list.length ? esc(list.slice(0, 4).join(', ')) + (list.length > 4 ? `, and ${list.length - 4} more` : '') : '<span class="note">nobody</span>';
+  const privateTables = a.tables.length ? '<div class="scroll"><table><tr><th>Private table</th><th>Open to the groups</th><th>People who can see it</th><th></th></tr>' +
+    a.tables.map((t) => `<tr><td class="mono">${esc(t.table)}</td><td class="mono">${esc(t.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="mono">${few(t.people)}</td><td>${warn(t.warnings)}</td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No table is private:  every served table is open to everyone who can reach the service.</p>';
+  const groupRows = a.groups.length ? '<div class="scroll"><table><tr><th>Group</th><th>People in it</th><th>Tables it opens</th><th class="num">Tokens</th><th class="num">Sessions</th><th></th><th></th></tr>' +
+    a.groups.map((g) => `<tr><td class="mono">${esc(g.name)}</td><td class="mono">${few(g.people)}</td><td class="mono">${esc(g.tables.join(', ')) || '<span class="note">none</span>'}</td>` +
+      `<td class="num">${g.tokens}</td><td class="num">${g.sessions}</td><td>${warn(g.warnings)}</td>` +
+      `<td>${g.inPool && !g.people.length && !g.tables.length ? `<button class="sm" data-pdelgroup="${esc(g.name)}">Delete</button>` : ''}</td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No groups.  A group is made when it is first named for a person.</p>';
+  const sessions = (p.sessions || []).length ? '<div class="scroll"><table><tr><th>Person</th><th>Groups</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
+    p.sessions.map((x) => `<tr><td class="mono">${esc(x.user)}</td><td class="mono">${esc((x.groups || []).join(', '))}</td><td class="note" style="white-space:nowrap">${when(x.until)}</td><td class="mono">${esc(x.id)}</td>` +
+      `<td><button class="sm" data-pend="${esc(x.id)}" data-of="${esc(x.user)}">End</button></td></tr>`).join('') + '</table></div>'
+    : '<p class="note">Nobody\'s browser is signed in to the service now.</p>';
+  const ACT = {list: 'looked at their tokens', make: 'made a token', revoke: 'revoked a token', session: 'signed in (a browser session)', endsession: 'signed out', end: 'signed out', handoff: 'asked for a sign-in code', redeem: 'used a sign-in code'};
+  const activity = p.activity === null ? '<p class="note">The panel is not told of the store keeper\'s log.</p>'
+    : (p.activity || []).length ? '<div class="scroll"><table><tr><th>When</th><th>Person</th><th>From</th><th>What</th><th></th></tr>' +
+      p.activity.slice(0, 60).map((x) => `<tr><td class="note" style="white-space:nowrap">${when(x.at)}</td><td class="mono">${esc(x.who) || '<span class="note">not signed in</span>'}</td><td class="mono">${esc(x.addr)}</td>` +
+        `<td>${esc(ACT[x.act] || x.act)}</td><td class="${x.status >= 400 ? 'badText' : 'note'}">${x.status >= 400 ? 'refused (' + x.status + ')' : ''}</td></tr>`).join('') + '</table></div>' +
+      (p.activity.length > 60 ? `<p class="note">The latest 60 of ${p.activity.length}.</p>` : '')
+    : '<p class="note">Nothing on the account page in the last 24 hours.</p>';
   return '<div class="card"><h2>Invite a person</h2><div class="form"><input id="pemail" type="email" placeholder="name@example.edu" style="min-width:18em">' +
     '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><button id="pinvite" class="go">Invite</button></div>' +
-    '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table will be opened to (not built yet).</p></div>' +
-    `<div class="card gap"><h2>People (${p.people.length})</h2>${people}</div>` +
+    '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table is opened to (Datasets, Access).</p></div>' +
+    `<div class="card gap"><h2>People (${p.people.length})</h2>${people}<p class="note">An account does not end by itself:  remove a person who has left, and an invitation never taken up.</p></div>` +
+    `<div class="card gap"><h2>Who can see what</h2>${a.problem ? `<p class="note warnText">${esc(a.problem)}</p>` : ''}${privateTables}<h3 style="margin-top:1em">Groups</h3>${groupRows}` +
+    '<p class="note">A private table is seen by the people in any of its groups, and by nobody else.  A group can be deleted once nobody is in it and no table is open to it.  Set a table\'s groups in Datasets (Access), a person\'s groups above.</p></div>' +
+    `<div class="card gap"><h2>Browser sessions (${(p.sessions || []).length})</h2>${sessions}` +
+    '<p class="note">A session starts when a person signs in on the account page and lasts eight hours.  Ending one makes that browser anonymous to the service within about a minute.</p></div>' +
     `<div class="card gap"><h2>Access tokens (${p.tokens.filter((t) => !t.expired).length} in force)</h2>${tokens}` +
-    '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  Removing a person revokes their tokens.</p></div>';
+    '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  Removing a person revokes their tokens.</p></div>' +
+    `<div class="card gap"><h2>On the account page, last 24 hours</h2>${p.activityProblem ? `<p class="note warnText">${esc(p.activityProblem)}</p>` : ''}${activity}` +
+    '<p class="note">Sign-ins, and tokens made and revoked, from the store keeper\'s own record.  Queries are in Activity.</p></div>';
 };
 VIEW.Record = async function (fresh) {
   const r = await get('record', null, fresh);

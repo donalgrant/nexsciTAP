@@ -2999,7 +2999,9 @@ RULES = {
     'restart':  ('Task restarts', 'a task starts that nobody asked for'),
     'knocking': ('Requests refused at the door', '500 or more in an hour from outside'),
     'firewall': ('The firewall', 'an address is refused for its rate, or all addresses together pass the overall mark, in 15 minutes'),
+    'accounts': ('Sign-ins and tokens refused', '20 or more in an hour:  tokens the door refused and sign-ins the account page refused'),
 }
+ACCOUNTS_MAX = 20
 ERRORS_MAX, REFUSED_MAX, TRAFFIC_MIN, TRAFFIC_TIMES = 5, 20, 500, 5
 # 500:  in two days of true counts (20 to 22 November 2026) the panel's own check
 # made 12 an hour and three scanners 170 to 290 in an hour each, all refused.
@@ -3120,7 +3122,7 @@ def gather(watch):
                     continue
                 row = dict(zip(fields, line.split('\t')))
                 walled = by_firewall(row)
-                if row.get('sc-status') != '403' and not walled:
+                if row.get('sc-status') not in ('403', '401') and not walled:
                     continue
                 try:
                     t = datetime.strptime(row['date'] + ' ' + row['time'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).timestamp()
@@ -3128,6 +3130,12 @@ def gather(watch):
                     continue
                 b = bucket(t)
                 ip = row.get('c-ip', '?')
+                if row.get('sc-status') == '401' and not walled:
+                    # The door's own refusal of a token or password that is not good (or, with outside
+                    # access on, of a request with none):  counted by address for the rule "accounts".
+                    d = b.setdefault('denied', {})
+                    d[ip] = d.get(ip, 0) + 1
+                    continue
                 if walled:
                     w = b.setdefault('walled', {}).setdefault(ip, {})
                     w[row['sc-status']] = w.get(row['sc-status'], 0) + 1
@@ -3225,6 +3233,21 @@ def check_rules(watch):
             out['firewall'] = firewall_verdict(seen)
     except Exception as e:
         print(f'firewall rule: {e!r}')
+
+    # Tokens the door refused (by address, from CloudFront's log, which is up to an hour late) and
+    # what the account page refused (the keeper's log):  someone trying tokens or passwords, or a
+    # script left running on a token that has ended.
+    try:
+        denied = in_last(watch, 'denied', 3600)
+        for x in account_activity(1) or []:
+            if x['status'] in (401, 403):
+                key = x['who'] or x['addr'] or 'the account page'
+                denied[key] = denied.get(key, 0) + 1
+        n = sum(denied.values())
+        worst = max(denied, key=denied.get) if denied else ''
+        out['accounts'] = (n >= ACCOUNTS_MAX, f'{n} refused in the last hour or so' + (f', most from {worst}' if worst else ''))
+    except Exception as e:
+        print(f'accounts rule: {e!r}')
 
     knocks = in_last(watch, 'knocks', 3600)
     n = sum(knocks.values())
@@ -3432,6 +3455,7 @@ VIEWS['watch'] = view_watch
 # SigV4A, which needs awscrt:  deploy.sh puts it beside this file.
 
 PEOPLE_POOL = os.environ.get('PEOPLE_POOL', '')
+KEEPER_LOG = os.environ.get('KEEPER_LOG', '')     # the store keeper's log group:  the account page's record (view_people)
 TOKEN_STORE = os.environ.get('TOKEN_STORE', '')
 TOKEN_KEY = 't-'
 PERSON = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
@@ -3504,6 +3528,86 @@ def people_list():
     return sorted(out, key=lambda p: p['email'])
 
 
+def access_picture(people, tokens, sessions, pool_groups, private):
+    """
+    Who can see what, from what the panel already holds:  every group named anywhere (the pool,
+    a person, a token or session, a private table's label), with its members and the tables it
+    opens, and every private table with the people who can see it.  Each carries the warnings an
+    administrator should not have to work out:  a group with nobody in it, a group a label names
+    that the pool does not have, a private table nobody can see.
+    """
+    groups = {}
+
+    def group(name):
+        return groups.setdefault(name, {'name': name, 'inPool': False, 'people': [], 'tokens': 0, 'sessions': 0, 'tables': [], 'warnings': []})
+    for name in pool_groups:
+        group(name)['inPool'] = True
+    for p in people:
+        for name in p.get('groups', []):
+            group(name)['people'].append(p['email'])
+    for t in tokens:
+        if not t.get('expired'):
+            for name in t.get('groups', []):
+                group(name)['tokens'] += 1
+    for x in sessions:
+        for name in x.get('groups', []):
+            group(name)['sessions'] += 1
+    tables = []
+    for table, label in sorted(private.items()):
+        seen_by = sorted({e for name in label for e in group(name)['people']})
+        for name in label:
+            group(name)['tables'].append(table)
+        warnings = []
+        if not label:
+            warnings.append('open to no group:  only the panel sees it')
+        elif not seen_by:
+            warnings.append('nobody is in ' + ('its group' if len(label) == 1 else 'any of its groups') + ':  no person can see it')
+        tables.append({'table': table, 'groups': list(label), 'people': seen_by, 'warnings': warnings})
+    for g in groups.values():
+        g['people'].sort()
+        if g['tables'] and not g['inPool']:
+            g['warnings'].append('a table is open to it, and the pool has no such group (nobody can be put in it until it is named for a person)')
+        if g['inPool'] and not g['people']:
+            g['warnings'].append('nobody is in it')
+        if g['people'] and not g['tables']:
+            g['warnings'].append('opens no table')
+        if not g['inPool'] and (g['tokens'] or g['sessions']):
+            g['warnings'].append('carried by a token or session, and not a group of the pool (made with tools/access_token.py)')
+    return {'groups': sorted(groups.values(), key=lambda g: g['name']), 'tables': tables}
+
+
+ACCOUNT_WORDS = {'list': 'looked at their tokens', 'make': 'made a token', 'revoke': 'revoked a token', 'session': 'signed in (a browser session)',
+                 'endsession': 'signed out', 'handoff': 'asked for a sign-in code', 'redeem': 'a sign-in code used', 'end': 'signed out'}
+
+
+def account_activity(hours=24, most=300):
+    """
+    What people did on the account page, from the store keeper's own log (since 12 December 2026 the
+    page's requests reach the keeper without passing the service, so the Activity tab does not see
+    them):  [{at, who, addr, act, status}], newest first.  None if the panel is not told of the log.
+    """
+    if not KEEPER_LOG:
+        return None
+    out, more = [], {}
+    while len(out) < most * 3:
+        page = aws('logs').filter_log_events(logGroupName=KEEPER_LOG, startTime=int((time.time() - hours * 3600) * 1000),
+                                             filterPattern='"keeper"', limit=1000, **more)
+        for e in page.get('events', []):
+            text = e.get('message', '')
+            try:
+                d = json.loads(text[text.index('{'):])
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get('keeper') not in ('api', 'session', 'http', 'redeem') or 'status' not in d:
+                continue
+            out.append({'at': e['timestamp'] / 1000, 'who': str(d.get('user') or '')[:64], 'addr': str(d.get('addr') or '')[:45],
+                        'act': str(d.get('act') or d.get('keeper'))[:20], 'status': int(d.get('status') or 0)})
+        if not page.get('nextToken'):
+            break
+        more = {'nextToken': page['nextToken']}
+    return sorted(out, key=lambda x: -x['at'])[:most]
+
+
 def view_people(params):
     if not PEOPLE_POOL or not TOKEN_STORE:
         return {'configured': False, 'people': [], 'tokens': [], 'groups': []}
@@ -3511,9 +3615,24 @@ def view_people(params):
     tokens = [{'id': k[len(TOKEN_KEY):len(TOKEN_KEY) + 12], 'user': v.get('user', '?'), 'name': v.get('name', ''),
                'groups': v.get('groups', []), 'made': v.get('made', 0), 'until': v.get('until', 0),
                'expired': v.get('until', 0) <= now_} for k, v in tokens_held()]
+    sessions = [{'id': k[len(SESSION_KEY):len(SESSION_KEY) + 12], 'user': v.get('user', '?'), 'groups': v.get('groups', []),
+                 'made': v.get('made', 0), 'until': v.get('until', 0)} for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) > now_]
     groups = [g['GroupName'] for g in _pool().list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])]
-    return {'configured': True, 'people': people_list(), 'tokens': sorted(tokens, key=lambda t: (t['user'], -t['made'])),
-            'groups': sorted(groups), 'pool': PEOPLE_POOL}
+    people = people_list()
+    try:
+        private, problem = labels(), None
+    except Exception as e:
+        private, problem = {}, f'The private tables could not be listed:  {e!r}'[:200]
+    out = {'configured': True, 'people': people, 'tokens': sorted(tokens, key=lambda t: (t['user'], -t['made'])),
+           'sessions': sorted(sessions, key=lambda x: (x['user'], -x['until'])),
+           'groups': sorted(groups), 'pool': PEOPLE_POOL, 'access': access_picture(people, tokens, sessions, groups, private)}
+    if problem:
+        out['access']['problem'] = problem
+    try:
+        out['activity'] = account_activity()
+    except Exception as e:
+        out['activity'], out['activityProblem'] = [], f'The account page\'s record could not be read:  {e!r}'[:200]
+    return out
 
 
 def _groups_asked(body):
@@ -3565,7 +3684,7 @@ def _set_groups(username, email, groups):
 
 
 def people_control(body, who):
-    """{"action": "people", "do": invite | resend | groups | remove | revoke, ...}"""
+    """{"action": "people", "do": invite | resend | groups | remove | revoke | endsession | delgroup, ...}"""
     if not PEOPLE_POOL or not TOKEN_STORE:
         raise Refused('This panel is not told of the people\'s pool or the store of tokens (PeoplePool, TokenStore).')
     do = body.get('do')
@@ -3579,6 +3698,33 @@ def people_control(body, who):
         tokens_change(deletes=[gone[0][0]])
         record(who, 'people', {'revoked': ident, 'of': gone[0][1].get('user'), 'name': gone[0][1].get('name')})
         return {'revoked': ident, 'of': gone[0][1].get('user')}
+
+    if do == 'endsession':
+        ident = str(body.get('id') or '').lower()
+        if not re.fullmatch(r'[0-9a-f]{8,64}', ident):
+            raise Refused('Give the start of the session\'s hash, at least eight characters.')
+        gone = [(k, v) for k, v in tokens_held((SESSION_KEY,)) if k.startswith(SESSION_KEY + ident)]
+        if len(gone) != 1:
+            raise Refused('No one session starts so.' if not gone else 'More than one session starts so;  give more of it.')
+        tokens_change(deletes=[gone[0][0]])
+        record(who, 'people', {'session ended': ident, 'of': gone[0][1].get('user')})
+        return {'ended': ident, 'of': gone[0][1].get('user')}
+    if do == 'delgroup':
+        name = str(body.get('group') or '').strip()
+        if not GROUP_NAME.fullmatch(name):
+            raise Refused('Give the group\'s name.')
+        pool = _pool()
+        if name not in {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}:
+            raise Refused(f'The pool has no group named {name}.')
+        members = sorted(p['email'] for p in people_list() if name in p['groups'])
+        if members:
+            raise Refused(f'{name} has {len(members)} member{"" if len(members) == 1 else "s"} ({", ".join(members[:3])}{", ..." if len(members) > 3 else ""}).  Take them out of it first.')
+        opened = sorted(t for t, label in labels().items() if name in label)
+        if opened:
+            raise Refused(f'{", ".join(opened)} {"is" if len(opened) == 1 else "are"} open to {name}.  Change the access of {"that table" if len(opened) == 1 else "those tables"} first (Datasets, Access).')
+        pool.delete_group(UserPoolId=PEOPLE_POOL, GroupName=name)
+        record(who, 'people', {'group deleted': name})
+        return {'deleted': name}
 
     email = str(body.get('email') or '').strip().lower()
     if not PERSON.fullmatch(email) or len(email) > 64:

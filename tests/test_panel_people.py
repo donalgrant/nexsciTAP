@@ -189,3 +189,96 @@ def test_an_unknown_action_on_a_known_person_is_refused(people):
     pool.users['alice@example.edu'] = 'CONFIRMED'
     with pytest.raises(panel.Refused, match='People tab'):
         panel.people_control({'do': 'whatever', 'email': 'alice@example.edu'}, 'me')
+
+
+# ---- 13 December 2026:  who can see what, sessions, the account page's record, deleting a group ----
+
+def _private(panel, monkeypatch, private):
+    monkeypatch.setattr(panel, 'labels', lambda: dict(private))
+
+
+def test_who_can_see_what_with_the_warnings_an_administrator_needs(people, monkeypatch):
+    panel, pool, kvs, _ = people
+    pool.users.update({'alice@example.edu': 'CONFIRMED', 'bob@example.edu': 'CONFIRMED'})
+    pool.groups.update({'hops_team': {'alice@example.edu'}, 'empty': set(), 'idle': {'bob@example.edu'}})
+    token(kvs, 'aa' * 32, 'alice@example.edu', ['hops_team'])
+    token(kvs, 'ab' * 32, 'script@example.edu', ['by_hand'])
+    kvs.items['s-' + 'cc' * 32] = json.dumps({'user': 'alice@example.edu', 'groups': ['hops_team'], 'until': 4e9})
+    kvs.items['s-' + 'cd' * 32] = json.dumps({'user': 'bob@example.edu', 'groups': [], 'until': 1})          # expired:  not listed
+    _private(panel, monkeypatch, {'hops_private': ['hops_team'], 'orphan': ['gone_group'], 'shut': [], 'nobody_in': ['empty']})
+    view = panel.view_people({})
+    assert [(x['user'], x['id']) for x in view['sessions']] == [('alice@example.edu', 'cc' * 6)] and 'cc' * 32 not in json.dumps(view)
+    tables = {t['table']: t for t in view['access']['tables']}
+    assert tables['hops_private']['people'] == ['alice@example.edu'] and not tables['hops_private']['warnings']
+    assert 'only the panel' in tables['shut']['warnings'][0]
+    assert 'no person can see it' in tables['orphan']['warnings'][0] and 'no person can see it' in tables['nobody_in']['warnings'][0]
+    groups = {g['name']: g for g in view['access']['groups']}
+    assert groups['hops_team']['people'] == ['alice@example.edu'] and groups['hops_team']['tables'] == ['hops_private']
+    assert (groups['hops_team']['tokens'], groups['hops_team']['sessions']) == (1, 1) and not groups['hops_team']['warnings']
+    assert not groups['gone_group']['inPool'] and 'the pool has no such group' in groups['gone_group']['warnings'][0]
+    assert 'nobody is in it' in groups['empty']['warnings']
+    assert groups['idle']['warnings'] == ['opens no table']
+    assert 'not a group of the pool' in groups['by_hand']['warnings'][0]
+
+
+def test_one_session_is_ended_by_the_start_of_its_hash(people):
+    panel, _, kvs, rec = people
+    kvs.items['s-' + 'cc' * 32] = json.dumps({'user': 'alice@example.edu', 'groups': [], 'until': 4e9})
+    kvs.items['s-' + 'cd' * 32] = json.dumps({'user': 'bob@example.edu', 'groups': [], 'until': 4e9})
+    token(kvs, 'cc' * 32, 'alice@example.edu')                                  # a token whose hash starts the same is not a session
+    with pytest.raises(panel.Refused):
+        panel.people_control({'do': 'endsession', 'id': 'c'}, 'me')
+    with pytest.raises(panel.Refused, match='one session'):
+        panel.people_control({'do': 'endsession', 'id': 'ffffffff'}, 'me')
+    assert panel.people_control({'do': 'endsession', 'id': 'cccccccc'}, 'me') == {'ended': 'cccccccc', 'of': 'alice@example.edu'}
+    assert sorted(kvs.items) == ['s-' + 'cd' * 32, 't-' + 'cc' * 32]
+    assert rec[-1] == ('people', {'session ended': 'cccccccc', 'of': 'alice@example.edu'})
+
+
+def test_a_group_is_deleted_only_when_nobody_is_in_it_and_no_table_is_open_to_it(people, monkeypatch):
+    panel, pool, _, rec = people
+    pool.delete_group = lambda UserPoolId, GroupName: pool.groups.pop(GroupName)
+    pool.users['alice@example.edu'] = 'CONFIRMED'
+    pool.groups.update({'in_use': {'alice@example.edu'}, 'labelled': set(), 'spare': set()})
+    _private(panel, monkeypatch, {'hops_private': ['labelled']})
+    with pytest.raises(panel.Refused, match='1 member'):
+        panel.people_control({'do': 'delgroup', 'group': 'in_use'}, 'me')
+    with pytest.raises(panel.Refused, match='hops_private is open to labelled'):
+        panel.people_control({'do': 'delgroup', 'group': 'labelled'}, 'me')
+    with pytest.raises(panel.Refused, match='no group named'):
+        panel.people_control({'do': 'delgroup', 'group': 'never'}, 'me')
+    with pytest.raises(panel.Refused):
+        panel.people_control({'do': 'delgroup', 'group': 'a b'}, 'me')
+    assert panel.people_control({'do': 'delgroup', 'group': 'spare'}, 'me') == {'deleted': 'spare'}
+    assert sorted(pool.groups) == ['in_use', 'labelled'] and rec[-1] == ('people', {'group deleted': 'spare'})
+
+
+class Logs:
+    def __init__(self, lines):
+        self.lines = lines
+
+    def filter_log_events(self, **asked):
+        self.asked = asked
+        return {'events': [{'timestamp': int(t * 1000), 'message': m} for t, m in self.lines]}
+
+
+def test_the_account_pages_record_is_read_from_the_keepers_log(people, monkeypatch):
+    panel, pool, kvs, _ = people
+    now = time.time()
+    logs = Logs([(now - 50, json.dumps({'keeper': 'api', 'act': 'make', 'status': 200, 'user': 'alice@example.edu', 'addr': '131.215.1.2'})),
+                 (now - 40, 'START RequestId: abc'),
+                 (now - 30, json.dumps({'keeper': 'api', 'act': 'list', 'status': 401, 'user': '', 'addr': '131.215.9.9'})),
+                 (now - 20, '2026-12-13T00:00:00Z abc ' + json.dumps({'keeper': 'session', 'act': 'session', 'status': 200, 'user': 'bob@example.edu', 'addr': '134.4.1.1'})),
+                 (now - 10, json.dumps({'keeper': 'address', 'wrote': 1})),
+                 (now - 5, 'not json {')])
+    monkeypatch.setattr(panel, 'aws', lambda name, region=None: pool if name == 'cognito-idp' else logs if name == 'logs' else kvs)
+    assert panel.account_activity() is None                                     # not told of the log
+    monkeypatch.setattr(panel, 'KEEPER_LOG', '/aws/lambda/aiab-panel-KeeperFunction-X')
+    got = panel.account_activity()
+    assert [(x['who'], x['act'], x['status']) for x in got] == [('bob@example.edu', 'session', 200), ('', 'list', 401), ('alice@example.edu', 'make', 200)]
+    assert logs.asked['logGroupName'].endswith('KeeperFunction-X')
+    assert [x['act'] for x in panel.view_people({})['activity']] == ['session', 'list', 'make']
+
+
+def test_refused_tokens_and_sign_ins_make_the_accounts_rule(panel):
+    assert 'accounts' in panel.RULES and panel.ACCOUNTS_MAX == 20
