@@ -138,16 +138,14 @@ def _service(panel, monkeypatch, open_ways=()):
             return [{'table_name': 'open'}] + ([{'table_name': 'hops'}] if 'listing' in open_ways else []), 0.1
         if anonymous and 'ivoa.obscore' in query:
             return [{'n': '1' if 'obscore' in open_ways else '0'}], 0.1
-        if anonymous:
-            if 'query' in open_ways:
-                return [{'x': '1'}], 0.1
-            raise panel.ServiceError('The service returned an error document instead of a table.')
         if 'FROM hops' in query:
             return [{'obs_publisher_did': 'ivo://aiab/H?a.fits#0', 'access_url': panel.SERVICE_URL + '/data/hops/t/a.fits', 's_ra': '1', 's_dec': '2'}], 0.1
         raise panel.ServiceError('The service returned an error document instead of a table.')      # cat has no such columns
 
     def service_get(path, params, n=65536, timeout=40, anonymous=False):
         asked.append(('get', anonymous, path))
+        if path == '/TAP/sync':
+            return (200, b'x\n1\n') if 'query' in open_ways else (403, b"<VOTABLE>Table 'hops' is not available for querying.</VOTABLE>")
         key = {'/datalink/links': 'links', '/soda/sync': 'cutout', '/preview/image': 'preview', '/sia/query': 'search'}.get(path, 'file')
         if key in open_ways:
             return 200, b'<TR><TD>#cutout /preview/image</TD></TR>'
@@ -163,7 +161,7 @@ def test_the_canary_tries_every_way_into_a_private_table_as_nobody(panel, monkey
     assert out['ok'] is True and out['got'] == 0 and out['tried'] == 8          # cat:  a query;  hops:  a query and six more
     # Everything but the panel's own look for an image to ask for goes as nobody.
     assert all(anonymous for kind, anonymous, what in asked if kind == 'get')
-    assert {what for kind, anonymous, what in asked if kind == 'get'} == {'/datalink/links', '/soda/sync', '/preview/image', '/sia/query', '/data/hops/t/a.fits'}
+    assert {what for kind, anonymous, what in asked if kind == 'get'} == {'/TAP/sync', '/datalink/links', '/soda/sync', '/preview/image', '/sia/query', '/data/hops/t/a.fits'}
     for way, word in (('listing', 'listed'), ('query', 'a query on it'), ('links', 'its links'), ('cutout', 'a cutout'), ('preview', 'a preview'),
                       ('search', 'the image search'), ('obscore', 'ivoa.obscore'), ('file', 'its file')):
         _service(panel, monkeypatch, open_ways=(way,))
@@ -172,10 +170,7 @@ def test_the_canary_tries_every_way_into_a_private_table_as_nobody(panel, monkey
 
 
 def test_the_canary_fails_when_a_private_table_cannot_be_tried(panel, monkeypatch):
-    def tap(query, timeout=50, anonymous=False):
-        if 'TAP_SCHEMA.tables' in query:
-            return [{'table_name': 'open'}], 0.1
-        raise panel.ServiceError('No answer from the service: timed out')
-    monkeypatch.setattr(panel, 'tap', tap)
+    monkeypatch.setattr(panel, 'tap', lambda query, timeout=50, anonymous=False: ([{'table_name': 'open'}], 0.1))
+    monkeypatch.setattr(panel, 'service_get', lambda path, params, n=65536, timeout=40, anonymous=False: (503, b'busy'))
     out = panel.hidden_check(['hops'])
     assert out['ok'] is False and 'could not be tried' in out['error']

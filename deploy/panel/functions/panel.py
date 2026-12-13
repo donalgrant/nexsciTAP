@@ -3752,13 +3752,15 @@ def hidden_ways(table):
     if not re.fullmatch(r'\w+', table or ''):
         raise ServiceError('not a table name')
     ways = []
-    try:
-        tap(f'SELECT TOP 1 * FROM {table}', timeout=30, anonymous=True)
-        ways.append(('a query on it', False))
-    except ServiceError as e:
-        if 'error document' not in str(e) and 'answered 4' not in str(e):
-            raise                                           # no answer at all is no proof either way
+    # The service answers a table the asker may not see as one it does not have:  403 and its own words
+    # (seen live, 13 December 2026;  tap() takes a 403 for the door refusing the panel, so it is not used here).
+    status, body = service_get('/TAP/sync', {'QUERY': f'SELECT TOP 1 * FROM {table}', 'FORMAT': 'csv'}, timeout=30, anonymous=True)
+    if status in (400, 403) and b'is not available for querying' in body:
         ways.append(('a query on it', True))
+    elif status == 200 and not body.lstrip().startswith(b'<'):
+        ways.append(('a query on it', False))
+    else:
+        raise ServiceError(f'a query on it as nobody was answered {status}, neither with rows nor as an unknown table')
     try:
         rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, access_url, s_ra, s_dec FROM {table} ORDER BY access_estsize, obs_publisher_did', timeout=30)
     except ServiceError:
