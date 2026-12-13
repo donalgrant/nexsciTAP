@@ -1079,6 +1079,50 @@ def test_the_image_search_offers_a_member_their_private_collections_and_a_cutout
     finally:
         proc.terminate(); proc.wait(timeout=10); s3.shutdown()
 
+
+def _other_sig(sig):
+    until, mac = sig.split('.')
+    return f'{until}.{mac[::-1]}'
+
+
+def test_the_links_sign_a_private_images_pictures_for_whoever_fetches_them(fixture_root: Path):
+    """The links give each picture an address signed for a while (Handler._preview_sig):  Firefly's "Prepare
+    Download" fetches it from inside the task with nobody named (seen 13 December 2026).  Without the
+    signature, or with a forged one, a private image's picture is still nobody's but its group's."""
+    pytest.importorskip("boto3")
+    s3 = _fake_s3({'hops', 'secret'}, {'images/hops/t/a.fits': 1000, 'images/secret/t/a.fits': 1000})
+    environ = {'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
+               'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2',
+               'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
+    there = _private_images(fixture_root, "private-pictures")
+    proc, base, workdir = _serve(fixture_root, "privatepictures", web_extra="CLIENT_HEADER=X-Viewer-IP\nUSER_HEADER=X-User\n", environ=environ,
+                                 dbms=f"[DBMS]\n    DBMS=duckdb\n    DB={there}/catalog.duckdb\n    ALLOWED_DIRECTORIES={there}/\n"
+                                      "[SPTIND]\n    MODE=HPX\n    LEVEL=14\n    XCOL=aiab_x\n    YCOL=aiab_y\n    ZCOL=aiab_z\n"
+                                      "    COLNAME=hpx14\n    ENCODING=BASE10\n")
+    try:
+        member = {'X-Viewer-IP': '10.1.2.3', 'X-User': 'alice@example.edu', 'X-Groups': 'g'}
+        nobody = {'X-Viewer-IP': '127.0.0.1'}
+        text = requests.get(base + "/datalink/links", params={'ID': 'ivo://t/secret#0'}, headers=member, timeout=30).text
+        pictures = re.findall(r'<TD>([^<]*/preview/image\?[^<]*)</TD>', text)
+        assert len(pictures) == 2 and all('&amp;SIG=' in p for p in pictures)
+        signed = pictures[0].replace('&amp;', '&')
+        sig = re.search(r'SIG=([^&]*)', signed).group(1)
+        missing = 'No image of this service has that ID'
+
+        def picture(params, who):
+            return requests.get(base + "/preview/image", params=params, headers=who, timeout=30).text
+        assert missing not in picture({'ID': 'ivo://t/secret#0', 'SIG': sig}, nobody)
+        assert missing in picture({'ID': 'ivo://t/secret#0'}, nobody)
+        until, mac = sig.split('.')
+        assert missing in picture({'ID': 'ivo://t/secret#0', 'SIG': f'{int(until) + 1}.{mac}'}, nobody)   # a later end, forged
+        assert missing in picture({'ID': 'ivo://t/secret#0', 'SIG': f'{until}.{"0" * 32}'}, nobody)
+        assert missing in picture({'ID': 'ivo://t/secret#0', 'SIG': _other_sig(sig)}, nobody)      # signed for another image
+        # The key is the work area's own, never served.
+        assert (Path(workdir) / '.preview-key').exists()
+        assert requests.get(base + "/workspace/.preview-key", timeout=10).status_code == 404
+    finally:
+        proc.terminate(); proc.wait(timeout=10); s3.shutdown()
+
 def test_the_account_api_answers_only_a_signed_in_post(fork_server):
     """/account/api (TAP/account.py):  a POST with a sign-in of the service's pool, nothing else.  (A real sign-in is seen live.)"""
     base = fork_server[0]

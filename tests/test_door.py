@@ -48,8 +48,8 @@ def _run(outside, cases, tmp_path):
     events = []
     for ip, uri, headers in cases:
         events.append({'viewer': {'ip': ip}, 'request': {
-            'method': 'GET', 'uri': uri, 'querystring': {},
-            'headers': {h: {'value': v} for h, v in headers.items() if not h.startswith('cookie:')},
+            'method': headers.get(':method', 'GET'), 'uri': uri, 'querystring': {},
+            'headers': {h: {'value': v} for h, v in headers.items() if not h.startswith(('cookie:', ':'))},
             'cookies': {h[7:]: {'value': v} for h, v in headers.items() if h.startswith('cookie:')}}})
     code += '\nconst out = [];\nfor (const e of %s) { out.push(await handler(e)); }\nconsole.log(JSON.stringify(out));\n' % json.dumps(events)
     path = tmp_path / ('door_%s.mjs' % outside)
@@ -96,6 +96,11 @@ CASES = [
     ('134.4.64.176', '/TAP/sync', {'cookie:aiab_session': SESSION}),         # 23 the old cookie's name, not read
     ('131.215.9.9', '/TAP/sync/capabilities', {'authorization': 'Bearer ' + OLD}),  # 24 the same inside, expired token
     ('44.1.1.1', '/data/hops/a.fits', {'authorization': 'Bearer victim@example.edu', 'x-portal-groups': 'hops_team'}),  # 25 a task naming someone
+    # 13 December 2026:  "Prepare Download" fetches an image's picture from inside the task.
+    ('44.1.1.1', '/preview/image', {'authorization': 'Bearer victim@example.edu'}),  # 26 a task, a picture
+    ('8.8.8.8', '/preview/image', {}),                                       # 27 outside, a picture
+    ('44.1.1.1', '/preview/other', {}),                                      # 28 a task, another path
+    ('44.1.1.1', '/data/hops/a.fits', {':method': 'POST'}),                  # 29 a task, not a fetch
 ]
 
 
@@ -110,6 +115,9 @@ def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
     assert said[18] == ('in', None, None, 'panel')
     assert said[23] == ('in', None, None, '134.4.64.176') and said[24][0] == 401
     assert said[25] == ('in', None, None, '127.0.0.1')                # in as the portal, naming nobody
+    assert said[26] == ('in', None, None, '127.0.0.1')
+    for i in (27, 28, 29):
+        assert said[i] == (403, None), (i, said[i])
 
 
 def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
@@ -135,6 +143,7 @@ def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
     # A name or groups a client writes itself are never believed.
     assert said[14] == (401, None)
     assert said[16] == ('in', None, None, '127.0.0.1') and said[18] == ('in', None, None, 'panel')
+    assert said[26] == ('in', None, None, '127.0.0.1') and said[27] == (401, None) and said[28] == (401, None)
 
 
 def test_the_switch_is_a_stack_setting_and_off_by_default():

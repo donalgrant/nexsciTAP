@@ -51,9 +51,11 @@ def test_the_check_lets_a_task_in_for_data_only_and_only_lately():
     counted as the portal's, and fifteen minutes is the limit.  (Its behavior was tried in CloudFront itself.)"""
     text = (ROOT / "deploy" / "fargate" / "stack.yaml").read_text()
     code = text[text.index("async function handler(event)"):text.index("  Distribution:")]
-    task = code[code.index("if (/^\\/data\\/"):]
+    task = code[code.index("if (((/^\\/data\\/"):]
     # Only a path of plain file names:  "/data/../firefly/x" starts with /data/ and is routed elsewhere.
-    gate = re.search(r"if \((/\^.*?/)\.test\(event\.request\.uri\) && event\.request\.uri\.indexOf\('\.\.'\) < 0\)", task).group(1)
+    gate = re.search(r"if \(\(\((/\^.*?/)\.test\(event\.request\.uri\) && event\.request\.uri\.indexOf\('\.\.'\) < 0\)", task).group(1)
+    # Or an image's picture, by its one exact path;  and only fetched.
+    assert "|| event.request.uri === '/preview/image') && (event.request.method === 'GET' || event.request.method === 'HEAD')" in task
     pattern = re.compile(gate[1:-1].replace('\\/', '/'))
     assert pattern.match('/data/hops/20261211T000000Z/sub/a+b.fits.gz')
     for bad in ('/data/%2e%2e/firefly/x', '/data/', '/data/.hidden', '/data/a b', '/datax/a', '/data/a?b', '/data/a\\b'):

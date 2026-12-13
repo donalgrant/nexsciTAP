@@ -156,7 +156,7 @@ def test_the_links_of_an_image_name_its_pictures(service):  # noqa: F811
         rows = votable.parse(io.BytesIO(r.content)).get_first_table().to_table()
     by = {row['semantics']: row for row in rows}
     assert set(by) == {'#this', '#preview', '#thumbnail', '#cutout'}
-    assert by['#preview']['content_type'] == 'image/png' and by['#thumbnail']['access_url'].endswith('&SIZE=128')
+    assert by['#preview']['content_type'] == 'image/png' and '&SIZE=128&SIG=' in by['#thumbnail']['access_url']
     small = requests.get(by['#thumbnail']['access_url'], timeout=30)
     assert small.status_code == 200 and _decode(small.content)[0].shape == (75, 100)
 

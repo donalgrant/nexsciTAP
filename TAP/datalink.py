@@ -118,7 +118,7 @@ def own_way(address, base, public):
     return base.rstrip('/') + '/data/' + address[len(root):] if address.startswith(root) else address
 
 
-def links(base, idents, found, overflow=False, public=None):
+def links(base, idents, found, overflow=False, public=None, sign=None):
     """
     The links document, as bytes.
 
@@ -127,6 +127,9 @@ def links(base, idents, found, overflow=False, public=None):
     overflow  whether more were asked for than are answered
     public    the service's address as the world reaches it, if `base` is another (a portal's own way in):
               the pictures are fetched by a person's browser, not by the portal, and are named by this one
+    sign      a function of an ID giving a signature that lets the pictures of that image be had by
+              whoever holds their address, for a while (Handler._preview_sig):  a portal's download job
+              fetches them from inside the task with nobody named (seen 13 December 2026)
     """
     rows, services = [], []
     for ident in idents:
@@ -143,7 +146,8 @@ def links(base, idents, found, overflow=False, public=None):
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
                                    ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
                                     % preview.THUMBNAIL_SIZE)):
-            rows.append(_row((ident, preview.address(public or base, ident, size), None, None, about, local, None,
+            where = preview.address(public or base, ident, size) + ('&SIG=' + sign(ident) if sign else '')
+            rows.append(_row((ident, where, None, None, about, local, None,
                               'image/png', None, None, 'false', 'true')))
         name = 'cutout%d' % (len(services) + 1)
         services.append(_cutout_service(name, base, ident, row))

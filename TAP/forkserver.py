@@ -73,6 +73,10 @@ from xml.sax.saxutils import escape as _xml_escape
 
 PRIVATE_FILES = ('upload_*.vot', 'worker', 'abort')
 
+# How long the address of an image's picture, as its links give it, may be used by whoever holds it
+# (Handler._preview_sig):  long enough for a portal's download to fetch it after reading the links.
+PREVIEW_SIG_SECONDS = 15 * 60
+
 # Imported on demand by the service; loading them here keeps that cost out of
 # the requests.  Missing optional packages are skipped.
 PRELOAD = ('duckdb', 'numpy', 'pyarrow', 'astropy.units', 'astropy.io.votable',
@@ -951,7 +955,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sys.stderr.write(f'datalink: the images were not looked up: {e!r}\n')
                 return refuse('The images could not be looked up.  Try again shortly.', 503)
 
-            body = datalink.links(base, idents, found, overflow, public=public)
+            body = datalink.links(base, idents, found, overflow, public=public, sign=self._preview_sig)
             self.send_response(200)
             self.send_header('Content-Type', datalink.CONTENT_TYPE)
             self.send_header('Content-Length', str(len(body)))
@@ -968,6 +972,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=sent, note={'q': asked, 'n': len(found)})
         finally:
             self._release()
+
+    def _signing_key(self):
+        """
+        The key that signs pictures' addresses:  made once, in the shared work area, so every
+        task and every restart knows it.  A hidden file, which _static never serves.
+        """
+        path = os.path.join(self.workdir, '.preview-key')
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, 'w') as f:
+                f.write(os.urandom(32).hex())
+        with open(path) as f:
+            key = f.read().strip()
+        if len(key) < 32:
+            raise OSError('the key for pictures is too short')
+        return key.encode()
+
+    def _preview_sig(self, ident, now=None):
+        """A signature for the pictures of this image, good for PREVIEW_SIG_SECONDS:  "<until>.<hex>"."""
+        until = int((now or time.time()) + PREVIEW_SIG_SECONDS)
+        mac = hmac.new(self._signing_key(), f'{ident}|{until}'.encode(), 'sha256').hexdigest()[:32]
+        return f'{until}.{mac}'
+
+    def _preview_signed(self, ident, pairs, now=None):
+        """Whether the request carries a signature, still good, for the pictures of this image."""
+        said = [v for k, v in pairs if k.upper() == 'SIG']
+        if len(said) != 1 or not re.fullmatch(r'[0-9]{1,12}\.[0-9a-f]{32}', said[0]):
+            return False
+        until, mac = said[0].split('.')
+        if int(until) < (now or time.time()) or int(until) > (now or time.time()) + PREVIEW_SIG_SECONDS + 60:
+            return False
+        try:
+            want = hmac.new(self._signing_key(), f'{ident}|{until}'.encode(), 'sha256').hexdigest()[:32]
+        except OSError as e:
+            sys.stderr.write(f'preview: no key for pictures: {e!r}\n')
+            return False
+        return hmac.compare_digest(want, mac)
 
     def _preview(self, what, query):
         """
@@ -1014,12 +1058,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 sys.stderr.write(f'preview: the image was not looked up: {e!r}\n')
                 return refuse('The image could not be looked up.  Try again shortly.', 503)
+            if row is None and self._preview_signed(ident, pairs):
+                # An image this asker may not see, named by an address this service signed
+                # for someone who may (its links;  Handler._preview_sig).
+                os.environ['TAP_SEE_ALL'] = '1'
+                try:
+                    row = self._images([ident], ('obs_publisher_did', 'access_url', 'hdu')).get(ident)
+                except Exception as e:
+                    sys.stderr.write(f'preview: the image was not looked up: {e!r}\n')
+                    return refuse('The image could not be looked up.  Try again shortly.', 503)
+                finally:
+                    os.environ.pop('TAP_SEE_ALL', None)
+                note_signed = True
+            else:
+                note_signed = False
             if row is None:
                 return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
             _, address, hdu = row
 
             path = preview.kept_path(self.workdir, ident, address, int(hdu or 0), size)
             body, note = preview.kept(path), {'q': asked}
+            if note_signed:
+                note['signed'] = True
             if body is None:
                 read = None
                 try:
