@@ -215,8 +215,12 @@ def redeem(kvs, arn, code, now=None):
         etag = kvs.describe_key_value_store(KvsARN=arn)['ETag']
         try:
             kept = json.loads(kvs.get_key(KvsARN=arn, Key=key)['Value'])
-        except Exception:
-            return None                 # no such code, or already redeemed
+        except ValueError:
+            return None
+        except Exception as e:
+            if 'NotFound' in type(e).__name__ or 'NotFound' in str(e):
+                return None             # no such code, or already redeemed
+            raise
         user = kept.get('user', '')
         if not isinstance(user, str) or not tool().USER.fullmatch(user):
             return None

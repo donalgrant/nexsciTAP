@@ -873,7 +873,8 @@ Resources:
           PolicyDocument:
             Statement:
               - Effect: Allow
-                Action: [cloudfront-keyvaluestore:DescribeKeyValueStore, cloudfront-keyvaluestore:ListKeys,
+                Action: [cloudfront-keyvaluestore:DescribeKeyValueStore, cloudfront-keyvaluestore:GetKey,
+                         cloudfront-keyvaluestore:ListKeys,
                          cloudfront-keyvaluestore:UpdateKeys]
                 Resource: !Ref TokenStore
               - Effect: Allow        # where the service's tasks are:  read only

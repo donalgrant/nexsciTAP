@@ -249,3 +249,13 @@ def test_two_redemptions_at_once_make_one_session():
     s = Racing()
     code = account.start_handoff(s, 'arn', 'alice@example.edu')
     assert account.redeem(s, 'arn', code) is None and list(s.items) == ['s-other']
+
+
+def test_a_store_that_cannot_be_read_is_a_fault_not_a_bad_code():
+    class Refusing(Keyed):
+        def get_key(self, KvsARN, Key):
+            raise type('AccessDeniedException', (Exception,), {})('no GetKey')
+    s = Refusing()
+    code = account.start_handoff(s, 'arn', 'alice@example.edu')
+    with pytest.raises(Exception, match='no GetKey'):
+        account.redeem(s, 'arn', code)
