@@ -59,6 +59,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import duckdb
 import votable_metadata
@@ -131,16 +132,86 @@ def parse_access(text):
     return sorted(set(groups))
 
 
-def seal(con, ts, access):
+# The wall (security review of 13 December 2026).  A private table's view does not name its
+# files:  it reads the path held in a variable of the connection, and where that is not set, an
+# empty file of the same columns kept beside the catalog (a "stand-in").  The service sets the
+# variable only for a connection whose person may see the table, and allows that connection to
+# open only the folders of the tables it may see (TAP/duckdbsupport.py, see_groups and connect).
+# So a query that gets past every check of its text still cannot open a private table's files:
+# the engine itself refuses them.  The condition on the view stays, as the second lock.
+def path_variable(name):
+    return 'aiab_path_' + name
+
+
+def folder_of(path):
+    """The directory a table's files are in, with its slash:  the path up to the first part that holds a pattern."""
+    parts = path.split('/')
+    for i, part in enumerate(parts):
+        if any(ch in part for ch in '*?['):
+            return '/'.join(parts[:i]) + '/'
+    return '/'.join(parts[:-1]) + '/'
+
+
+def stubs_dir(db):
+    return os.path.abspath(db) + '.stubs'
+
+
+def stand_in(con, db, name, path):
+    """An empty Parquet file with the columns of the table at path, beside the catalog;  its path.  Made once for each shape."""
+    shape = hashlib.sha256(repr(con.execute(f"DESCRIBE SELECT * FROM read_parquet('{path}')").fetchall()).encode()).hexdigest()[:16]
+    there = stubs_dir(db)
+    os.makedirs(there, exist_ok=True)
+    file = os.path.join(there, f'{name}-{shape}.parquet')
+    if not os.path.exists(file):
+        new = f'{file}.{os.getpid()}'
+        con.execute(f"COPY (SELECT * FROM read_parquet('{path}') LIMIT 0) TO '{new}' (FORMAT parquet)")
+        os.replace(new, file)
+    else:
+        os.utime(file)                      # in use:  old_stand_ins leaves it
+    return file
+
+
+def old_stand_ins(db, days=2):
+    """Remove stand-ins no catalog of the last days was made with (a running query may still hold the one before)."""
+    there = stubs_dir(db)
+    try:
+        for f in os.listdir(there):
+            full = os.path.join(there, f)
+            if time.time() - os.path.getmtime(full) > days * 86400:
+                os.remove(full)
+    except OSError:
+        pass
+
+
+def open_paths(con):
+    """For this tool's own connection on a made catalog:  every private table's path, so its view reads its files."""
+    if not con.execute(f"SELECT count(*) FROM duckdb_tables() WHERE schema_name = '{ACCESS_SCHEMA}' AND table_name = 'folders'").fetchone()[0]:
+        return {}
+    folders = {n: (path, bool(private)) for n, path, private in
+               con.execute(f'SELECT table_name, path, private FROM {ACCESS_SCHEMA}.folders').fetchall()}
+    for name, (path, private) in folders.items():
+        if private:
+            con.execute(f"SET VARIABLE {path_variable(name)} = '" + path.replace("'", "''") + "'")
+    return folders
+
+
+def seal(con, ts, access, folders=None, db=None):
     """
     Make TAP_SCHEMA's tables and columns listings per connection:  the rows
     move to ACCESS_SCHEMA, and TAP_SCHEMA gets views that leave out the
-    private tables this connection may not see.  access is {table: groups}.
+    private tables this connection may not see.  access is {table: groups};
+    folders is {table: (path of its files, whether it is private)}.
     """
     con.execute(f'CREATE SCHEMA IF NOT EXISTS {ACCESS_SCHEMA}')
     con.execute(f'CREATE OR REPLACE TABLE {ACCESS_SCHEMA}.access (table_name VARCHAR, groups VARCHAR[])')
     for name, groups in sorted(access.items()):
         con.execute(f'INSERT INTO {ACCESS_SCHEMA}.access VALUES (?, ?)', [name, list(groups)])
+    # Where each table's files are, and where the stand-ins:  what the service allows a connection to open.
+    if folders is not None:
+        con.execute(f'CREATE OR REPLACE TABLE {ACCESS_SCHEMA}.folders (table_name VARCHAR, path VARCHAR, private BOOLEAN)')
+        for name, (path, private) in sorted(folders.items()):
+            con.execute(f'INSERT INTO {ACCESS_SCHEMA}.folders VALUES (?, ?, ?)', [name, path, bool(private)])
+        con.execute(f'CREATE OR REPLACE TABLE {ACCESS_SCHEMA}.stubs AS SELECT ? AS path', [stubs_dir(db) + '/'])
     for t in ('tables', 'columns'):
         con.execute(f'CREATE TABLE {ACCESS_SCHEMA}.{t} AS SELECT * FROM {ts}.{t}')
         con.execute(f'DROP TABLE {ts}.{t}')
@@ -408,11 +479,14 @@ def drop_missing(args):
                 if stmt.strip():
                     con.execute(stmt)
         gone = []
+        con.execute('SET VARIABLE aiab_all = true')
+        folders = open_paths(con)
         access = unseal(con, ts)
         for name, sql in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal").fetchall():
             m = re.search(r"read_parquet\('([^']+)'\)", sql or '')
-            if m and not con.execute('SELECT count(*) FROM glob(?)', [m.group(1)]).fetchone()[0]:
-                gone.append((name, m.group(1)))
+            where = folders[name][0] if name in folders else m.group(1) if m else None
+            if where and not con.execute('SELECT count(*) FROM glob(?)', [where]).fetchone()[0]:
+                gone.append((name, where))
         if not gone:
             return []
         for name, path in gone:
@@ -442,7 +516,8 @@ def drop_missing(args):
             members = [t for t, _ in images]
         labels = {n: g for n, g in access.items() if n not in {m for m, _ in gone} and n != 'ivoa.obscore'}
         shut = obscore_label(labels, members) if had else access.get('ivoa.obscore')
-        seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})))
+        seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})),
+             {n: f for n, f in folders.items() if n not in {m for m, _ in gone}} if folders else None, args.db)
         con.execute('CHECKPOINT')
     finally:
         con.close()
@@ -578,7 +653,7 @@ def main():
 
     listing = [(name, path, files_of(path), footers_of(path)) for name, path, _ in tables]
     # (and what this tool makes of them:  raise the number when that changes.)
-    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:4').encode()).hexdigest()
+    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:5').encode()).hexdigest()
     signature_file = args.db + '.files'
 
     if (args.if_changed and os.path.exists(args.db) and os.path.exists(signature_file)
@@ -624,6 +699,7 @@ def main():
     except (OSError, ValueError):
         kept = {}
     keep = {}
+    folders_served = {}         # {table: (path, private)} of the tables served, for the wall
 
     for name, path, discovered in tables:
 
@@ -642,12 +718,18 @@ def main():
                 raise ValueError('its access label cannot be read, so it is not served')
             # A private table's rows are only for a connection that may see them.
             guard = f'\n                WHERE {sees(groups_sql(access[name]))}' if access.get(name) is not None else ''
+            # And its files are not named in the view, but in a variable only its people's connections have
+            # (the wall, above);  this tool's own has every one.
+            source = f"'{path}'"
+            if access.get(name) is not None:
+                con.execute(f"SET VARIABLE {path_variable(name)} = '" + path.replace("'", "''") + "'")
+                source = f"coalesce(getvariable('{path_variable(name)}'), '{stand_in(con, args.db, name, path)}')"
             con.execute(f"""CREATE VIEW {name} AS
                 SELECT *,
                        cos(radians({dec})) * cos(radians({ra})) AS {UNIT_VECTOR[0]},
                        cos(radians({dec})) * sin(radians({ra})) AS {UNIT_VECTOR[1]},
                        sin(radians({dec}))                      AS {UNIT_VECTOR[2]}
-                FROM read_parquet('{path}'){guard}""")
+                FROM read_parquet({source}){guard}""")
 
             cols = con.execute(f'DESCRIBE {name}').fetchall()
 
@@ -696,6 +778,7 @@ def main():
             continue
 
         keep[name] = {'same': same.get(name), 'warnings': warnings, 'widths': widths}
+        folders_served[name] = (path, access.get(name) is not None)
         tindex += 1
         con.execute(f'INSERT INTO {ts}.tables VALUES (?, ?, ?, NULL, ?, ?)',
                     ['main', name, 'table', descriptions.get(name, about_table), tindex])
@@ -754,9 +837,10 @@ def main():
     served = {r[0] for r in con.execute(f"SELECT table_name FROM {ts}.tables WHERE schema_name = 'main'").fetchall()}
     labels = {n: g for n, g in access.items() if g is not None and n in served}
     shut = obscore_label(labels, [t for t, _ in images])
-    seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})))
+    seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})), folders_served, args.db)
 
     con.close()
+    old_stand_ins(args.db)
 
     # Into place in one step: a reader has either the old file or the new one.
     os.replace(tmp, args.db)

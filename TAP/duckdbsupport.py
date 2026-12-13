@@ -92,6 +92,10 @@ def connect(connectInfo, debug=0):
 
         allowed = [a.strip() for a in allowed if a.strip()]
 
+        # With private tables, only the folders this request's person may see (the wall).
+        if setting == 'allowed_directories':
+            allowed = _allowed(conn, allowed)
+
         if allowed:
             quoted = ', '.join("'" + a.replace("'", "''") + "'" for a in allowed)
             conn.execute('SET ' + setting + ' = [' + quoted + ']')
@@ -116,8 +120,66 @@ def connect(connectInfo, debug=0):
 def see_groups(conn, environ=None):
     environ = os.environ if environ is None else environ
     groups = sorted({g for g in (environ.get('TAP_GROUPS') or '').split(',') if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', g)})
+    see_all = environ.get('TAP_SEE_ALL') == '1'
     conn.execute('SET VARIABLE aiab_groups = [' + ', '.join("'" + g + "'" for g in groups) + ']::VARCHAR[]')
-    conn.execute('SET VARIABLE aiab_all = ' + ('true' if environ.get('TAP_SEE_ALL') == '1' else 'false'))
+    conn.execute('SET VARIABLE aiab_all = ' + ('true' if see_all else 'false'))
+    # The wall (tools/make_duckdb_catalog.py):  a private table's view reads the path this variable
+    # holds, and an empty stand-in file where it holds none.  Set for the tables this person may see.
+    for name, path in _private_paths(conn, groups, see_all)[0].items():
+        conn.execute(f'SET VARIABLE aiab_path_{name} = ' + ("'" + path.replace("'", "''") + "'" if path else 'NULL'))
+
+
+def _private_paths(conn, groups, see_all):
+    """
+    ({private table: the path of its files, or None if this person may not see it},
+     the directories this connection may open, or None for a catalog made without the wall).
+    From the catalog's own aiab.folders, aiab.access and aiab.stubs.
+    """
+    try:
+        rows = conn.execute('SELECT f.table_name, f.path, f.private, a.groups FROM aiab.folders f '
+                            'LEFT JOIN aiab.access a ON a.table_name = f.table_name').fetchall()
+        stubs = [r[0] for r in conn.execute('SELECT path FROM aiab.stubs').fetchall()]
+    except Exception:
+        return {}, None                             # a catalog of before the wall, or not a catalog of this service
+    paths, open_dirs = {}, list(stubs)
+    for name, path, private, label in rows:
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name or ''):
+            continue
+        seen = not private or see_all or bool(set(label or ()) & set(groups))
+        if private:
+            paths[name] = path if seen else None
+        if seen:
+            open_dirs.append(_folder_of(path))
+    return paths, open_dirs
+
+
+def _folder_of(path):
+    parts = path.split('/')
+    for i, part in enumerate(parts):
+        if any(ch in part for ch in '*?['):
+            return '/'.join(parts[:i]) + '/'
+    return '/'.join(parts[:-1]) + '/'
+
+
+def _allowed(conn, configured, environ=None):
+    """
+    The directories this connection may open:  with a catalog that has the wall, the folders of
+    the tables its person may see, the stand-ins, and whatever else is configured that holds no
+    table's folder (a work area, say);  the configured prefix that holds the catalogs is left out,
+    since it holds the private ones too.  Otherwise, as configured.
+    """
+    environ = os.environ if environ is None else environ
+    groups = {g for g in (environ.get('TAP_GROUPS') or '').split(',') if g}
+    _, open_dirs = _private_paths(conn, groups, environ.get('TAP_SEE_ALL') == '1')
+    if open_dirs is None:
+        return configured
+    try:
+        every = [_folder_of(r[0]) for r in conn.execute('SELECT path FROM aiab.folders').fetchall()]
+    except Exception:
+        every = []
+    kept = [c for c in configured
+            if not any(f.startswith(c if c.endswith('/') else c + '/') or c.startswith(f) or c.rstrip('/') == f.rstrip('/') for f in every)]
+    return sorted(set(kept + open_dirs))
 
 
 # A table whose files have gone from under the catalog.  The catalog is made
