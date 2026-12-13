@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import json
 import subprocess
 import sys
 import time
@@ -985,6 +986,63 @@ def test_a_file_of_a_served_table_is_a_redirect_counted_against_the_volume(fixtu
     finally:
         proc.terminate(); proc.wait(timeout=10); s3.shutdown()
 
+
+
+def _private_images(fixture_root, name):
+    """A catalog of two image tables, one public and one private to group g, each naming one file."""
+    duckdb = pytest.importorskip("duckdb")
+    there = fixture_root / name
+    for table, label in (('hops', None), ('secret', ['g'])):
+        (there / table).mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect()
+        con.execute("""CREATE TABLE t(obs_publisher_did VARCHAR, obs_collection VARCHAR, obs_id VARCHAR, dataproduct_type VARCHAR,
+                       calib_level BIGINT, access_url VARCHAR, access_format VARCHAR, ra DOUBLE, dec DOUBLE, s_ra DOUBLE, s_dec DOUBLE,
+                       s_fov DOUBLE, s_region VARCHAR, hdu BIGINT)""")
+        con.execute(f"INSERT INTO t VALUES ('ivo://t/{table}#0', 'T', 'a', 'image', 2, 'https://127.0.0.1/data/{table}/t/a.fits', "
+                    "'image/fits', 150, 20, 150, 20, 0.5, 'POLYGON ICRS 150.2 19.8 150.2 20.2 149.8 20.2 149.8 19.8', 0)")
+        con.execute(f"COPY t TO '{there / table}/p.parquet' (FORMAT parquet)")
+        con.close()
+        if label:
+            (there / table / '_access.json').write_text(json.dumps({'groups': label}))
+    subprocess.run([sys.executable, str(TESTS_DIR.parent / 'tools' / 'make_duckdb_catalog.py'), '--db', str(there / 'catalog.duckdb'),
+                    '--table', f'hops={there}/hops/*.parquet', '--table', f'secret={there}/secret/*.parquet'], check=True, capture_output=True)
+    return there
+
+
+@pytest.mark.parametrize('setting', ['stream', 'redirect'])
+def test_a_private_collections_file_is_sent_by_the_server_to_its_group_only(fixture_root: Path, setting):
+    """A file of a private collection is streamed by the server (PRIVATE_FILES=stream):  no bucket address that its
+    holder could use again leaves the service, and what is counted is what went out.  "redirect" goes back."""
+    pytest.importorskip("boto3")
+    s3 = _fake_s3({'hops', 'secret'}, {'images/hops/t/a.fits': 1000, 'images/secret/t/a.fits': 600_000})
+    environ = {'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
+               'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2', 'PRIVATE_FILES': setting,
+               'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
+    there = _private_images(fixture_root, f"private-files-{setting}")
+    proc, base, workdir = _serve(fixture_root, f"privatefiles-{setting}", web_extra="CLIENT_HEADER=X-Viewer-IP\nUSER_HEADER=X-User\n", environ=environ,
+                                 dbms=f"[DBMS]\n    DBMS=duckdb\n    DB={there}/catalog.duckdb\n    ALLOWED_DIRECTORIES={there}/\n"
+                                      "[SPTIND]\n    MODE=HPX\n    LEVEL=14\n    XCOL=aiab_x\n    YCOL=aiab_y\n    ZCOL=aiab_z\n"
+                                      "    COLNAME=hpx14\n    ENCODING=BASE10\n")
+    try:
+        member = {'X-Viewer-IP': '10.1.2.3', 'X-User': 'alice@example.edu', 'X-Groups': 'g'}
+        outsider = {'X-Viewer-IP': '10.1.2.4', 'X-User': 'bob@example.edu', 'X-Groups': 'other'}
+        # A public file:  the redirect, for anyone.
+        assert requests.get(base + "/data/hops/t/a.fits", headers=outsider, allow_redirects=False, timeout=20).status_code == 302
+        # The private one:  not there for anyone outside its group, nor for nobody.
+        for who in (outsider, {'X-Viewer-IP': '10.1.2.5'}):
+            assert requests.get(base + "/data/secret/t/a.fits", headers=who, allow_redirects=False, timeout=20).status_code == 404
+        r = requests.get(base + "/data/secret/t/a.fits", headers=member, allow_redirects=False, timeout=20)
+        if setting == 'stream':
+            assert r.status_code == 200 and len(r.content) == 600_000 and 'Location' not in r.headers
+            assert r.headers['Cache-Control'] == 'no-store'
+            part = requests.get(base + "/data/secret/t/a.fits", headers=dict(member, Range='bytes=10-19'), allow_redirects=False, timeout=20)
+            assert part.status_code == 206 and part.content == bytes(range(10, 20))
+            head = requests.head(base + "/data/secret/t/a.fits", headers=member, allow_redirects=False, timeout=20)
+            assert head.status_code == 200 and head.headers['Content-Length'] == '600000'
+        else:
+            assert r.status_code == 302 and '/images/secret/t/a.fits?' in r.headers['Location']
+    finally:
+        proc.terminate(); proc.wait(timeout=10); s3.shutdown()
 
 def test_the_account_api_answers_only_a_signed_in_post(fork_server):
     """/account/api (TAP/account.py):  a POST with a sign-in of the service's pool, nothing else.  (A real sign-in is seen live.)"""

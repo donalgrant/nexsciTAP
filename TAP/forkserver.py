@@ -1077,6 +1077,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _is_listed(self, rel):
         """Is /data/<rel> on this service the access_url of an image of ivoa.obscore?"""
+        return self._listing(rel)[0]
+
+    def _listing(self, rel):
+        """
+        (listed, private):  is /data/<rel> the access_url of an image of ivoa.obscore that this
+        request may see, and is its table a private one (a label in the catalog's aiab.access)?
+        """
         from TAP import duckdbsupport
         from TAP.configparam import configParam
         info = configParam(self.conf).connectInfo
@@ -1084,16 +1091,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         addresses = [f'{scheme}://{host}/data/{rel}' for host in self.own_hosts for scheme in ('https', 'http')]
         if not addresses:
-            return False
+            return False, False
         conn = duckdbsupport.connect(info)
         try:
             cursor = conn.cursor()
             cursor.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa' AND view_name = 'obscore'")
             if not cursor.fetchone()[0]:
-                return False
+                return False, False
             marks = ', '.join('?' for _ in addresses)
             cursor.execute(f'SELECT count(*) FROM ivoa.obscore WHERE access_url IN ({marks})', addresses)
-            return bool(cursor.fetchone()[0])
+            if not cursor.fetchone()[0]:
+                return False, False
+            table = rel.split('/', 1)[0]
+            cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'aiab' AND table_name = 'access'")
+            if not cursor.fetchone()[0]:
+                return True, False
+            cursor.execute('SELECT count(*) FROM aiab.access WHERE table_name = ?', [table])
+            return True, bool(cursor.fetchone()[0])
         finally:
             conn.close()
 
@@ -1167,6 +1181,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         A file of a served table (TAP/datafiles.py):  answered with a redirect
         to a signed address in the bucket, after the limits have had their
         say and the file's size has been counted against the client's volume.
+        A file of a private collection is sent by this server itself, as the
+        portal's are (PRIVATE_FILES=stream, the default;  "redirect" goes back to
+        the bucket's address):  no address that anyone holding it could use
+        again leaves the service, and what is counted is what went out.
         """
         from TAP import datafiles
         started = time.time()
@@ -1177,7 +1195,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             table, key = datafiles.key_of(rel)
             # Only a file that a served image table names:  not an earlier ingest's, not one staged and
             # unpublished, not one a removed table left behind (all of which lie under the same folder).
-            size = datafiles.size_of(key) if datafiles.is_served(table, self.workdir) and self._is_listed(rel) else None
+            listed, private = self._listing(rel) if datafiles.is_served(table, self.workdir) else (False, False)
+            size = datafiles.size_of(key) if listed else None
         except ValueError:
             size = None
         except Exception as e:
@@ -1188,8 +1207,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body and self._over_volume(client):
             return
         byte_range, count = datafiles.asked(self.headers.get('Range'), size) if body else (None, 0)
-        if client in self.shared_clients:
-            return self._data_sent(rel, key, size, byte_range, count, client, started, body)
+        streamed = private and os.environ.get('PRIVATE_FILES', 'stream').strip().lower() != 'redirect'
+        if client in self.shared_clients or streamed:
+            return self._data_sent(rel, key, size, byte_range, count, client, started, body, private)
         try:
             where = datafiles.signed(key, 'GET' if body else 'HEAD', byte_range)
         except Exception as e:
@@ -1206,7 +1226,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._sent(client, max(count, _volume.SMALL))
             log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=count)
 
-    def _data_sent(self, rel, key, size, byte_range, count, client, started, body):
+    def _data_sent(self, rel, key, size, byte_range, count, client, started, body, private=False):
         """
         A file of the service's own, sent to the portal by this server, where anyone else is sent
         to the bucket:  Firefly carries its bearer header to the bucket's signed address after the
@@ -1215,7 +1235,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """
         from TAP import datafiles
         if body and not self._admit_download(client):
-            return self._refuse(f'Too many files being fetched through this portal at once (this service sends '
+            through = ' through this portal' if client in self.shared_clients else ''
+            return self._refuse(f'Too many files being fetched{through} at once (this service sends '
                                 f'{self._limit(client)} at a time).  Try again shortly.\n', 5)
         sent = 0
         try:
@@ -1251,7 +1272,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             if body:
                 self._sent(client, sent)
-                log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=sent, note={'via': 'server'})
+                log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=sent,
+                          note=dict({'via': 'server'}, **({'private': True} if private else {})))
             self._release()
 
     def _static(self, rel, body=True):

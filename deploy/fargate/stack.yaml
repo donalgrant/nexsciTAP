@@ -114,6 +114,16 @@ Parameters:
       tasks' addresses.  Given, the task may call it and may not write the
       store itself (security review of 12 December 2026, item 3).  Empty:  the
       task writes the store, as before.
+  PrivateFiles:
+    Type: String
+    Default: stream
+    AllowedValues: [stream, redirect]
+    Description: >-
+      How a file of a private image collection is handed out at /data/.
+      stream:  the TAP server sends it itself, so no signed bucket address
+      that its holder could use again leaves the service, and the client's
+      volume counts what went out.  redirect:  a signed address good for 15
+      seconds, as public files have (until 12 December 2026, for all files).
   KeeperUrl:
     Type: String
     Default: ''
@@ -1100,6 +1110,7 @@ Resources:
             - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
+            - {Name: PRIVATE_FILES, Value: !Ref PrivateFiles}
             - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
             - {Name: STORE_KEEPER, Value: !Ref StoreKeeper}
             - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
