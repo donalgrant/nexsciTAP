@@ -545,7 +545,9 @@ def main():
     for name, path, discovered in tables:
         if discovered or name in access:
             continue
-        label = path.rsplit('/', 1)[0] + '/' + ACCESS_FILE
+        # (A pattern, not the name itself:  on S3 a glob of a plain name answers the name whether or
+        # not the file is there, which on 12 December stopped every table being served.)
+        label = path.rsplit('/', 1)[0] + '/[_]' + ACCESS_FILE[1:]
         try:
             there = files_of(label)
         except Exception:
