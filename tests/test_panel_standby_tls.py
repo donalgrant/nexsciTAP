@@ -19,7 +19,7 @@ class Elb:
 
 def _with(panel, monkeypatch, resources):
     elb = Elb([v for k, v in resources.items() if k.endswith('ListenerRule')])
-    monkeypatch.setattr(panel, 'service_resources', lambda: resources)
+    monkeypatch.setattr(panel, 'service_resources', lambda max_age=3600: resources)
     monkeypatch.setattr(panel, 'aws', lambda name: elb)
     return elb
 
@@ -39,3 +39,20 @@ def test_without_https_there_is_one_rule_as_before(panel, monkeypatch):
     elb = _with(panel, monkeypatch, {'ListenerRule': 'r80', 'TargetGroup': 'tg'})
     panel.set_paused(True, '')
     assert list(elb.rules) == ['r80'] and elb.rules['r80'][0]['Type'] == 'fixed-response'
+
+
+def test_the_rules_are_read_from_the_stack_as_it_is_now(panel, monkeypatch):
+    # The list of the stack's resources is kept for an hour.  A standby soon after a stack update
+    # that added the HTTPS rule used the kept list and paused the plain rule alone (13 December 2026).
+    asked = []
+
+    def cached(name, max_age, make):
+        asked.append((name, max_age))
+        return {'ids': {'ListenerRule': 'r80', 'TlsListenerRule': 'r443', 'TargetGroup': 'tg'}}
+    monkeypatch.setattr(panel, 'cached', cached)
+    assert panel.rule_arns() == ['r80', 'r443']
+    assert asked and all(name == 'resources' and max_age <= 60 for name, max_age in asked)
+    # Anything else may go on using the kept list.
+    del asked[:]
+    panel.service_resources()
+    assert asked == [('resources', 3600)]

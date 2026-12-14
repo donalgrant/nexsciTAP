@@ -469,7 +469,7 @@ def metric(i, namespace, name, dims, stat, period):
         'Period': period, 'Stat': stat}}
 
 
-def service_resources():
+def service_resources(max_age=3600):
     def make():
         out = {}
         pages = aws('cloudformation').get_paginator('list_stack_resources').paginate(StackName=STACK)
@@ -477,7 +477,7 @@ def service_resources():
             for r in page['StackResourceSummaries']:
                 out[r['LogicalResourceId']] = r['PhysicalResourceId']
         return {'ids': out}
-    return cached('resources', 3600, make)['ids']
+    return cached('resources', max_age, make)['ids']
 
 
 def view_load(params):
@@ -1435,8 +1435,8 @@ def view_record(params):
     return {'entries': list(reversed(load_state('record', {}).get('entries', [])))[:300]}
 
 
-def rule_arn():
-    arn = service_resources().get('ListenerRule')
+def rule_arn(max_age=3600):
+    arn = service_resources(max_age).get('ListenerRule')
     if not arn:
         raise Refused("The service's load balancer rule could not be found.")
     return arn
@@ -1447,9 +1447,15 @@ def rule_arns():
     Every rule that passes CloudFront's requests on:  the plain-HTTP one, and the HTTPS
     one when the service's stack has it (OriginDomainName, OriginCertificateArn).
     Standby changes them together, whichever CloudFront is using.
+
+    The stack is asked what it has now, not the list kept for an hour:  a stack update that
+    adds the HTTPS rule, or takes it away, must be known to the next standby.  (Seen
+    13 December 2026:  a standby six minutes after HTTPS was switched on paused the plain rule
+    alone, so CloudFront, by then on the HTTPS one, got the load balancer's bare 503 and not
+    the paused page.  Redeploying the panel does not clear the kept list:  it is in the bucket.)
     """
-    tls = service_resources().get('TlsListenerRule')
-    return [rule_arn()] + ([tls] if tls else [])
+    tls = service_resources(60).get('TlsListenerRule')
+    return [rule_arn(60)] + ([tls] if tls else [])
 
 
 def is_paused():
