@@ -599,6 +599,17 @@ class Tap:
             self.__printJobList__()
 
         #
+        # ...and a GET makes no job at all.  A job is made with POST (UWS);
+        # made with GET, a page of any site could have a signed-in person's
+        # browser start one, since the door takes a GET for a request that
+        # changes nothing (found in review, 14 December 2026).
+        #
+        if ((self.tapcontext == 'async') and (self.getstatus == 0) and
+                (self.setstatus == 0) and (self.request_method in ('GET', 'HEAD'))):
+            self.msg = 'An async job is made with POST.'
+            self.__printError__('votable', self.msg, errcode='405')
+
+        #
         # sync or async without input workspace id: make workspace,
         # otherwise retrieve workspace from getstatus id
         #

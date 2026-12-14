@@ -368,6 +368,12 @@ def test_a_get_cannot_start_stop_or_change_a_job(private_service):
     assert requests.get(job + '/phase', headers=nobody, timeout=30).text.strip() == 'PENDING'
     assert 'secret' in requests.get(job, headers=nobody, timeout=30).text
     assert 'not COMPLETED' in requests.get(job + '/results/result', headers=nobody, timeout=30).text
+    # Nor does a GET make a job (found in review, 14 December 2026):  the job list is as it was after.
+    before = requests.get(base + '/TAP/async', headers=member, timeout=30).text
+    for verb in (requests.get, requests.head):
+        g = verb(base + '/TAP/async', params={'QUERY': 'SELECT obs_id FROM hops', 'LANG': 'ADQL'}, headers=member, allow_redirects=False, timeout=60)
+        assert g.status_code == 405, (g.status_code, g.text[:200])
+    assert requests.get(base + '/TAP/async', headers=member, timeout=30).text == before
     # A GET that only looks, with a parameter that changes nothing (pyvo sends WAIT), is answered as before.
     assert requests.get(job, params={'WAIT': '-1'}, headers=nobody, timeout=30).status_code == 200
     # The ordinary way still works, and makes the job the member's.

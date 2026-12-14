@@ -551,8 +551,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_error(405)
 
     def log_message(self, fmt, *args):
+        # Not a picture's signature:  whoever reads the log within its time would hold a
+        # working address of a private image (found in review, 14 December 2026).
+        line = re.sub(r'(?i)([?&]SIG=)[^&\s"]+', r'\1-', fmt % args)
         sys.stderr.write('%s - - [%s] %s\n' % (self.address_string(),
-                         self.log_date_time_string(), fmt % args))
+                         self.log_date_time_string(), line))
         sys.stderr.flush()
 
     def _dispatch(self):

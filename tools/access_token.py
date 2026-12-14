@@ -27,6 +27,7 @@ import secrets
 import sys
 import time
 
+MOST_KEYS = 50                  # keys in one write to the store (CloudFront's limit)
 PREFIX = 't-'                   # a token's key in the store;  the tasks' addresses are the other keys
 MOST_DAYS = 366
 USER = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+')
@@ -115,8 +116,11 @@ def revoke(kvs, arn, prefix=None, user=None):
         gone = [(k, v) for k, v in held(kvs, arn) if k.startswith(prefix)]
         if len(gone) > 1:
             raise ValueError('more than one token starts so;  give more of the hash')
-    if gone:
-        change(kvs, arn, deletes=[k for k, _ in gone])
+    # CloudFront takes at most 50 keys in one write.  A person with more records than that
+    # (expired ones count) could not be revoked at all (found in review, 14 December 2026).
+    keys = [k for k, _ in gone]
+    for i in range(0, len(keys), MOST_KEYS):
+        change(kvs, arn, deletes=keys[i:i + MOST_KEYS])
     return gone
 
 

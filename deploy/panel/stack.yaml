@@ -29,12 +29,15 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ''
+    # Long enough that its hash, which the door's function shows to whoever may read it,
+    # cannot be guessed at (found in review, 14 December 2026).  Make it with:  openssl rand -hex 24
+    AllowedPattern: '^(.{32,})?$'
     Description: >-
       The secret whose SHA-256 is the service stack's PanelSecretHash.  The functions send it to get
       through the service's access check.  Empty:  the canary and the table details wait.
   AdminCidr:
     Type: String
-    AllowedPattern: '^\d+\.\d+\.\d+\.\d+/\d+(,\d+\.\d+\.\d+\.\d+/\d+)*$'
+    AllowedPattern: '^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)(,((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d))*$'
     Description: >-
       The IPv4 ranges admitted to the panel, separated by commas, e.g.
       203.0.113.7/32 or 134.4.0.0/16,131.215.0.0/16.  This is the outer door;

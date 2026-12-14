@@ -71,7 +71,8 @@ def connect(connectInfo, debug=0):
 
             if stmt:
                 if debug:
-                    logging.debug('DuckDB init: ' + stmt)
+                    # Not the statement:  one may be a CREATE SECRET, with keys in it.
+                    logging.debug('DuckDB init: ' + ' '.join(stmt.split()[:2]).upper()[:40] + ' ...')
 
                 conn.execute(stmt)
 
@@ -135,12 +136,17 @@ def _private_paths(conn, groups, see_all):
      the directories this connection may open, or None for a catalog made without the wall).
     From the catalog's own aiab.folders, aiab.access and aiab.stubs.
     """
-    try:
-        rows = conn.execute('SELECT f.table_name, f.path, f.private, a.groups FROM aiab.folders f '
-                            'LEFT JOIN aiab.access a ON a.table_name = f.table_name').fetchall()
-        stubs = [r[0] for r in conn.execute('SELECT path FROM aiab.stubs').fetchall()]
-    except Exception:
-        return {}, None                             # a catalog of before the wall, or not a catalog of this service
+    # A catalog of before the wall, or not a catalog of this service, has none of the three
+    # tables.  One that has any of them has the wall, and then a table that is missing or
+    # cannot be read is an error of the connection:  to go on "as configured" would open the
+    # whole prefix, the private folders with it (found in review, 14 December 2026).
+    have = {r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables "
+                                       "WHERE table_schema = 'aiab'").fetchall()}
+    if not have & {'folders', 'access', 'stubs'}:
+        return {}, None
+    rows = conn.execute('SELECT f.table_name, f.path, f.private, a.groups FROM aiab.folders f '
+                        'LEFT JOIN aiab.access a ON a.table_name = f.table_name').fetchall()
+    stubs = [r[0] for r in conn.execute('SELECT path FROM aiab.stubs').fetchall()]
     paths, open_dirs = {}, list(stubs)
     for name, path, private, label in rows:
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name or ''):
@@ -173,10 +179,7 @@ def _allowed(conn, configured, environ=None):
     _, open_dirs = _private_paths(conn, groups, environ.get('TAP_SEE_ALL') == '1')
     if open_dirs is None:
         return configured
-    try:
-        every = [_folder_of(r[0]) for r in conn.execute('SELECT path FROM aiab.folders').fetchall()]
-    except Exception:
-        every = []
+    every = [_folder_of(r[0]) for r in conn.execute('SELECT path FROM aiab.folders').fetchall()]
     kept = [c for c in configured
             if not any(f.startswith(c if c.endswith('/') else c + '/') or c.startswith(f) or c.rstrip('/') == f.rstrip('/') for f in every)]
     return sorted(set(kept + open_dirs))
@@ -293,6 +296,7 @@ class Deadline:
 
         self.expired = False
         self.gone = False
+        self.started = time.time()
         _deadlines.append(self)
 
         # DuckDB interrupts one connection object at a time, and each
@@ -602,8 +606,21 @@ class Connection:
             self._duck.close()
         except Exception:
             pass
+        # The request's time is one budget.  The wait for the catalog came out of
+        # it, and the new connection gets what is left, not a whole new limit
+        # (found in review, 14 December 2026).
+        info, old = self._info, self._deadline
+        if old is not None:
+            if old.expired or old.gone:
+                return False
+            if old.seconds > 0:
+                left = old.seconds - (time.time() - old.started)
+                if left <= 0:
+                    old.expired = True
+                    return False
+                info = dict(info, query_timeout=left)
         try:
-            new = connect(self._info)
+            new = connect(info)
         except Exception as e:
             # Another connection of this process still holds the old one.  The
             # query fails as it would have;  the next request has the new catalog.

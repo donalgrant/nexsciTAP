@@ -3500,6 +3500,7 @@ def _kvs():
 
 
 SESSION_KEY = 's-'          # a browser's session (TAP/account.py), read by the door from a cookie
+HANDOFF_KEY = 'c-'          # a code on its way to becoming a session (TAP/account.py), good for a minute
 
 
 def tokens_held(prefixes=(TOKEN_KEY,)):
@@ -3521,6 +3522,16 @@ def tokens_held(prefixes=(TOKEN_KEY,)):
 def tokens_change(puts=(), deletes=()):
     """Write to the store, again if something else wrote first (the tasks write their addresses there)."""
     if not puts and not deletes:
+        return
+    puts, deletes = list(puts), list(deletes)
+    if len(puts) + len(deletes) > 50:
+        # CloudFront takes 50 keys in one write.  More than that failed whole, so a person
+        # with many records could not be removed or revoked (found in review, 14 December 2026).
+        # Deletions first:  what must go is gone even if a later part fails.
+        for i in range(0, len(deletes), 50):
+            tokens_change(deletes=deletes[i:i + 50])
+        for i in range(0, len(puts), 50):
+            tokens_change(puts=puts[i:i + 50])
         return
     for _ in range(5):
         etag = _kvs().describe_key_value_store(KvsARN=TOKEN_STORE)['ETag']
@@ -3711,12 +3722,18 @@ def _set_groups(username, email, groups):
         # Their sign-in on the account page still names the old groups for up to 8 hours, and a
         # token made with it would carry them for a year:  end it (security review of 12 December 2026).
         pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=username)
-    puts = []
-    for key, kept in tokens_held((TOKEN_KEY, SESSION_KEY)):
-        if kept.get('user') == email and sorted(kept.get('groups', [])) != groups:
+    puts, codes = [], []
+    for key, kept in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)):
+        if kept.get('user') != email:
+            continue
+        if key.startswith(HANDOFF_KEY):
+            # A code on its way to a session would become one with the groups it was made
+            # with:  it goes, and the person signs in again (found in review, 14 December 2026).
+            codes.append(key)
+        elif sorted(kept.get('groups', [])) != groups:
             kept['groups'] = groups
             puts.append((key, json.dumps(kept, separators=(',', ':'))))
-    tokens_change(puts=puts)
+    tokens_change(puts=puts, deletes=codes)
     return len(puts)
 
 
@@ -3798,11 +3815,11 @@ def people_control(body, who):
     if do == 'remove':
         if body.get('confirm') != email:
             raise Refused('To remove a person, confirm with their email address.')
-        mine = [k for k, v in tokens_held((TOKEN_KEY, SESSION_KEY)) if v.get('user') == email]
+        mine = [k for k, v in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)) if v.get('user') == email]
         tokens_change(deletes=mine)
         pool.admin_delete_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
         tokens = sum(k.startswith(TOKEN_KEY) for k in mine)
-        record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': len(mine) - tokens})
+        record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': sum(k.startswith(SESSION_KEY) for k in mine)})
         return {'removed': email, 'tokens': tokens}
     raise Refused('Not something the People tab does.')
 

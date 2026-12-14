@@ -168,24 +168,39 @@ def test_an_address_cognito_has_not_verified_names_nobody(verified):
     assert account.who(jwt(**GOOD), Cognito(verified=verified)) == (None, False)
 
 
-def test_a_person_holds_at_most_a_few_sessions_and_the_oldest_go(monkeypatch):
-    store = {}
-
-    class Tool:
-        @staticmethod
-        def change(kvs, arn, puts=(), deletes=()):
-            for k in deletes:
-                store.pop(k, None)
-            for k, v in puts:
-                store[k] = v
-    monkeypatch.setattr(account, 'tool', lambda: Tool)
-    monkeypatch.setattr(account, 'sessions', lambda kvs, arn: [(k, json.loads(v)) for k, v in store.items()])
+def test_a_person_holds_at_most_a_few_sessions_and_the_oldest_go():
+    store = Store()
     for i in range(12):
-        account.start_session(None, 'arn', 'a@b.edu', now=1000 + i)
-    account.start_session(None, 'arn', 'other@b.edu', now=2000)
-    mine = [json.loads(v) for v in store.values() if json.loads(v)['user'] == 'a@b.edu']
+        account.start_session(store, 'arn', 'a@b.edu', now=1000 + i)
+    account.start_session(store, 'arn', 'other@b.edu', now=2000)
+    mine = [json.loads(v) for v in store.items.values() if json.loads(v)['user'] == 'a@b.edu']
     assert len(mine) == account.SESSIONS_HELD and min(v['made'] for v in mine) == 1000 + 12 - account.SESSIONS_HELD
-    assert sum(json.loads(v)['user'] == 'other@b.edu' for v in store.values()) == 1
+    assert sum(json.loads(v)['user'] == 'other@b.edu' for v in store.items.values()) == 1
+
+
+def test_sign_ins_arriving_together_still_leave_a_few_sessions():
+    """
+    The cap is counted and the session written as one step.  Counted first and written after,
+    sign-ins that arrived together each saw room and all went in (found in review, 14 December 2026).
+    Here another sign-in of the same person lands between each count and its write.
+    """
+    store = Store()
+    for i in range(account.SESSIONS_HELD - 1):
+        account.start_session(store, 'arn', 'a@b.edu', now=1000 + i)
+    plain, butted = store.update_keys, {'n': 0}
+
+    def update(KvsARN, IfMatch, Puts, Deletes):
+        if butted['n'] < 3:                          # someone else's write gets in first, three times over
+            butted['n'] += 1
+            store.update_keys = plain
+            account.start_session(store, 'arn', 'a@b.edu', now=2000 + butted['n'])
+            store.update_keys = update
+            raise type('ConflictException', (Exception,), {})('changed')
+        return plain(KvsARN=KvsARN, IfMatch=IfMatch, Puts=Puts, Deletes=Deletes)
+    store.update_keys = update
+    account.start_session(store, 'arn', 'a@b.edu', now=3000)
+    mine = [json.loads(v) for v in store.items.values() if json.loads(v)['user'] == 'a@b.edu']
+    assert butted['n'] == 3 and len(mine) == account.SESSIONS_HELD and max(v['made'] for v in mine) == 3000
 
 
 class Keyed(Store):

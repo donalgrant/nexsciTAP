@@ -53,8 +53,14 @@
   async function signOut() {
     // The browser's session at the door ends too (its cookie goes, and its key in the store).
     const id = sessionStorage.getItem('sessionId');
-    if (id && token()) await ask({action: 'endsession', id}).catch(() => {});
-    if (apart()) await toService({end: '1'}).catch(() => {});
+    // If neither could be done the browser is still signed in to the service, until the
+    // session's eight hours are up:  say so, and let the person try again, before the
+    // sign-in here is ended and with it the means to end the session.
+    let ended = !(id && token()), cleared = !apart();
+    if (!ended) ended = await ask({action: 'endsession', id}).then(() => true, () => false);
+    if (!cleared) cleared = await toService({end: '1'}).then(() => true, () => false);
+    if (!ended && !cleared && !confirm('The service could not be told to end this browser\'s session, so it stays signed in ' +
+        'to the service for up to eight hours.  Choose Cancel to stay here and try again, or OK to sign out of this page anyway.')) return;
     held = ''; sessionStorage.removeItem('sessionId'); sessionStorage.removeItem('sessionUntil');
     location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: returnTo}));
   }

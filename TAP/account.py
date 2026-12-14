@@ -157,9 +157,22 @@ def start_session(kvs, arn, user, groups=(), now=None):
     token (for the cookie only) and the start of its hash (to end it by).
     """
     now = int(now or time.time())
-    token, key, kept, stale = _new_session(kvs, arn, user, groups, now)
-    tool().change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale)
-    return token, key[len(SESSION_KEY):len(SESSION_KEY) + SHOWN], kept['until']
+    # The person's sessions are read and the new one written as one step:  the write is made
+    # only if nothing else wrote since the read, and both are done again otherwise.  Without
+    # that, sign-ins arriving together each saw room under the cap (found in review, 14 December 2026).
+    for _ in range(8):
+        etag = kvs.describe_key_value_store(KvsARN=arn)['ETag']
+        token, key, kept, stale = _new_session(kvs, arn, user, groups, now)
+        try:
+            kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': key, 'Value': json.dumps(kept, separators=(',', ':'))}],
+                            Deletes=[{'Key': k} for k in stale])
+        except Exception as e:
+            if 'Conflict' not in type(e).__name__ and 'Conflict' not in str(e):
+                raise
+            time.sleep(0.3)
+            continue
+        return token, key[len(SESSION_KEY):len(SESSION_KEY) + SHOWN], kept['until']
+    raise RuntimeError('the store kept changing under eight tries')
 
 
 # The account page's own host name (security review of 12 December 2026, item 2).  The page

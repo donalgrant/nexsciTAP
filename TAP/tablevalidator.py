@@ -49,6 +49,11 @@ class TableValidator:
         self.allowed_tables = set()
         self.allowed_bare = set()
         self.allowed_schemas = set()
+        # Names listed with no schema, and the schema such a name may be
+        # written with:  the engine's default, where it has one name.
+        self.listed_bare = set()
+        self.exact = (connectInfo or {}).get('dbms') == 'duckdb'
+        self.default_schemas = {'main'} if self.exact else set()
 
         self._load_allowed_tables()
 
@@ -72,6 +77,7 @@ class TableValidator:
                 self.allowed_schemas.add(schema)
             else:
                 self.allowed_bare.add(full_name)
+                self.listed_bare.add(full_name)
 
         if self.debug:
             logging.debug('')
@@ -95,11 +101,23 @@ class TableValidator:
             if '.' in tname_lower:
                 schema, bare = tname_lower.split('.', 1)
 
-                # Schema-qualified query table: only match if the schema
-                # is one we know about AND the bare name is allowed.
-                # This prevents "information_schema.tables" from matching
-                # just because "tables" is a bare name in TAP_SCHEMA.
-                if schema in self.allowed_schemas and \
+                # With DuckDB, a schema-qualified table must be listed
+                # under that very name.  A known schema joined to a known
+                # name is another object:  with "stars" and
+                # "TAP_SCHEMA.tables" listed, "TAP_SCHEMA.stars" used to
+                # pass (found in review, 14 December 2026).  The one alias
+                # is a name listed with no schema, written with the
+                # engine's default schema.
+                if self.exact:
+                    if schema in self.default_schemas and bare in self.listed_bare:
+                        continue
+
+                # With the other databases, as upstream has it (its tests
+                # hold it so):  the schema is one we know about AND the
+                # bare name is allowed.  This prevents
+                # "information_schema.tables" from matching just because
+                # "tables" is a bare name in TAP_SCHEMA.
+                elif schema in self.allowed_schemas and \
                         bare in self.allowed_bare:
                     continue
             else:

@@ -13,11 +13,15 @@ Parameters:
     Description: Two public subnets in different zones.
   AllowedCidr1:
     Type: String
-    AllowedPattern: '^\d+\.\d+\.\d+\.\d+/\d+$'
+    # Octets to 255 and a prefix to 32:  the door's arithmetic reads "/33" as "/1",
+    # half of all addresses (found in review, 14 December 2026).
+    AllowedPattern: '^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)$'
     Description: First IPv4 address range allowed to reach the service.
   AllowedCidr2:
     Type: String
-    AllowedPattern: '^\d+\.\d+\.\d+\.\d+/\d+$'
+    # Octets to 255 and a prefix to 32:  the door's arithmetic reads "/33" as "/1",
+    # half of all addresses (found in review, 14 December 2026).
+    AllowedPattern: '^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)$'
     Description: Second IPv4 address range allowed to reach the service.
   OutsideAccess:
     Type: String
@@ -390,6 +394,21 @@ Parameters:
     Type: String
     Default: ipac/firefly:2026.4.0
     Description: Public Firefly image the build copies into ECR.
+
+Rules:
+  # Outside access rests on two things this stack can check (found in review,
+  # 14 December 2026):  HTTPS on the hop from CloudFront to the load balancer,
+  # which carries who a request is for;  and the store keeper, without which the
+  # task itself may write the store the door believes.
+  OutsideAccessHasItsConditions:
+    RuleCondition: !Equals [!Ref OutsideAccess, 'on']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref OriginDomainName, '']]
+        AssertDescription: OutsideAccess=on needs OriginDomainName (HTTPS between CloudFront and the load balancer).
+      - Assert: !Not [!Equals [!Ref OriginCertificateArn, '']]
+        AssertDescription: OutsideAccess=on needs OriginCertificateArn (HTTPS between CloudFront and the load balancer).
+      - Assert: !Not [!Equals [!Ref StoreKeeper, '']]
+        AssertDescription: OutsideAccess=on needs StoreKeeper, so that the task cannot write the door's store.
 
 Conditions:
   HavePreviousSecret: !Not [!Equals [!Ref OriginSecretPrevious, '']]
@@ -794,8 +813,9 @@ Resources:
                 var text = await cf.kvs().get(prefix + hash);     // (CloudFront allows no await inside a call's arguments)
                 var held = JSON.parse(text);
                 if (held.until > Date.now() / 1000 && /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(held.user)) {
+                    var g = (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '');
                     request.headers['x-user'] = { value: held.user };
-                    request.headers['x-groups'] = { value: (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '') };
+                    request.headers['x-groups'] = { value: g };
                     return true;
                 }
             } catch (e) { }
@@ -888,6 +908,8 @@ Resources:
             delete event.request.headers['x-viewer-ip'];
             if (panel !== '' && sent && crypto.createHash('sha256').update(sent.value).digest('hex') === panel) {
                 event.request.headers['x-viewer-ip'] = { value: 'panel' };
+                delete event.request.headers.authorization;
+                event.request.cookies = {};
                 return event.request;
             }
             var ip = toInt(event.viewer.ip);

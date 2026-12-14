@@ -307,6 +307,9 @@ server {
 
     # Pictures of images (TAP/preview.py), made by the TAP server and kept in its work area.
     location /preview/ {
+        # Not in the request log:  a picture's address may carry a signature that is
+        # good for a quarter of an hour.  The TAP server's own record has the request.
+        access_log off;
         limit_except GET POST { deny all; }
         client_max_body_size 64k;
         proxy_pass http://127.0.0.1:8081;
