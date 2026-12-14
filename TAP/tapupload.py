@@ -267,7 +267,9 @@ def fetch_public_url(url, max_bytes=MAX_UPLOAD_BYTES, hosts=None):
         sock = socket.create_connection((address, port), timeout=URL_TIMEOUT)
 
         if scheme == 'https':
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2      # Python's default since 3.10, said outright
+            sock = context.wrap_socket(sock, server_hostname=host)
             conn = http.client.HTTPSConnection(host, port, timeout=URL_TIMEOUT)
         else:
             conn = http.client.HTTPConnection(host, port, timeout=URL_TIMEOUT)

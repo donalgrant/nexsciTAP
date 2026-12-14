@@ -51,7 +51,8 @@ def client():
 
 def key_of(rel):
     """(table, key under the files' prefix) for the path after /data/, or ValueError."""
-    if not _PATH.fullmatch(rel) or '..' in rel or len(rel) > 900:
+    # (The length first, so the pattern never runs on a long string.)
+    if len(rel) > 900 or '..' in rel or not _PATH.fullmatch(rel):
         raise ValueError('not a path of a file')
     table = rel.split('/', 1)[0]
     if not _TABLE.fullmatch(table):

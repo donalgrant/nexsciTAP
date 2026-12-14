@@ -249,7 +249,9 @@ class _Remote:
         wait = min(TIMEOUT, self._left())
         sock = socket.create_connection((address, port), timeout=wait)
         if scheme == 'https':
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2      # Python's default since 3.10, said outright
+            sock = context.wrap_socket(sock, server_hostname=host)
             conn = http.client.HTTPSConnection(host, port, timeout=wait)
         else:
             conn = http.client.HTTPConnection(host, port, timeout=wait)
