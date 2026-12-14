@@ -17,4 +17,14 @@ RUN cd /build && mkdir war classes \
  && jar uf firefly.war -C add WEB-INF/lib/aiab-adapter.jar
 
 FROM firefly
+# The release's image is as old as the release.  Each build takes Ubuntu's
+# current fixes for its packages (OpenSSL, Kerberos, expat, SQLite, Perl),
+# as the other two images take theirs:  on 13 December 2026 ECR's scan of
+# this image listed 113 high-graded findings, every one in such a package.
+# Firefly, Tomcat and Java are not packages and stay as released.
+USER root
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade \
+ && rm -rf /var/lib/apt/lists/*
+USER tomcat
 COPY --from=adapter /build/firefly.war /usr/local/tomcat/webapps-ref/firefly.war
