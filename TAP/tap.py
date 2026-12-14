@@ -713,6 +713,18 @@ class Tap:
                 self.__printError__('votable', 'Job not found: ' + self.id,
                                     errcode='404')
 
+            # A job is started, stopped or changed with POST, PUT or DELETE, and never with a GET.
+            # A GET can be had from a signed-in person's browser by a link, and neither the door's
+            # check of where a request came from nor claim() below acts on one:  so a job made by
+            # nobody on a private table, started by a member's GET of .../phase?PHASE=RUN, ran with
+            # the member's groups and stayed anyone's who held its id (found 13 December 2026, by
+            # two readers checking the tutorial against this code;  that day's review had closed
+            # the same hole for a POST only).  Asking after a job with a GET is untouched.
+            if (self.request_method not in ('POST', 'PUT', 'DELETE')
+                    and (self.param['phase'] or self.querykey or self.action)):
+                self.__printError__('votable', 'A job is started, stopped or changed with POST, not with GET.',
+                                    errcode='405')
+
             if self.request_method in ('POST', 'PUT', 'DELETE'):
                 jobworker.claim(self.userWorkdir, jobworker.holder(os.environ.get('TAP_CLIENT'), os.environ.get('TAP_USER')))
 

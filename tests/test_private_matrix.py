@@ -320,6 +320,43 @@ def test_a_job_made_by_nobody_and_run_by_a_member_becomes_the_members(private_se
         assert requests.get(job + path, headers=nobody, timeout=30).status_code == 404, path
 
 
+def test_a_get_cannot_start_stop_or_change_a_job(private_service):
+    """
+    A job is changed with POST, PUT or DELETE, never with a GET.  A GET can be had from a signed-in person's browser
+    by a link, and neither the door's check of where a request came from nor claim() acts on one.  So a job made by
+    nobody on a private table, started by a member's GET of .../phase?PHASE=RUN, ran with the member's groups and
+    stayed anyone's who held its id (found 13 December 2026, by two readers checking the tutorial against the code).
+    """
+    base, _ = private_service
+    nobody, member = ASKERS['nobody'][0], ASKERS['member'][0]
+    r = requests.post(base + '/TAP/async', data={'QUERY': 'SELECT obs_id FROM secret', 'FORMAT': 'csv', 'LANG': 'ADQL'},
+                      headers=nobody, allow_redirects=False, timeout=60)
+    assert r.status_code == 303, r.text
+    job = r.headers['Location']
+    for path, params in (('/phase', {'PHASE': 'RUN'}), ('', {'PHASE': 'RUN'}), ('/phase', {'PHASE': 'ABORT'}),
+                         ('', {'ACTION': 'DELETE'}), ('', {'QUERY': 'SELECT 1 AS one'}), ('/phase', {'PHASE': 'nonsense'})):
+        g = requests.get(job + path, params=params, headers=member, allow_redirects=False, timeout=60)
+        assert g.status_code == 405, (path, params, g.status_code, g.text[:200])
+    assert requests.head(job + '/phase', params={'PHASE': 'RUN'}, headers=member, allow_redirects=False, timeout=60).status_code == 405
+    time.sleep(1)
+    # Nothing happened to it:  it is still pending, still asks what it asked, was never run, and is still nobody's.
+    assert requests.get(job + '/phase', headers=nobody, timeout=30).text.strip() == 'PENDING'
+    assert 'secret' in requests.get(job, headers=nobody, timeout=30).text
+    assert 'not COMPLETED' in requests.get(job + '/results/result', headers=nobody, timeout=30).text
+    # A GET that only looks, with a parameter that changes nothing (pyvo sends WAIT), is answered as before.
+    assert requests.get(job, params={'WAIT': '-1'}, headers=nobody, timeout=30).status_code == 200
+    # The ordinary way still works, and makes the job the member's.
+    assert requests.post(job + '/phase', data={'PHASE': 'RUN'}, headers=member, allow_redirects=False, timeout=60).status_code == 303
+    for _ in range(100):
+        phase = requests.get(job + '/phase', headers=member, timeout=30).text.strip()
+        if phase in ('COMPLETED', 'ERROR', 'ABORTED'):
+            break
+        time.sleep(0.2)
+    assert phase == 'COMPLETED'
+    for path in ('', '/phase', '/results/result', '/error'):
+        assert requests.get(job + path, headers=nobody, timeout=30).status_code == 404, path
+
+
 def test_a_group_is_named_whole_or_not_at_all():
     from TAP import forkserver
     assert forkserver._groups('g, other ,hops_team') == ['g', 'other', 'hops_team']
