@@ -456,7 +456,43 @@ _PART_RE = re.compile(r'"(?:[^"]|"")*"|[^."]+')
 # table function first of all:  read_parquet of a private table's files, duckdb_views(), query()
 # and the like.  And the functions a query has no use for that tell it about the connection.
 _TABLE_KINDS = {'BASE_TABLE', 'JOIN', 'SUBQUERY', 'EMPTY', 'EXPRESSION_LIST'}
-_NO_FUNCTIONS = {'getvariable', 'getenv', 'current_setting', 'query', 'query_table'}
+_NO_FUNCTIONS = {'getvariable', 'getenv', 'current_setting', 'query', 'query_table', 'pg_sleep', 'sleep_ms'}
+_NO_MACROS = None               # the engine's own macros no query may call (_no_macros), found once in each process
+
+
+def _no_macros(duck):
+    """
+    The engine's built-in macros that read something of the engine's own.
+
+    A macro is a function to the parse tree and a piece of SQL to the
+    engine:  pg_get_viewdef(n) is `(SELECT sql FROM duckdb_views() WHERE
+    view_oid = n)`, which the tree shows as one scalar function and nothing
+    standing where a table does.  With it anyone could read a private
+    table's view, and so its name, its groups and its stand-in's path
+    (found on 14 December 2026 by a reviewer that was not Claude, on the
+    fork's pull request 4;  no table was private).  So the engine is asked
+    for its macros, and one is refused if its own text reads from anything,
+    calls a function of _NO_FUNCTIONS, or calls a macro that is refused.
+    The engine's list is the authority, not a list of names kept here:  a
+    new release's macros are judged the same way.  If the list cannot be
+    had, no query is read at all.  (A table macro needs no entry:  it
+    stands where a table does, and is refused there.  One would also take
+    the aggregate histogram() with it, which shares a table macro's name.)
+    """
+    rows = duck.execute("SELECT DISTINCT lower(function_name), lower(coalesce(macro_definition, '')) "
+                        "FROM duckdb_functions() WHERE function_type = 'macro'").fetchall()
+    if not rows:
+        raise NotAllowed('The query could not be checked.')
+
+    def calls(text, names):
+        return any(re.search(r'(?<![\w.])' + re.escape(name) + r'\s*\(', text) for name in names)
+
+    refused = {name for name, text in rows if re.search(r'\b(?:select|from)\b', text) or calls(text, _NO_FUNCTIONS)}
+    while True:
+        more = {name for name, text in rows if name not in refused and calls(text, refused)}
+        if not more:
+            return refused
+        refused |= more
 
 
 class NotAllowed(Exception):
@@ -472,8 +508,10 @@ def _read_tree(node, found):
                 raise NotAllowed(f'A query here reads tables by their names only:  {what} may not stand where a table does.')
             if kind == 'BASE_TABLE':
                 found.append('.'.join(part for part in (node.get('catalog_name'), node.get('schema_name'), node.get('table_name')) if part))
-        if node.get('class') == 'FUNCTION' and str(node.get('function_name', '')).lower() in _NO_FUNCTIONS:
-            raise NotAllowed(f"The function {node.get('function_name')} is not available in queries here.")
+        if node.get('class') == 'FUNCTION':
+            name = str(node.get('function_name', '')).lower()
+            if name in _NO_FUNCTIONS or name in (_NO_MACROS or ()):
+                raise NotAllowed(f"The function {node.get('function_name')} is not available in queries here.")
         for value in node.values():
             _read_tree(value, found)
     elif isinstance(node, list):
@@ -505,13 +543,15 @@ def query_tables(conn, sql):
     connection, and so read a private table whole for anyone (review of
     13 December 2026, the critical finding).  The tree is the same for both.
     """
-    global _BARE
+    global _BARE, _NO_MACROS
     if _BARE is None:
         import duckdb
         _BARE = duckdb.connect(':memory:')
         _BARE.execute('SET enable_external_access = false')
         _BARE.execute('SET lock_configuration = true')
     duck = _BARE
+    if _NO_MACROS is None:
+        _NO_MACROS = _no_macros(duck)
     import json
     tree = json.loads(duck.execute('SELECT json_serialize_sql(?)', [sql]).fetchone()[0])
     if tree.get('error') or len(tree.get('statements') or []) != 1:

@@ -271,7 +271,32 @@ HOSTILE = (
     "SELECT current_setting('allowed_directories') FROM hops",
     "SELECT * FROM '{files}/secret/p.parquet'",
     "SELECT * FROM aiab.access",
+    # Found on 14 December 2026 by a reviewer that was not Claude (Copilot, on the fork's pull request 4):
+    # built-in macros that are scalar functions to the parse tree and read the engine's own lists inside.
+    # pg_get_viewdef gave anyone a private table's view:  its name, its groups, its stand-in's path.
+    "SELECT max(pg_get_viewdef(n)) FROM (SELECT CAST(s_fov * 0 AS INTEGER) + 20799 AS n FROM hops) AS x",
+    "SELECT TOP 1 pg_get_constraintdef(1) FROM hops",
+    "SELECT TOP 1 format_type(1, 1) FROM hops",
+    "SELECT TOP 1 get_block_size('memory') FROM hops",
+    "SELECT TOP 1 pg_sleep(1) FROM hops",
 )
+
+
+def test_no_private_view_is_read_by_its_number(private_service):
+    """Every view's number tried, as nobody:  not one definition comes back (the hole of 14 December 2026)."""
+    import duckdb
+    base, workdir = private_service
+    catalog = duckdb.connect(str(workdir.parent / 'catalog' / 'catalog.duckdb'), read_only=True)
+    try:
+        numbers = [row[0] for row in catalog.execute('SELECT view_oid FROM duckdb_views() WHERE NOT internal').fetchall()]
+    finally:
+        catalog.close()
+    assert len(numbers) >= 3
+    nobody = ASKERS['nobody'][0]
+    for n in numbers:
+        r = requests.get(base + '/TAP/sync', params={'QUERY': f'SELECT TOP 1 pg_get_viewdef({n}) AS d FROM hops', 'FORMAT': 'csv', 'LANG': 'ADQL'},
+                         headers=nobody, timeout=60)
+        assert r.status_code != 200 and 'CREATE VIEW' not in r.text and 'secret' not in r.text.lower(), (n, r.text[:200])
 
 
 @pytest.mark.parametrize('query', HOSTILE)
