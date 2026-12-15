@@ -2193,3 +2193,697 @@ def start_ingest(body, who):
                       who, 'ingest')
 
 
+def view_columns(params):
+    """A served table's columns as the service lists them, for the metadata editor."""
+    table = folder_name(params.get('table'))
+    cols, _ = tap(f"SELECT column_name, datatype, unit, ucd, description FROM TAP_SCHEMA.columns WHERE table_name = '{table}'")
+    about, _ = tap(f"SELECT description FROM TAP_SCHEMA.tables WHERE table_name = '{table}'")
+    return {'table': table, 'description': (about[0]['description'] if about else ''),
+            # Not the index column, nor the columns the service adds for itself.
+            'columns': [c for c in cols if c['column_name'] != 'hpx29'
+                        and 'computed by the service' not in (c.get('description') or '')]}
+
+
+COLUMN = re.compile(r'[a-z_][a-z0-9_]{0,62}')
+KEPT_NAMES = ('ra', 'dec', 'hpx29')
+
+
+# The words ADQL 2.1 keeps for itself, which a column name must not be.  The same list as ADQL_RESERVED in
+# tools/make_parquet_catalog.py (a test holds the two together);  the function cannot import that file.
+ADQL_RESERVED = frozenset("""
+    abs absolute acos action add all allocate alter and any are area as asc asin assertion at atan atan2
+    authorization avg begin between bigint bit bit_length both box by cascade cascaded case cast catalog ceiling
+    centroid char char_length character character_length check circle close coalesce collate collation column commit
+    connect connection constraint constraints contains continue convert coord1 coord2 coordsys corresponding cos cot
+    count create cross current current_date current_time current_timestamp current_user cursor date day deallocate
+    decimal declare default deferrable deferred degrees delete desc describe descriptor diagnostics disconnect
+    distance distinct domain double drop else end escape except exception exec execute exists exp external extract
+    false fetch first float floor for foreign found from full get global go goto grant group having hour identity
+    ilike immediate in in_unit indicator initially inner input insensitive insert int integer intersect intersects
+    interval into is isolation join key language last leading left level like local log log10 lower match max min
+    minute mod module month names national natural nchar next no not null nullif numeric octet_length of offset on
+    only open option or order outer output overlaps pad partial pi point polygon position power precision prepare
+    preserve primary prior privileges procedure public radians rand read real references region relative restrict
+    revoke right rollback round rows schema scroll second section select session session_user set sin size smallint
+    some space sql sqlcode sqlerror sqlstate sqrt substring sum system_user table tan temporary then time timestamp
+    timezone_hour timezone_minute to top trailing transaction translate translation trim true truncate union unique
+    unknown update upper usage user using value values varchar varying view when whenever where with work write year
+    zone
+""".split())
+
+
+def plain_name(name):
+    """Whether a column name can be written in ADQL without double quotes."""
+    return bool(re.fullmatch(r'[a-z][a-z0-9_]{0,62}', name)) and name not in ADQL_RESERVED
+
+
+def rewrite_settings(body):
+    """
+    What a rewrite of a served table changes besides its metadata: columns
+    renamed, and the size of the row groups.  Returns the settings for the
+    conversion task, {} when neither was asked for.
+    """
+    out = {}
+    pairs, seen_old, seen_new = [], set(), set()
+    for r in (body.get('rename') or [])[:200]:
+        old, new = str(r.get('from') or '').strip(), str(r.get('to') or '').strip()
+        if old == new:
+            continue
+        # The old name is whatever the files hold; it travels as OLD=NEW,OLD=NEW.
+        if not old or len(old) > 128 or re.search(r'[,=\x00-\x1f\x7f]', old):
+            raise Refused(f'The column {old!r} cannot be renamed from here.')
+        if old in KEPT_NAMES or old.startswith('aiab_'):
+            raise Refused(f'{old} is a column the searches depend on and keeps its name.')
+        if not COLUMN.fullmatch(new) or new in KEPT_NAMES or new.startswith('aiab_'):
+            raise Refused(f'{new!r} cannot be a column name:  lower-case letters, digits and "_", '
+                          'not starting with a digit, and not a name the service uses.')
+        if not plain_name(new):
+            raise Refused(f'{new!r} would need double quotes in a query:  a column name starts with a letter '
+                          'and is not a word ADQL keeps for itself (size, date, user and the like).')
+        if old in seen_old or new in seen_new:
+            raise Refused(f'{old} or {new} is named twice in the renames.')
+        seen_old.add(old)
+        seen_new.add(new)
+        pairs.append(f'{old}={new}')
+    if pairs:
+        out['RENAME'] = ','.join(pairs)
+    group = body.get('rowGroup')
+    if group not in (None, '', False):
+        group = str(group).strip().lower()
+        if group != 'auto' and not (group.isdigit() and 1000 <= int(group) <= 1000000):
+            raise Refused('Rows to a row group is "auto" or a number from 1,000 to 1,000,000.')
+        out['ROW_GROUP'] = group
+    return out
+
+
+def start_describe(body, who):
+    """
+    Rewrite a served catalog's files into staging: new units and descriptions,
+    columns renamed, row groups of another size, or any of these together.
+    """
+    folder = folder_name(body.get('folder'))
+    if not keys_under(f'{CATALOG_PREFIX}/{folder}/')[:1]:
+        raise Refused(f'There is no served folder named {folder}.')
+    more = rewrite_settings(body)
+    rows = body.get('columns') or []
+    if not rows and not more:
+        raise Refused('No columns were sent.')
+    if not rows:
+        # Nothing said about the columns: they keep what the files say of them.
+        return run_ingest(folder, {'MODE': 'describe', 'SRC_BUCKET': CATALOG_BUCKET,
+                                   'SRC_PREFIX': f'{CATALOG_PREFIX}/{folder}/', **more}, who, 'describe')
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(['column_name', 'unit', 'ucd', 'description'])
+    for c in rows[:5000]:
+        w.writerow([str(c.get('column_name', ''))[:128], str(c.get('unit') or '')[:64],
+                    str(c.get('ucd') or '')[:128], str(c.get('description') or '')[:1000]])
+    import secrets
+    key = f"upload/{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{secrets.token_hex(5)}/schema.csv"
+    aws('s3').put_object(Bucket=STATE_BUCKET, Key=key, Body=out.getvalue().encode(), ContentType='text/csv')
+    return run_ingest(folder, {'MODE': 'describe', 'SRC_BUCKET': CATALOG_BUCKET,
+                               'SRC_PREFIX': f'{CATALOG_PREFIX}/{folder}/', 'SCHEMA_BUCKET': STATE_BUCKET,
+                               'SCHEMA_KEY': key, 'DESCRIPTION': str(body.get('description') or '')[:500], **more},
+                      who, 'describe')
+
+
+def view_ingestlog(params):
+    task = re.sub(r'[^0-9a-f]', '', params.get('task', ''))[:40]
+    if not task:
+        return {'lines': []}
+    events = aws('logs').filter_log_events(logGroupName=INGEST_LOGS, logStreamNames=[f'ingest/ingest/{task}'],
+                                          limit=400).get('events', [])
+    return {'lines': [{'at': e['timestamp'] / 1000, 'message': e['message'][:1000]} for e in events][-300:]}
+
+
+# Moving a table between areas can take minutes for a large one, longer than
+# a page waits.  A control starts the move as a second run of this function
+# and returns; the page watches "moves" in the datasets view.
+
+MOVE_LIMIT = 900        # the function's own time limit: no move runs longer
+
+
+def moves():
+    """
+    The last day's moves.  The list is one object that every move reads and
+    writes, so the note of one's ending can be lost when another starts at
+    that moment (seen on 20 November 2026, with six publishes in 40 s).  A
+    move still marked as running after the function's time limit is not
+    running; say that its ending is not known, and do not call it in progress.
+    """
+    out = []
+    for m in load_state('moves', {}).get('list', []):
+        if time.time() - m.get('started', 0) >= 86400:
+            continue
+        if m.get('status') == 'RUNNING' and time.time() - m.get('started', 0) > MOVE_LIMIT:
+            m = dict(m, status='UNKNOWN', error='The record of how this ended was lost.  The checks of the table say what is served.')
+        out.append(m)
+    return out[-10:]
+
+
+def start_move(action, folder, who, **more):
+    folder = folder_name(folder)
+    held = load_state('moves', {}).get('list', [])
+    if any(m['folder'] == folder and m['status'] == 'RUNNING' and time.time() - m['started'] < MOVE_LIMIT for m in held):
+        raise Refused(f'{folder} is already being moved.  Wait for that to finish.')
+
+    here = f'{CATALOG_PREFIX}/{folder}/'
+    if action == 'publish':
+        report = next((r for r in staged() if r['folder'] == folder), None)
+        if not report or not report.get('ok'):
+            raise Refused(f'There is no staged table named {folder} that passed its conversion.')
+    elif action in ('hide', 'remove'):
+        if not keys_under(here)[:1]:
+            raise Refused(f'There is no served folder named {folder}.')
+        if action == 'remove' and more.get('confirm') != folder:
+            raise Refused('To remove a table, type its folder name exactly.')
+    elif action == 'unhide':
+        if not keys_under(f'hidden/{folder}/')[:1]:
+            raise Refused(f'There is no hidden table named {folder}.')
+        if keys_under(here)[:1]:
+            raise Refused(f'A table named {folder} is being served.  Remove or hide that one first.')
+    elif action == 'restore':
+        version = str(more.get('version') or '')
+        if not re.fullmatch(r'[0-9TZ]+(-[a-z]+)?', version) or not keys_under(f'versions/{folder}/{version}/')[:1]:
+            raise Refused('There is no such earlier version.')
+    elif action == 'discard':
+        pass
+    else:
+        raise Refused(f'No control named {action!r}.')
+
+    move = {'id': f'{int(time.time() * 1000)}', 'action': action, 'folder': folder, 'who': who,
+            'started': time.time(), 'status': 'RUNNING', **{k: v for k, v in more.items() if k == 'version'}}
+    if action == 'publish' and more.get('access') is not None:
+        move['access'] = label_asked(more['access'])     # [] or [groups]:  [] is public
+        move['until'] = until_asked(more.get('until'))   # and, private, until when (None:  no end)
+        if move['access'] is None and move['until']:
+            raise Refused('A date needs groups:  it is when the table stops being private to them.')
+    if action == 'publish':
+        move['expect'] = {'rows': report.get('rows'), 'cone': report.get('checkCone')}
+        if check_file_of(with_images(folder, report)):
+            move['expect']['file'] = check_file_of(report)
+        move['compare'] = report.get('compare')
+
+    def add(d):
+        held = d.get('list', [])
+        # Looked at again here, in the same step as the write: two starts at once cannot both pass.
+        if any(m['folder'] == folder and m['status'] == 'RUNNING' and time.time() - m['started'] < MOVE_LIMIT for m in held):
+            raise Refused(f'{folder} is already being moved.  Wait for that to finish.')
+        return {'list': (held + [move])[-40:]}
+    change_state('moves', add, {})
+
+    # The canary must not ask a table for an answer that is about to change.
+    table = table_of(folder)
+    if action in ('publish', 'hide', 'remove'):
+        canary_table(table, on=False, why={'publish': 'being replaced; checked again once the service serves the new files',
+                                           'hide': 'hidden', 'remove': 'removed'}[action])
+    elif action == 'unhide':
+        canary_table(table, on=True, notBefore=time.time() + 420, why='')        # the files it had; give the service time to list it
+    elif action == 'restore':
+        canary_table(table, on=False, check=None, fileCheck=None, why='an earlier version was restored; no answer is known for it until it is published again')
+    aws('lambda').invoke(FunctionName=os.environ['AWS_LAMBDA_FUNCTION_NAME'], InvocationType='Event',
+                         Payload=json.dumps({'move': move}).encode())
+    return {'started': action, 'folder': folder}
+
+
+def copy_folder(src, dst, src_bucket=None):
+    """Copy the Parquet files directly under src to dst, and its access label; returns their names."""
+    s3 = boto3.client('s3')
+    names = []
+    for o in keys_under(src, src_bucket):
+        name = o['Key'][len(src):]
+        if '/' in name or not (name.endswith('.parquet') or name == ACCESS_FILE):
+            continue
+        s3.copy({'Bucket': src_bucket or CATALOG_BUCKET, 'Key': o['Key']}, CATALOG_BUCKET, dst + name)
+        names.append(name)
+    return names
+
+
+def empty_folder(prefix, keep=()):
+    for o in keys_under(prefix):
+        if o['Key'][len(prefix):] not in keep:
+            aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=o['Key'])
+
+
+IMAGE_FOLDER = re.compile(r'images/([a-z][a-z0-9_]*)/[0-9]{8}T[0-9]{6}Z/')
+
+
+def staged_report(folder):
+    """The report of what is staged under a name, or None."""
+    try:
+        return json.loads(aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=f'staging/{folder}/_report.json')['Body'].read())
+    except (ClientError, ValueError):
+        return None
+
+
+def image_folder(report):
+    """Where an ingest copied the files of an image collection, if it copied any."""
+    return str(((report or {}).get('images') or {}).get('folder') or '')
+
+
+def drop_image_files(folder, report):
+    """
+    Delete the image files an ingest copied into the bucket, when its staged
+    table is discarded or replaced by another ingest:  nothing else would,
+    and while a table of this name is served they could be fetched.  Only a
+    folder of that one ingest, images/<table>/<its time>/, and never one
+    that the served table or a kept version of it was made with.  The
+    bucket keeps deleted objects for thirty days.
+    """
+    where = image_folder(report)
+    m = IMAGE_FOLDER.fullmatch(where)
+    if not m or m.group(1) != folder:
+        return None
+    states = [f'checks/{folder}'] + [f"checks/{folder}@{v['version']}" for v in versions().get(folder, [])]
+    if any(image_folder((load_state(name, {}) or {}).get('ingest')) == where for name in states):
+        return None
+    found = keys_under(where)
+    for o in found:
+        aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=o['Key'])
+    return {'folder': where, 'files': len(found), 'bytes': sum(o['Size'] for o in found)} if found else None
+
+
+def stamp():
+    return time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+
+
+def do_move(move):
+    action, folder = move['action'], move['folder']
+    here, detail = f'{CATALOG_PREFIX}/{folder}/', {'table': folder}
+    try:
+        if action == 'publish':
+            # Keep what is being replaced, put the new files in, then take
+            # away old files the new set does not have.  The service reads
+            # this folder throughout; for the seconds the copy takes it may
+            # see a mixture of old and new files.
+            report = staged_report(folder)
+            report = with_images(folder, report)
+            if keys_under(here)[:1]:
+                detail['kept'] = f'versions/{folder}/{stamp()}/'
+                copy_folder(here, detail['kept'])
+                keep_checks(detail['kept'].split('/')[2], folder)
+            label = read_label(folder)          # (before the new files go in:  a publish keeps who may see the table)
+            until = (read_label_raw(folder) or {}).get('until') if label is not None else None      # and until when
+            names = copy_folder(f'staging/{folder}/', here)
+            if not names:
+                raise RuntimeError('Staging held no files.')
+            if 'access' in move:
+                label, until = move['access'], move.get('until')        # asked for with the publish
+            elif ACCESS_FILE in names:
+                label = 'staged'
+            if label != 'staged':
+                write_label(folder, label, until)
+                if label is not None:
+                    names.append(ACCESS_FILE)
+                detail['access'] = 'public' if label is None else label
+                if label is not None and until:
+                    detail['until'] = until
+            empty_folder(here, keep=names)
+            # The report of the checks goes with the table, to be read for as long as these files are served.
+            save_state(f'checks/{folder}', {'ingest': slim(report) if report else None, 'compare': move.get('compare'),
+                                            'replaced': bool(detail.get('kept')),
+                                            'published': {'at': time.time(), 'who': move.get('who')}})
+            empty_folder(f'staging/{folder}/')
+            detail['files'] = len(names)
+        elif action == 'discard':
+            report = staged_report(folder)
+            empty_folder(f'staging/{folder}/')
+            gone = drop_image_files(folder, report)
+            if gone:
+                detail['imageFiles'] = gone
+        elif action == 'hide':
+            empty_folder(f'hidden/{folder}/')
+            copy_folder(here, f'hidden/{folder}/')
+            empty_folder(here)
+        elif action == 'unhide':
+            copy_folder(f'hidden/{folder}/', here)
+            empty_folder(f'hidden/{folder}/')
+        elif action == 'remove':
+            detail['kept'] = f'versions/{folder}/{stamp()}-removed/'
+            copy_folder(here, detail['kept'])
+            keep_checks(detail['kept'].split('/')[2], folder)
+            empty_folder(here)
+        elif action == 'restore':
+            if keys_under(here)[:1]:
+                detail['kept'] = f'versions/{folder}/{stamp()}/'
+                copy_folder(here, detail['kept'])
+                keep_checks(detail['kept'].split('/')[2], folder)
+            names = copy_folder(f"versions/{folder}/{move['version']}/", here)
+            empty_folder(here, keep=names)
+            was = load_state(f"checks/{folder}@{move['version']}", {}) or {}
+            save_state(f'checks/{folder}', dict({k: v for k, v in was.items() if k != 'asked'},
+                                                restored={'version': move['version'], 'at': time.time(), 'who': move.get('who')}))
+            detail['restored'] = move['version']
+        status, error = 'DONE', None
+        if action == 'publish' and move.get('expect'):
+            waiting = {'folder': folder, 'since': time.time(), 'status': 'WAITING', 'expect': move['expect']}
+            change_state('verify', lambda d: {'list': (d.get('list', []) + [waiting])[-30:]}, {})
+    except Exception as e:
+        print(f'move failed: {e!r}')
+        status, error = 'FAILED', str(e)[:300]
+        detail['error'] = error
+
+    def end(d):
+        for m in d.get('list', []):
+            if m.get('id') == move['id']:
+                m.update(status=status, ended=time.time(), error=error)
+        return {'list': d.get('list', [])[-40:]}
+    change_state('moves', end, {})
+    record(move.get('who', '?'), action, detail)
+    return {'status': status}
+
+
+VIEWS = {'record': view_record, 'jobs': view_jobs, 'columns': view_columns, 'ingestlog': view_ingestlog,
+         'status': view_status, 'load': view_load, 'activity': view_activity, 'datasets': view_datasets,
+         'cost': view_cost, 'components': view_components, 'logs': view_logs}
+
+
+# ---- the checks on each table, one by one ----------------------------------
+#
+# What is known of the files a table is served from, check by check, and
+# where each answer came from.  The checks on the files are made by the
+# ingest task: when a table is converted (its report is kept at publishing,
+# in state/checks/<folder>.json) and again whenever an administrator asks
+# for the full test (state/fulltest/<folder>/_report.json).  A report
+# speaks only for the files it was made from, so one made from other files
+# than those in the folder now is not shown.
+
+FILE_CHECKS = (('sorted', 'Rows are in index order'), ('index', 'The index matches the positions'),
+               ('cones', 'Cone searches agree, found two ways'), ('dropped', 'Rows left out for lack of a position'),
+               ('positions', 'Positions are in range'), ('units', 'Units are IVOA units'),
+               ('ucds', 'UCDs are on the IVOA list'), ('described', 'Columns are described'))
+LATER_CHECKS = (('served', 'The service answers as the files say'), ('door', "The service's own look at the index"),
+                ('canary', 'Asked every five minutes'))
+FILE_CHECK = ('file', 'A file is fetched and compared')         # for an image collection only
+
+
+def with_images(folder, report):
+    """
+    A rewrite of a served image table (new names, new row groups) has the
+    same rows and the same files, but its report says nothing of them:
+    what the ingest said of the files goes on with the table.
+    """
+    if report and report.get('mode') == 'describe':
+        was = (load_state(f'checks/{folder}', {}) or {}).get('ingest') or {}
+        for k in ('checkFile', 'images', 'imageChecks'):
+            if was.get(k) and not report.get(k):
+                report[k] = was[k]
+    return report
+
+
+def check_file_of(report):
+    """The file an ingest of an image collection chose to be fetched again after publishing, if it chose one."""
+    f = (report or {}).get('checkFile') or {}
+    return f if f.get('url') and f.get('size') and f.get('bytes') and f.get('sha256') else None
+
+
+def file_canary(table, f):
+    """What the canary asks about a collection's file:  its first block, every run."""
+    return {'name': f'file, {table}', 'expected': f['size'],
+            'file': {k: f.get(k) for k in ('url', 'file', 'size', 'bytes', 'head')}} if f and f.get('head') else None
+
+
+def slim(report):
+    """A report as it is kept: without the sample rows and the conversion's output."""
+    kept = {k: v for k, v in report.items() if k not in ('sample', 'toolOutput', 'replaces', 'compare', 'checks')}
+    if image_checks(report):
+        kept['imageChecks'] = image_checks(report)      # made once, at ingest, on the image files themselves
+    return kept
+
+
+def image_checks(report):
+    """The checks an ingest made on the FITS files of an image collection (tools/make_image_table.py), if it was one."""
+    found = (report or {}).get('imageChecks') or [c for c in (report or {}).get('checks') or []
+                                                  if str(c.get('key', '')).startswith('img_')]
+    return [{'key': str(c.get('key')), 'name': str(c.get('name')), 'status': str(c.get('status')),
+             'detail': str(c.get('detail') or '')[:600], 'at': (report or {}).get('ended'), 'by': 'at ingest'} for c in found]
+
+
+def keep_checks(version, folder):
+    """The checks of the files now served go with them into an earlier version."""
+    was = load_state(f'checks/{folder}')
+    if was:
+        save_state(f'checks/{folder}@{version}', was)
+
+
+def full_test(folder):
+    return load_state(f'fulltest/{folder}/_report')
+
+
+def speaks_for(report, f):
+    """Was this report made from the files now in the folder?"""
+    return bool(report and f and report.get('bytes') == f.get('bytes') and len(report.get('files') or []) == f.get('files'))
+
+
+def file_checks(r, ingest, by=''):
+    """
+    The checks made on a table's files.  `r` is the report to read them
+    from, or None if none speaks for these files; `ingest` is the report of
+    their conversion, which alone knows what the conversion left out.
+    """
+    out = image_checks(ingest)
+
+    def add(key, status, detail, source=r):
+        out.append({'key': key, 'name': dict(FILE_CHECKS)[key], 'status': status, 'detail': detail,
+                    'at': (source or {}).get('ended'), 'by': by if source is r else 'at ingest'})
+
+    if not r:
+        for key, _ in FILE_CHECKS:
+            add(key, 'none', 'Not run on the files served now.')
+        return out
+
+    t, error = r.get('searchTest') or {}, None if r.get('ok') else (r.get('error') or 'The test did not finish.')
+    steps = (('sorted', bool(t.get('sorted')), f"{len(r.get('files') or [])} file(s), each in order, and in order from one to the next."),
+             ('index', t.get('indexWrong') == 0, f"{t.get('indexChecked') or 0:,} sampled rows;  none has a wrong index."),
+             ('cones', 'cones' in t, f"{t.get('cones') or 0} searches, 5 arcsec to 1 degree across, found the same "
+                                     f"{t.get('rowsFound') or 0:,} rows through the index as by measuring every row."))
+    for key, done, detail in steps:
+        if done:
+            add(key, 'pass', detail)
+        elif error:
+            add(key, 'fail', error)
+            error = None
+        else:
+            add(key, 'none', 'Not reached:  an earlier check failed.' if not r.get('ok') else 'Not run.')
+
+    if ingest and 'dropped' in ingest:
+        n = ingest['dropped']
+        add('dropped', 'warn' if n else 'pass', f"{n:,} rows of the input had no position and were left out." if n
+            else 'Every row of the input had a position.', ingest)
+    else:
+        add('dropped', 'na', 'Known only for a table converted through the panel.', None)
+
+    p, rows = r.get('position'), r.get('rows') or 0
+    if not p or p.get('raMin') is None:
+        add('positions', 'none', 'Not reached.' if not r.get('ok') else 'The range could not be read.')
+    else:
+        span = f"RA {p['raMin']:.4f} to {p['raMax']:.4f}, Dec {p['decMin']:.4f} to {p['decMax']:.4f}."
+        same = f"  {r['samePosition']:,} rows share a position with another." if r.get('samePosition') else ''
+        if p['raMin'] < 0 or p['raMax'] > 360 or p['decMin'] < -90 or p['decMax'] > 90:
+            add('positions', 'warn', span + '  Some are outside RA 0 to 360 or Dec -90 to 90.' + same)
+        elif p['raMax'] <= 24.0 and rows > 100:
+            add('positions', 'warn', span + '  No right ascension is above 24:  hours, not degrees?' + same)
+        else:
+            add('positions', 'pass', span + same)
+
+    cols = [c for c in r.get('columns') or [] if c.get('name') != 'hpx29']
+    for key, count, problem, word in (('units', 'badUnits', 'unitProblem', 'unit'), ('ucds', 'badUcds', 'ucdProblem', 'ucd')):
+        if count not in r:
+            add(key, 'none', 'Not reached.' if not r.get('ok') else 'This check is newer than the report.')
+            continue
+        bad = [f"{c['name']} ({c.get(word)})" for c in cols if c.get(problem)]
+        given = sum(1 for c in cols if c.get(word))
+        if bad:
+            add(key, 'warn', f"{len(bad)} of {given} given are not standard:  " + ', '.join(bad[:10]) + (' ...' if len(bad) > 10 else ''))
+        else:
+            add(key, 'pass', f"{given} of {len(cols)} columns have one;  all of those are standard." if given
+                else f"None of the {len(cols)} columns has one, so there is nothing to fault.")
+    if 'noDescription' not in r:
+        add('described', 'none', 'Not reached.')
+    elif r['noDescription']:
+        add('described', 'warn', f"{r['noDescription']} of {len(cols)} columns {'has' if r['noDescription'] == 1 else 'have'} no description.")
+    else:
+        add('described', 'pass', f"All {len(cols)} columns have a description.")
+    return out
+
+
+def replaced_check(compare, replaced, at):
+    """How a table differed from the one it replaced, when it was published."""
+    one = {'key': 'replaced', 'name': 'Against the table it replaced', 'at': at, 'by': 'at ingest'}
+    if not replaced:
+        return dict(one, status='na', detail='It replaced nothing:  a new table.', at=None)
+    if not compare or compare.get('problem'):
+        return dict(one, status='none', detail='Not compared.' + (f"  {compare['problem']}" if compare else ''))
+    c = compare
+    detail = f"Rows {c['rowsBefore']:,} to {c['rowsAfter']:,}"
+    detail += f";  {len(c['removed'])} column(s) removed ({', '.join(c['removed'][:8])})" if c['removed'] else ';  no column removed'
+    detail += f";  {len(c['added'])} added." if c['added'] else '.'
+    return dict(one, status='warn' if c.get('warn') else 'pass', detail=detail)
+
+
+def canary_state():
+    with open(os.path.join(HERE, 'canary.json')) as f:
+        seed = {}
+        for c in json.load(f)['checks']:
+            m = re.search(r'\bFROM\s+(\w+)', c['query'], re.IGNORECASE)
+            seed[m.group(1) if m else ''] = c
+    return {'seed': seed, 'held': load_state('canary_tables', {}), 'last': (load_state('canary', {}) or {}).get('last') or {}}
+
+
+def cone_sql(table, cone):
+    return (f"SELECT count(*) AS n FROM {table} WHERE CONTAINS(POINT('ICRS',ra,dec),"
+            f"CIRCLE('ICRS',{cone['ra']!r},{cone['dec']!r},{cone['radius']!r}))=1")
+
+
+def table_checks(table, folder, f, said, canary, verified):
+    """Every check on one served table, as a list, with the report they were read from."""
+    rec = load_state(f'checks/{folder}', {}) or {}
+    ingest = rec.get('ingest') if speaks_for(rec.get('ingest'), f) else None
+    full = full_test(folder)
+    if not (full and full.get('started', 0) >= (f.get('modified') or 0) and (speaks_for(full, f) or not full.get('ok'))):
+        full = None
+    basis = full or ingest
+    out = file_checks(basis, ingest, 'full test' if full else 'at ingest')
+    out.append(replaced_check(rec.get('compare'), rec.get('replaced'), (rec.get('published') or {}).get('at')) if ingest
+               else {'key': 'replaced', 'name': 'Against the table it replaced', 'status': 'na',
+                     'detail': 'Known only for a table published through the panel.'})
+
+    def add(key, status, detail, at=None, by=None):
+        out.append({'key': key, 'name': dict(LATER_CHECKS)[key], 'status': status, 'detail': detail, 'at': at, 'by': by})
+
+    def answer(expect, seen):
+        want = f"The files hold {expect['rows']:,} rows" + (f" and {expect['cone']['count']:,} in a test cone" if expect.get('cone') else '')
+        if seen.get('problem'):
+            return want + f".  The service:  {seen['problem']}"
+        return (want + f";  the service says {seen.get('rows', 0):,}" + (f" and {seen['cone']:,}." if 'cone' in seen else '.')
+                + (f"  {file_said(expect['file'], seen['file'])}" if expect.get('file') and seen.get('file') else ''))
+
+    modified = f.get('modified') or 0
+    asked = rec.get('asked') if (rec.get('asked') or {}).get('at', 0) >= modified else None
+    after = next((v for v in reversed(verified) if v['folder'] == folder and v.get('since', 0) >= modified - 60), None)
+    if asked and (not after or after['status'] != 'WAITING'):
+        if not asked.get('expect') and asked['seen'].get('problem'):
+            add('served', 'fail', f"The service:  {asked['seen']['problem']}", asked['at'], 'asked by hand')
+        elif asked.get('ok') is None:
+            add('served', 'none', f"The service says {asked['seen'].get('rows', 0):,} rows, but no report says what these files hold.  "
+                                  'Run the full test first.', asked['at'], 'asked by hand')
+        else:
+            add('served', 'pass' if asked['ok'] else 'fail', answer(asked['expect'], asked['seen']), asked['at'], 'asked by hand')
+    elif after:
+        add('served', {'VERIFIED': 'pass', 'FAILED': 'fail', 'WAITING': 'waiting'}[after['status']],
+            answer(after['expect'], after.get('seen') or {}) if after.get('seen') else 'Waiting for the service to list the new files.',
+            after.get('ended') or after.get('since'), 'after publishing')
+    else:
+        add('served', 'none', 'Not asked since these files were put in place.')
+
+    if not said:
+        add('door', 'none', 'The service has not reported on these files.')
+    elif said.get('served') is False:
+        add('door', 'fail', f"Not served:  {said.get('why')}", said.get('at'), 'the service')
+    elif said.get('warnings'):
+        add('door', 'warn', '  '.join(said['warnings']), said.get('at'), 'the service')
+    else:
+        add('door', 'pass', 'It recomputed the index of the first rows of up to eight files and found it right, and the rows in order.',
+            said.get('at'), 'the service')
+
+    entry, seed = canary['held'].get(table), canary['seed'].get(table)
+    wanted = check_file_of(ingest)
+    if wanted:
+        fc = (entry or {}).get('fileCheck') if (entry or {}).get('on') else None
+        ran = next((c for c in canary['last'].get('checks') or [] if fc and c.get('name') == fc['name']), None)
+        first = (asked if asked and (not after or after['status'] != 'WAITING') else after) or {}
+        seen, at, by = (first.get('seen') or {}).get('file'), first.get('at') or first.get('ended') or first.get('since'), (
+            'asked by hand' if first is asked else 'after publishing')
+        row = {'key': FILE_CHECK[0], 'name': FILE_CHECK[1]}
+        if ran:
+            row.update(status='pass' if ran.get('ok') else 'fail', at=canary['last'].get('at'), by='the canary',
+                       detail=(f"{wanted.get('file')}:  the address the table gives answers with a file of {wanted['size']:,} bytes "
+                               'whose first block is the one the ingest read.' if ran.get('ok') else
+                               f"{wanted.get('file')}:  " + str(ran.get('error') or f"expected {wanted['size']:,} bytes, got {ran.get('got', 0):,}")))
+        elif seen:
+            row.update(status='pass' if seen.get('ok') else 'waiting' if first.get('status') == 'WAITING' else 'fail',
+                       detail=file_said(wanted, seen), at=at, by=by)
+        else:
+            row.update(status='waiting' if first.get('status') == 'WAITING' else 'none', at=None, by=None,
+                       detail='Not fetched since these files were put in place.  "Ask the service again" fetches it.')
+        out.append(row)
+    check = (entry or {}).get('check') or seed
+    if entry and not entry.get('on'):
+        add('canary', 'none', 'Not asked now:  ' + (entry.get('why') or 'switched off') + '.')
+    elif not check:
+        add('canary', 'none', 'No question with a known answer.  A passing "Ask the service again", after a full test, gives it one.')
+    else:
+        last = next((c for c in canary['last'].get('checks') or [] if c.get('name') == check['name']), None)
+        if not last:
+            add('canary', 'waiting', f"{check['name']}:  expects {check['expected']:,}.  Not asked on the last run"
+                                     + (f" ({canary['last'].get('skipped')})." if canary['last'].get('skipped') else '.'))
+        else:
+            add('canary', 'pass' if last.get('ok') else 'fail',
+                f"{check['name']}:  expects {check['expected']:,}, " + (f"got {last['got']:,}." if 'got' in last else str(last.get('error'))),
+                canary['last'].get('at'), 'the canary')
+    return {'checks': out, 'checkedFrom': {'kind': 'full test' if full else 'ingest' if ingest else None,
+                                           'at': (basis or {}).get('ended')},
+            'published': rec.get('published'), 'restored': rec.get('restored')}
+
+
+def start_full_test(folder, who):
+    """Run every check on a served table's files again.  It reads them and writes a report; nothing served changes."""
+    folder = folder_name(folder)
+    here = f'{CATALOG_PREFIX}/{folder}/'
+    if not keys_under(here)[:1]:
+        raise Refused(f'There is no served folder named {folder}.')
+    return run_ingest(folder, {'MODE': 'check', 'SRC_BUCKET': CATALOG_BUCKET, 'SRC_PREFIX': here,
+                               'DEST_BUCKET': STATE_BUCKET, 'DEST_PREFIX': f'state/fulltest/{folder}/'}, who, 'check')
+
+
+def ask_again(folder, who):
+    """Ask the service for a table's row count and one cone search, and compare with what its files were found to hold."""
+    folder = folder_name(folder)
+    f = catalog_folders().get(folder)
+    if not f:
+        raise Refused(f'There is no served folder named {folder}.')
+    table = table_of(folder)
+    rec = load_state(f'checks/{folder}', {}) or {}
+    full = full_test(folder)
+    basis = (full if full and full.get('ok') and full.get('started', 0) >= f['modified'] and speaks_for(full, f) else
+             rec.get('ingest') if speaks_for(rec.get('ingest'), f) else None)
+    expect = {'rows': basis.get('rows'), 'cone': basis.get('checkCone')} if basis else None
+    wanted = check_file_of(rec.get('ingest')) if speaks_for(rec.get('ingest'), f) else None
+    if expect and wanted:
+        expect['file'] = wanted
+    seen = {}
+    try:
+        rows, _ = tap(f'SELECT count(*) AS n FROM {table}')
+        seen['rows'] = int(rows[0]['n'])
+        if expect and expect.get('cone'):
+            got, _ = tap(cone_sql(table, expect['cone']))
+            seen['cone'] = int(got[0]['n'])
+    except ServiceError as e:
+        seen['problem'] = str(e)[:200]
+    if expect and expect.get('file'):
+        seen['file'] = file_seen(expect['file'])
+    ok = None
+    if expect:
+        ok = (seen.get('rows') == expect['rows'] and (not expect.get('cone') or seen.get('cone') == expect['cone']['count'])
+              and (not expect.get('file') or seen['file']['ok']))
+    elif seen.get('problem'):
+        ok = False
+    rec['asked'] = {'at': time.time(), 'who': who, 'expect': expect, 'seen': seen, 'ok': ok}
+    change_state(f'checks/{folder}', lambda d: dict(d or {}, asked=rec['asked']), {})
+
+    # A right answer is one the canary can go on asking for, if it has none for this table.
+    entry = load_state('canary_tables', {}).get(table)
+    took = False
+    if ok and expect and expect.get('cone') and (entry is None or (entry.get('on') and not entry.get('check'))
+                                      or (entry.get('why') or '').startswith('an earlier version was restored')):
+        seeded = table in canary_state()['seed']
+        if not seeded or entry is not None:
+            canary_table(table, on=True, notBefore=0, why='', fileCheck=file_canary(table, expect.get('file')), check={
+                'name': f'cone, {table}', 'expected': expect['cone']['count'], 'query': cone_sql(table, expect['cone'])})
+            took = True
+    record(who, 'ask-again', {'table': folder, 'result': {True: 'as the files say', False: 'NOT as the files say', None: 'nothing to compare with'}[ok],
+                              **{k: v for k, v in seen.items() if k != 'file'},
+                              **({'file': file_said(expect['file'], seen['file'])} if seen.get('file') else {})})
+    return {'ok': ok, 'seen': seen, 'expect': expect, 'canary': took}
+
+
