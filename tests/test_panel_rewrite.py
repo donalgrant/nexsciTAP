@@ -624,6 +624,7 @@ def test_a_discarded_ingests_image_files_are_deleted_and_no_others(panel, monkey
     monkeypatch.setattr(panel, 'aws', lambda name, region=None: types.SimpleNamespace(delete_object=lambda Bucket, Key: deleted.append(Key)))
     monkeypatch.setattr(panel, 'versions', lambda: {'my_images': [{'version': '20261201T000000Z'}]})
     monkeypatch.setattr(panel, 'load_state', lambda name, default=None: states.get(name, default))
+    monkeypatch.setattr(panel, 'state_or_none', lambda name: states.get(name))
     report = {'ok': True, 'images': {'folder': mine}}
 
     # Not a folder of one ingest of this table:  nothing is touched.

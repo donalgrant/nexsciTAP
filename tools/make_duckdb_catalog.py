@@ -133,6 +133,15 @@ ENDED = 'ended'             # what parse_access gives for a label whose propriet
 UNTIL = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
+def quoted(name):
+    """
+    A column's name as SQL takes it, whatever characters it holds.  Names come from files someone
+    uploaded;  one with a double quote in it closed the quotation and went on as SQL of its own,
+    run by this tool, which sees every table (found by a reviewer that was not Claude, 14 December 2026).
+    """
+    return '"' + str(name).replace('"', '""') + '"'
+
+
 class UnreadableLabel(ValueError):
     """A table whose label is there and cannot be read:  it is not served, and that never stops a run."""
 
@@ -387,7 +396,7 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
         # TRY_CAST:  a value that is not of the standard's type is null, where CAST failed every query
         # that read the column, for every collection in the view.
         cols = [(f'TRY_CAST("{n}" AS {t})' if n in have else f'CAST(NULL AS {t})') + f' AS "{n}"' for n, t, *_ in OBSCORE]
-        return 'SELECT ' + ', '.join(cols + [f'"{c}"' for c in extras]) + f' FROM main."{table}"'
+        return 'SELECT ' + ', '.join(cols + [quoted(c) for c in extras]) + f' FROM main."{table}"'
 
     con.execute('CREATE SCHEMA ivoa')
     con.execute('CREATE VIEW ivoa.obscore AS ' + ' UNION ALL '.join(select(t, have) for t, have in members))
@@ -827,7 +836,7 @@ def main():
             if known and set(known.get('widths') or {}) == set(strcols):
                 widths = {c: int(w) for c, w in known['widths'].items()}
             elif strcols:
-                exprs = ', '.join(f'max(length(CAST("{c}" AS VARCHAR)))' for c in strcols)
+                exprs = ', '.join(f'max(length(CAST({quoted(c)} AS VARCHAR)))' for c in strcols)
                 row = con.execute(f'SELECT {exprs} FROM (SELECT * FROM {name} LIMIT 20000)').fetchone()
                 widths = {c: int((w or 1) * 1.5) + 2 for c, w in zip(strcols, row)}
 
@@ -839,7 +848,12 @@ def main():
             # Claude, 14 December 2026).
             if not discovered and not isinstance(e, UnreadableLabel):
                 raise
-            con.execute(f'DROP VIEW IF EXISTS {name}')
+            # (Quoted, and never the reason a run stops:  a folder called "select" could not be made a
+            # view, and then could not be dropped either, which stopped every run while it was there.)
+            try:
+                con.execute(f'DROP VIEW IF EXISTS "{name}"')
+            except Exception:
+                pass
             print(f'skipped {path}: {e}', file=sys.stderr)
             say(name, path, False, str(e))
             continue

@@ -81,6 +81,7 @@ MOST_QUERY = 100_000                # characters of a query looked at here
 
 # What is left in the ADQL for the translator to carry through:  a comparison of two numbers.
 _MARK = 975310000
+_NAME_CHARS = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$')
 _MARK_RE = re.compile(r'\(\s*(9753\d{5})\s*=\s*\1\s*\)')
 
 # Any other use of s_region in a geometry function is one this service cannot answer.
@@ -185,9 +186,21 @@ def prepare(adql, adqlparam):
 
     # A condition written straight after a name ("glob CONTAINS(...)") would leave "glob (...)", a call the
     # check of the statement never saw:  the stand-in must follow something that is not a name.
+    # (Read backward from the stand-in.  A pattern searched for from the front took time as the square
+    # of a long run of letters anywhere before it:  two seconds for 16,000 of them, in a request anyone
+    # may send.  Found by a reviewer that was not Claude, 14 December 2026.)
     for m in _MARK_RE.finditer(adql):
-        before = re.search(r'([A-Za-z0-9_$]+|")\s*$', adql[:m.start()])
-        if before and before.group(1).upper() not in _BEFORE:
+        end = m.start()
+        while end > 0 and adql[end - 1].isspace():
+            end -= 1
+        start = end
+        if end > 0 and adql[end - 1] == '"':
+            start = end - 1
+        else:
+            while start > 0 and adql[start - 1] in _NAME_CHARS:
+                start -= 1
+        before = adql[start:end]
+        if before and before.upper() not in _BEFORE:
             raise FootprintError('A condition on s_region stands where a condition belongs:  after WHERE, AND, OR, NOT or a parenthesis.')
     if _OTHER.search(adql):
         raise FootprintError(

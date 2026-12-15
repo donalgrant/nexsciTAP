@@ -135,6 +135,18 @@ def load_state(name, default=None):
         return default
 
 
+def state_or_none(name):
+    """A stored value, None if there is none, and an error if it is there and cannot be read."""
+    try:
+        body = aws('s3').get_object(Bucket=STATE_BUCKET, Key=f'state/{name}.json')['Body'].read()
+    except Exception as e:
+        code = (getattr(e, 'response', None) or {}).get('Error', {}).get('Code')
+        if code in ('NoSuchKey', '404') or 'NoSuchKey' in type(e).__name__:
+            return None
+        raise
+    return json.loads(body)
+
+
 def save_state(name, value):
     aws('s3').put_object(Bucket=STATE_BUCKET, Key=f'state/{name}.json',
                          Body=json.dumps(value).encode(), ContentType='application/json')
@@ -676,13 +688,19 @@ def firewall(hours, period, end):
                    mode=settings.get('Mode') or '', managed=settings.get('ManagedRules') or '',
                    overallMode=settings.get('OverallMode') or '')
         want = [('allowed', 'AllowedRequests', 'ALL'), ('refused', 'BlockedRequests', f'{name}-PerAddress'),
-                ('overAddress', 'CountedRequests', f'{name}-PerAddress'), ('overAll', 'CountedRequests', f'{name}-Overall')]
+                ('overAddress', 'CountedRequests', f'{name}-PerAddress'), ('overAll', 'CountedRequests', f'{name}-Overall'),
+                ('overAllRefused', 'BlockedRequests', f'{name}-Overall')]
         r = aws('cloudwatch', FIREWALL_REGION).get_metric_data(
             MetricDataQueries=[metric(i, 'AWS/WAFV2', m, {'WebACL': name, 'Rule': rule}, 'Sum', period)
                                for i, (_, m, rule) in enumerate(want)],
             StartTime=end - timedelta(hours=hours), EndTime=end, ScanBy='TimestampAscending')
         out['series'] = {want[int(res['Id'][1:])][0]: [[t.timestamp(), round(v, 4)] for t, v in zip(res['Timestamps'], res['Values'])]
                          for res in r['MetricDataResults']}
+        # Over the overall mark:  counted or refused, whichever the rule is set to do (see firewall_lately).
+        both = {}
+        for t, v in out['series'].get('overAll', []) + out['series'].pop('overAllRefused', []):
+            both[t] = both.get(t, 0) + v
+        out['series']['overAll'] = [[t, round(v, 4)] for t, v in sorted(both.items())]
     except Exception as e:
         print(f'firewall: {e!r}')
         out['error'] = str(e)[:200]
@@ -714,12 +732,18 @@ def firewall_lately(minutes):
     if not name:
         return None
     end = now().replace(second=0, microsecond=0)
-    want = [('refused', 'BlockedRequests', f'{name}-PerAddress'), ('overAll', 'CountedRequests', f'{name}-Overall')]
+    # The overall rule counts or refuses, as it is set (OverallMode), and its requests are under one
+    # name or the other:  both are read.  Only "counted" was, so with the rule refusing, as it has
+    # since 24 November 2026, a flood from many addresses showed as nothing (found by a reviewer
+    # that was not Claude, 14 December 2026).
+    want = [('refused', 'BlockedRequests', f'{name}-PerAddress'), ('overAll', 'CountedRequests', f'{name}-Overall'),
+            ('overAllRefused', 'BlockedRequests', f'{name}-Overall')]
     r = aws('cloudwatch', FIREWALL_REGION).get_metric_data(
         MetricDataQueries=[metric(i, 'AWS/WAFV2', m, {'WebACL': name, 'Rule': rule}, 'Sum', 300)
                            for i, (_, m, rule) in enumerate(want)],
         StartTime=end - timedelta(minutes=minutes), EndTime=end)
     out = {want[int(res['Id'][1:])][0]: int(sum(res['Values'])) for res in r['MetricDataResults']}
+    out['overAll'] = out.get('overAll', 0) + out.pop('overAllRefused', 0)
     out['who'] = []
     if out.get('refused'):
         try:
@@ -2606,7 +2630,14 @@ def drop_image_files(folder, report):
     if not m or m.group(1) != folder:
         return None
     states = [f'checks/{folder}'] + [f"checks/{folder}@{v['version']}" for v in versions().get(folder, [])]
-    if any(image_folder((load_state(name, {}) or {}).get('ingest')) == where for name in states):
+    # What uses the folder is read strictly:  a record that is there and cannot be read is a reason to
+    # delete nothing.  (It used to read as "no record", and the files of a served table could go on a
+    # passing fault of the store:  found by a reviewer that was not Claude, 14 December 2026.)
+    try:
+        if any(image_folder((state_or_none(name) or {}).get('ingest')) == where for name in states):
+            return None
+    except Exception as e:
+        print(f'drop_image_files: {where} is left, since what uses it could not be read: {e!r}')
         return None
     found = keys_under(where)
     for o in found:
@@ -3271,7 +3302,12 @@ def gather(watch):
         t = e['timestamp'] / 1000
         latest = max(latest, t)
         _, path, code, size, agent, forwarded = m.groups()
-        if agent.startswith('ELB-HealthChecker'):
+        # The load balancer's own check of the task, by the one path it asks.  (By its name alone, any
+        # client that called itself so was left out of every count:  found by a reviewer that was not
+        # Claude, 14 December 2026.  The panel's own requests are still told by the name they give,
+        # which a client inside the allowed ranges could borrow to keep its volume off this page;  the
+        # service's own count of volume, which is what refuses, goes by the door's word and not by this.)
+        if agent.startswith('ELB-HealthChecker') and path == '/healthz':
             continue
         client = forwarded.split(',')[0].strip()
         if agent.startswith('aiab-panel'):
@@ -3365,11 +3401,14 @@ def check_rules(watch):
 
     # Ask as a stranger would: from an AWS address, without the panel's secret.
     try:
-        req = urllib.request.Request(SERVICE_URL + '/TAP/availability', headers={'User-Agent': 'aiab-panel-door-check'})
+        # The list of tables, which nobody outside is given without a sign-in:  403 with outside access
+        # off, 401 with it on.  (/TAP/availability, asked until 14 December 2026, is open to everyone
+        # once outside access is on, so the rule would have gone to alert and stayed there, blind.)
+        req = urllib.request.Request(SERVICE_URL + '/TAP/tables', headers={'User-Agent': 'aiab-panel-door-check'})
         with urllib.request.urlopen(req, timeout=15) as r:
             out['door'] = (True, f'a request from outside was answered with {r.status}')
     except urllib.error.HTTPError as e:
-        out['door'] = (e.code != 403, f'a request from outside was answered with {e.code}')
+        out['door'] = (e.code not in (401, 403), f'a request from outside was answered with {e.code}')
     except Exception as e:
         print(f'door check: {e!r}')
 
@@ -3452,19 +3491,28 @@ def announce(subject, text):
                            Message=text + f'\n\nControl panel:  {SIGN_IN_RETURN}#Watch\n')
 
 
+UNSENT_KEPT = 3 * 86400         # seconds an alert that could not be sent is tried again
+
+
 def keep_watch():
     """Called by the timer.  Says something only when a rule starts or stops failing."""
     watch = load_state('watch', {})
+    # Whether this run looked at everything.  One that did not says nothing of having run (no Tick, and
+    # the time of the last check stays), so that watching which has stopped is silence, and silence is
+    # the alarm (WatcherSilentAlarm).  Until 14 December 2026 a run whose reading or whose rules failed
+    # still reported itself as a good one (found by a reviewer that was not Claude).
+    whole = True
     try:
         gather(watch)
     except Exception as e:
         print(f'watch: gather failed: {e!r}')
+        whole = False
     rules, log = watch.setdefault('rules', {}), watch.setdefault('log', [])
     try:
         seen = check_rules(watch)
     except Exception as e:
         print(f'watch: rules failed: {e!r}')
-        seen = {}
+        seen, whole = {}, False
     changed = []
     for name, (failing, detail) in seen.items():
         was = rules.get(name, {})
@@ -3478,21 +3526,39 @@ def keep_watch():
             was['detail'] = detail
         rules[name]['checked'] = time.time()
     watch['log'] = log[-300:]
-    watch['at'] = time.time()
-    save_state('watch', watch)
-
+    if whole:
+        watch['at'] = time.time()
+    # What is to be said is kept with the change it says, and sent after:  a message that could not be
+    # sent is tried again at every run for three days.  It used to be tried once, after the change was
+    # written down, so an alert lost to a passing fault of the mail was never sent at all (found by a
+    # reviewer that was not Claude, 14 December 2026).
+    unsent = watch.setdefault('unsent', [])
     for name, state, detail in changed:
         what, threshold = RULES[name]
-        try:
-            if state == 'alert':
-                announce(f'{what} - ALERT', f'{what}:  {detail}.\n\nThe rule:  {threshold}.')
-            else:
-                announce(f'{what} - back to normal', f'{what}:  {detail}.')
-        except Exception as e:
-            print(f'watch: could not announce {name}: {e!r}')
+        if state == 'alert':
+            unsent.append({'at': time.time(), 'subject': f'{what} - ALERT', 'text': f'{what}:  {detail}.\n\nThe rule:  {threshold}.'})
+        else:
+            unsent.append({'at': time.time(), 'subject': f'{what} - back to normal', 'text': f'{what}:  {detail}.'})
+    watch['unsent'] = unsent = unsent[-50:]
+    save_state('watch', watch)
 
-    aws('cloudwatch').put_metric_data(Namespace='ArchiveInABox/Panel', MetricData=[
-        {'MetricName': 'Tick', 'Dimensions': [{'Name': 'Service', 'Value': STACK}], 'Value': 1}])
+    left = []
+    for u in unsent:
+        late = time.time() - u.get('at', 0)
+        if late > UNSENT_KEPT:
+            continue
+        try:
+            announce(u['subject'], u['text'] + (f'\n\n(This was to be sent {int(late // 60)} minutes ago, and could not be.)' if late > 600 else ''))
+        except Exception as e:
+            print(f"watch: could not announce {u.get('subject')}: {e!r}")
+            left.append(u)
+    if len(left) != len(unsent):
+        watch['unsent'] = left
+        save_state('watch', watch)
+
+    if whole:
+        aws('cloudwatch').put_metric_data(Namespace='ArchiveInABox/Panel', MetricData=[
+            {'MetricName': 'Tick', 'Dimensions': [{'Name': 'Service', 'Value': STACK}], 'Value': 1}])
     return {name: state for name, state, _ in changed}
 
 
@@ -3829,8 +3895,13 @@ def account_activity(hours=24, most=300):
     """
     if not KEEPER_LOG:
         return None
-    out, more = [], {}
-    while len(out) < most * 3:
+    # Events come oldest first.  Reading stopped once enough were in hand, which in a busy day was
+    # before the newest:  a burst of requests hid the sign-ins that came after it (found by a reviewer
+    # that was not Claude, 14 December 2026).  So every page is read, for a few seconds at most, and
+    # the newest are kept.
+    out, more, until = [], {}, time.time() + 8
+    while time.time() < until:
+        out = out[-most * 3:]
         page = aws('logs').filter_log_events(logGroupName=KEEPER_LOG, startTime=int((time.time() - hours * 3600) * 1000),
                                              filterPattern='"keeper"', limit=1000, **more)
         for e in page.get('events', []):

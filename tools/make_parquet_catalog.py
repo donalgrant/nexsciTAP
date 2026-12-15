@@ -441,10 +441,14 @@ def main():
             sys.exit(f'No column "{given}" in the input for {need}; name it with --{need}.  '
                      f'Columns: {", ".join(rel.columns)}')
 
-    select = ', '.join((f'CAST("{old}" AS {types[old]})' if old in types else f'"{old}"') + f' AS "{new}"'
+    # A heading is somebody's text, and goes into the SQL quoted whole:  one with a double quote in it
+    # used to close the quotation and go on as SQL (found by a reviewer that was not Claude, 14 December 2026).
+    def q(name):
+        return '"' + str(name).replace('"', '""') + '"'
+    select = ', '.join((f'CAST({q(old)} AS {types[old]})' if old in types else q(old)) + f' AS "{new}"'
                        for old, new in names.items())
     con.execute(f'CREATE {temp} TABLE src AS SELECT {select} FROM rel '
-                'WHERE "{0}" IS NOT NULL AND "{1}" IS NOT NULL'.format(args.ra, args.dec))
+                f'WHERE {q(args.ra)} IS NOT NULL AND {q(args.dec)} IS NOT NULL')
 
     total_in = con.execute('SELECT count(*) FROM rel').fetchone()[0]
     if hats and hats['properties'].get('hats_nrows', '').isdigit() and int(hats['properties']['hats_nrows']) != total_in:
