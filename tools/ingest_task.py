@@ -59,18 +59,191 @@ was put in the bucket by hand.
 """
 
 import json
+import math
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
 REPORT = '_report.json'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# The input is somebody else's catalog:  its text goes into the report cut to size, and the report
+# itself has a size, since the panel answers its page with every staged report at once.
+REPORT_MOST = 1_000_000             # bytes of a report
+COLUMNS_MOST = 2000                 # columns listed in one
+TEXT_MOST = 4000                    # characters of any one text in it, where nothing smaller is set
+NAME_MOST, UNIT_MOST, DESCRIPTION_MOST, NOTE_MOST, ERROR_MOST = 128, 64, 2000, 500, 1000
+NOTES_MOST = 200
+
+# The only names a table's files may have:  a name goes into paths and into SQL.
+FILE_NAME = re.compile(r'[A-Za-z0-9._=-]+\.parquet')
+
+STILL_RUNNING = 'This conversion has not finished:  it is still running, or it was stopped before it could say how it went.'
+
 
 def env(name, default=''):
     return os.environ.get(name, default).strip()
+
+
+def short(text, most):
+    """`text` as a string of at most `most` characters."""
+    text = '' if text is None else str(text)
+    return text if len(text) <= most else text[:max(0, most - 4)] + ' ...'
+
+
+def lit(text):
+    """A string as SQL writes one."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def ident(name):
+    """A column's name as SQL writes one, whatever is in it."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def stays_inside(name):
+    """Is `name`, a file's name below a folder with "/" between its parts, sure to stay in that folder?"""
+    return bool(name) and '\\' not in name and '\x00' not in name and all(part not in ('', '.', '..') for part in name.split('/'))
+
+
+def under(path, folder):
+    """Is `path`, once every ".." and link in it is followed, inside `folder`?"""
+    return os.path.realpath(path).startswith(os.path.realpath(folder) + os.sep)
+
+
+def parquet_files(outdir):
+    """The Parquet files of a table's folder, by name;  a name the checks could not handle safely stops them."""
+    files = sorted(f for f in os.listdir(outdir) if f.endswith('.parquet'))
+    odd = [f for f in files if not FILE_NAME.fullmatch(f)]
+    if odd:
+        raise RuntimeError(f'A file of the table has a name with characters other than letters, digits, ".", "_", "=" and "-", '
+                           f'and the table is not checked:  {short(repr(odd[0]), 200)}')
+    return files
+
+
+def files_sql(outdir, files):
+    """The table as SQL reads it:  its files by name, not by a pattern."""
+    return 'read_parquet([' + ', '.join(lit(os.path.join(outdir, f)) for f in files) + '])'
+
+
+def engine_for(outdir):
+    """
+    A DuckDB connection that can open the files of `outdir`, a place to spill to, and nothing else:
+    no other file, and no address.  The table's names and metadata are its author's, and the
+    task holds credentials that read every upload and every catalog.
+    """
+    import duckdb
+
+    work = os.environ.get('WORK_DIR') or ''
+    spill = os.path.realpath(tempfile.mkdtemp(prefix='check-spill-', dir=work if os.path.isdir(work) else None))
+    con = duckdb.connect()
+    con.execute(f'SET temp_directory = {lit(spill)}')
+    con.execute(f'SET allowed_directories = [{lit(os.path.realpath(outdir))}, {lit(spill)}]')
+    con.execute('SET enable_external_access = false')
+    return con
+
+
+def converter_counts(output, outdir):
+    """
+    (rows kept, rows dropped for want of a position) as make_parquet_catalog.py itself says at its
+    end, or None if it does not.  Only its own line, whole, and about this run's output folder:
+    its output also carries text of the input (a catalog's name, its headings), which is not believed.
+    """
+    line = re.compile(r'^([\d,]*\d) rows in \d+ file\(s\) under ' + re.escape(outdir)
+                      + r'(?:  \(([\d,]*\d) rows without a position dropped\))?$', re.M)
+    said = {(int(m.group(1).replace(',', '')), int((m.group(2) or '0').replace(',', ''))) for m in line.finditer(output)}
+    if len(said) > 1:
+        raise RuntimeError("The conversion's output says more than once how many rows it wrote, and not the same each time.")
+    return said.pop() if said else None
+
+
+def tidy(value, most=TEXT_MOST):
+    """
+    A report, or a part of one, as it may be written:  numbers that are not numbers (NaN, infinity)
+    become null, which is all JSON has for them, every text has a length, and a note and the error their own.
+    """
+    if isinstance(value, dict):
+        out = {short(k, NAME_MOST): tidy(v) for k, v in value.items()}
+        if isinstance(out.get('notes'), list):
+            notes = [short(n, NOTE_MOST) for n in out['notes']]
+            out['notes'] = notes[:NOTES_MOST] + ([f'{len(notes) - NOTES_MOST:,} more notes are left out.'] if len(notes) > NOTES_MOST else [])
+        if isinstance(out.get('error'), str):
+            out['error'] = short(out['error'], ERROR_MOST)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [tidy(v) for v in value]
+    if isinstance(value, bool) or value is None or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return short(value, most)
+    if hasattr(value, 'item') and not hasattr(value, '__len__'):       # a numpy number
+        return tidy(value.item())
+    return short(value, most)
+
+
+def report_bytes(report):
+    """The report as it is stored:  strict JSON, and never over REPORT_MOST bytes, whatever went into it."""
+    def written(r):
+        return json.dumps(r, allow_nan=False, default=str).encode()
+
+    r = tidy(report)
+    body = written(r)
+    if len(body) <= REPORT_MOST:
+        return body
+    was = len(body)
+
+    def less_of_columns(r):
+        for c in r.get('columns') or []:
+            if isinstance(c, dict):
+                c.update({k: short(c.get(k), 200) for k in ('description', 'unitProblem', 'ucdProblem') if c.get(k)})
+
+    def fewer_columns(r):
+        cols = r.get('columns') or []
+        if len(cols) > 200:
+            r['columnsLeftOut'] = (r.get('columnsLeftOut') or 0) + len(cols) - 200
+            r['columns'] = cols[:200]
+
+    def less_of_the_rest(r):
+        r.pop('sample', None)
+        r['toolOutput'] = short(r.get('toolOutput'), 1000) if r.get('toolOutput') else ''
+        r['notes'] = (r.get('notes') or [])[:20]
+        if isinstance(r.get('images'), dict):
+            r['images']['left_out'] = (r['images'].get('left_out') or [])[:20]
+        for c in r.get('checks') or r.get('imageChecks') or []:
+            if isinstance(c, dict):
+                c['detail'] = short(c.get('detail'), 200)
+
+    def the_bare_facts(r):
+        for k in [k for k in r if k not in ('ok', 'name', 'mode', 'started', 'ended', 'error', 'rows', 'bytes', 'kept', 'dropped',
+                                            'inputBytes', 'running', 'notes')]:
+            del r[k]
+        r.update(name=short(r.get('name'), NAME_MOST), notes=[])
+
+    for step in (less_of_columns, fewer_columns, less_of_the_rest, the_bare_facts):
+        step(r)
+        said = f'The report was too large to store whole ({was:,} bytes) and is shortened;  the table itself is as it was.'
+        r['notes'] = [n for n in r.get('notes') or [] if not n.startswith('The report was too large')] + [said]
+        body = written(r)
+        if len(body) <= REPORT_MOST:
+            break
+    return body
+
+
+def put_report(s3, bucket, prefix, report):
+    try:
+        body = report_bytes(report)
+    except Exception as e:                  # never no report at all
+        traceback.print_exc()
+        body = json.dumps({'ok': False, 'name': short(env('NAME'), NAME_MOST),
+                           'error': f'The report could not be written:  {short(e, 300)}', 'notes': []}).encode()
+    s3.put_object(Bucket=bucket, Key=prefix + REPORT, Body=body, ContentType='application/json')
 
 
 def run_tool(args, report):
@@ -83,30 +256,33 @@ def run_tool(args, report):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(done.stdout, flush=True)
     report['toolOutput'] = done.stdout[-4000:]
-    import re
-    dropped = re.search(r'\(([\d,]+) rows without a position dropped\)', done.stdout)
-    report['dropped'] = int(dropped.group(1).replace(',', '')) if dropped else 0
+    report['dropped'] = 0
     if done.returncode != 0:
         last = [line for line in done.stdout.strip().splitlines() if line.strip()][-1:] or ['no output']
         raise RuntimeError(f'The conversion failed: {last[0]}')
+    if args[0] == 'make_parquet_catalog.py':
+        # How many rows it kept, for check() to hold the files to, and how many it left out.
+        counts = converter_counts(done.stdout, args[2])
+        if not counts:
+            raise RuntimeError('The conversion did not say how many rows it wrote.')
+        report['kept'], report['dropped'] = counts
 
 
 def check(outdir, report):
     """What an administrator should see before publishing.  Each check stands alone."""
-    import duckdb
-
     sys.path.insert(0, HERE)
     import votable_metadata
 
-    files = sorted(f for f in os.listdir(outdir) if f.endswith('.parquet'))
+    outdir = os.path.realpath(outdir)
+    files = parquet_files(outdir)
     if not files:
         raise RuntimeError('There are no Parquet files to check.')
 
     report['files'] = [{'name': f, 'bytes': os.path.getsize(os.path.join(outdir, f))} for f in files]
     report['bytes'] = sum(f['bytes'] for f in report['files'])
 
-    con = duckdb.connect()
-    src = f"read_parquet('{outdir}/*.parquet')"
+    con = engine_for(outdir)
+    src = files_sql(outdir, files)
     notes = report.setdefault('notes', [])
 
     def one(sql):
@@ -115,6 +291,9 @@ def check(outdir, report):
     report['rows'] = one(f'SELECT count(*) FROM {src}')[0]
     if report['rows'] == 0:
         notes.append('The table has no rows.')
+    # The converter says how many rows it kept;  files that hold more or fewer are not what it meant to write.
+    if report.get('kept') is not None and report['kept'] != report['rows']:
+        raise RuntimeError(f"The files hold {report['rows']:,} rows, and the conversion said it wrote {report['kept']:,}.")
     if report.get('dropped'):
         notes.append(f"{report['dropped']:,} rows of the input had no position and were left out; "
                      f"{report['rows']:,} of {report['rows'] + report['dropped']:,} remain.")
@@ -129,20 +308,21 @@ def check(outdir, report):
         if row:
             about_table, about = votable_metadata.parse(bytes(row[0]).decode('utf-8', 'replace'))
     except Exception as e:
-        notes.append(f'The column metadata could not be read back: {e}')
-    report['description'] = about_table
+        notes.append(f'The column metadata could not be read back: {short(e, 300)}')
+    report['description'] = short(about_table, DESCRIPTION_MOST)
 
     nulls = {}
     try:
-        counts = one('SELECT ' + ', '.join(f'count("{n}")' for n in names) + f' FROM {src}')
+        counts = one('SELECT ' + ', '.join(f'count({ident(n)})' for n in names) + f' FROM {src}')
         nulls = {n: report['rows'] - c for n, c in zip(names, counts)}
     except Exception as e:
-        notes.append(f'Empty values could not be counted: {e}')
+        notes.append(f'Empty values could not be counted: {short(e, 300)}')
 
+    # A name, a unit, a description are whatever the table's author wrote, of any length.
     report['columns'] = [{
-        'name': n, 'type': t,
-        'unit': about.get(n, {}).get('unit', ''), 'ucd': about.get(n, {}).get('ucd', ''),
-        'description': about.get(n, {}).get('description', ''),
+        'name': short(n, NAME_MOST), 'type': short(t, NAME_MOST),
+        'unit': short(about.get(n, {}).get('unit', ''), UNIT_MOST), 'ucd': short(about.get(n, {}).get('ucd', ''), UNIT_MOST),
+        'description': short(about.get(n, {}).get('description', ''), DESCRIPTION_MOST),
         'nulls': nulls.get(n),
     } for n, t in ((d[0], d[1]) for d in described)]
 
@@ -174,19 +354,36 @@ def check(outdir, report):
     if report['noDescription']:
         notes.append(f"{report['noDescription']} of {len(own)} columns {'has' if report['noDescription'] == 1 else 'have'} no description.")
 
+    if len(report['columns']) > COLUMNS_MOST:
+        report['columnsLeftOut'] = len(report['columns']) - COLUMNS_MOST
+        notes.append(f"Only the first {COLUMNS_MOST:,} columns are listed here;  the table has {report['columnsLeftOut']:,} more.")
+        report['columns'] = report['columns'][:COLUMNS_MOST]
+
     for need in ('ra', 'dec', 'hpx29'):
         if need not in names:
             raise RuntimeError(f'The result has no "{need}" column; the service could not serve it.')
+    kind = dict((d[0], d[1]) for d in described)['hpx29']
+    if kind.upper() != 'BIGINT':
+        raise RuntimeError(f'The index column hpx29 is of type {short(kind, 40)}, not BIGINT;  the service could not search by it.')
 
+    # Every row needs a position that is one, and an index.  A row without is served and never found:
+    # NaN passes the comparisons below (it gives the same wrong index each time it is worked out).
     try:
-        r = one(f'SELECT min(ra), max(ra), min(dec), max(dec) FROM {src}')
-        report['position'] = {'raMin': r[0], 'raMax': r[1], 'decMin': r[2], 'decMax': r[3]}
-        if r[0] is not None and (r[0] < 0 or r[1] > 360 or r[2] < -90 or r[3] > 90):
-            notes.append('Some positions are outside RA 0 to 360 or Dec -90 to 90.  Are the columns in degrees?')
-        elif r[1] is not None and r[1] <= 24.0 and report['rows'] > 100:
-            notes.append('No right ascension is above 24.  Is the column in hours instead of degrees?')
+        ok = 'isfinite(ra::DOUBLE) AND isfinite(dec::DOUBLE) AND ra BETWEEN 0 AND 360 AND dec BETWEEN -90 AND 90'
+        r = one(f'SELECT count(*) FILTER (ra IS NULL OR dec IS NULL), count(*) FILTER (hpx29 IS NULL), count(*) FILTER (NOT ({ok})), '
+                f'min(ra) FILTER ({ok}), max(ra) FILTER ({ok}), min(dec) FILTER ({ok}), max(dec) FILTER ({ok}) FROM {src}')
     except Exception as e:
-        notes.append(f'The range of positions could not be read: {e}')
+        raise RuntimeError(f'The positions could not be read:  {short(e, 300)}')
+    if r[0]:
+        raise RuntimeError(f'{r[0]:,} row(s) have no position (ra or dec is empty);  the service could never find them.')
+    if r[2]:
+        raise RuntimeError(f'{r[2]:,} row(s) have a position that is not a number or is outside RA 0 to 360, Dec -90 to 90.  '
+                           'Are the columns in degrees?')
+    if r[1]:
+        raise RuntimeError(f"{r[1]:,} row(s) have no index (hpx29 is empty);  the service's searches would never return them.")
+    report['position'] = {'raMin': r[3], 'raMax': r[4], 'decMin': r[5], 'decMax': r[6]}
+    if r[4] is not None and r[4] <= 24.0 and report['rows'] > 100:
+        notes.append('No right ascension is above 24.  Is the column in hours instead of degrees?')
 
     try:
         same = one(f'SELECT count(*) - count(DISTINCT (ra, dec)) FROM {src}')[0]
@@ -194,17 +391,17 @@ def check(outdir, report):
         if same:
             notes.append(f'{same:,} rows share their exact position with another row.')
     except Exception as e:
-        notes.append(f'Repeated positions could not be counted: {e}')
+        notes.append(f'Repeated positions could not be counted: {short(e, 300)}')
 
     search_test(con, src, outdir, files, report)
 
     try:
         cur = con.execute(f'SELECT * EXCLUDE (hpx29) FROM {src} LIMIT 8')
-        heads = [d[0] for d in cur.description][:12]
+        heads = [short(d[0], NAME_MOST) for d in cur.description][:12]
         report['sample'] = {'columns': heads,
                             'rows': [[None if v is None else str(v)[:40] for v in row[:12]] for row in cur.fetchall()]}
     except Exception as e:
-        notes.append(f'No sample rows: {e}')
+        notes.append(f'No sample rows: {short(e, 300)}')
 
 
 def unit_problem(text):
@@ -243,7 +440,7 @@ def ucd_problem(text):
         return None if ucd.check_ucd(text, check_controlled_vocabulary=True, has_colon=False) else \
             'not a UCD the IVOA list allows (an unknown word, or words in the wrong order)'
     except Exception as e:
-        return f'could not be checked ({e})'
+        return f'could not be checked ({short(e, 200)})'
 
 
 def cone_cover(lon, lat, radius):
@@ -293,10 +490,10 @@ def search_test(con, src, outdir, files, report):
     for f in files:
         path = os.path.join(outdir, f)
         back = one(f"SELECT count(*) FROM (SELECT hpx29, lag(hpx29) OVER (ORDER BY file_row_number) AS before "
-                   f"FROM read_parquet('{path}', file_row_number=true)) WHERE hpx29 < before")[0]
+                   f"FROM read_parquet({lit(path)}, file_row_number=true)) WHERE hpx29 < before")[0]
         if back:
             raise RuntimeError(f'The rows of {f} are not in index order ({back:,} places where the index goes down).')
-        spans.append(one(f"SELECT min(hpx29), max(hpx29) FROM read_parquet('{path}')"))
+        spans.append(one(f"SELECT min(hpx29), max(hpx29) FROM read_parquet({lit(path)})"))
     for (_, hi), (lo, _), f in zip(spans, spans[1:], files[1:]):
         if lo < hi:
             raise RuntimeError(f'{f} starts before the file ahead of it ends, in index order.')
@@ -401,15 +598,14 @@ def footprint_test(outdir, searches=25):
     import math
     import random
 
-    import duckdb
-
     sys.path.insert(0, os.path.dirname(HERE))
     from TAP import footprint as fp
 
-    con = duckdb.connect()
+    outdir = os.path.realpath(outdir)
+    con = engine_for(outdir)
     con.execute(f"""CREATE VIEW t AS SELECT *, cos(radians(dec)) * cos(radians(ra)) AS aiab_x,
                     cos(radians(dec)) * sin(radians(ra)) AS aiab_y, sin(radians(dec)) AS aiab_z
-                    FROM read_parquet('{outdir}/*.parquet')""")
+                    FROM {files_sql(outdir, parquet_files(outdir))}""")
     rows = con.execute('SELECT file, hdu, ra, dec, s_fov, s_region FROM t ORDER BY file, hdu').fetchall()
     shaped = [(f"{r[0]}[{r[1]}]", fp._vec(r[2], r[3]), r[4], fp.corners_of(r[5])) for r in rows]
     odd = sum(1 for r in shaped if r[3] is None)
@@ -455,7 +651,7 @@ def footprint_test(outdir, searches=25):
                       + (f"  {odd:,} rows have no four-corner footprint and are never found this way." if odd else '')}
 
 
-def images(s3, indir, outdir, work, report):
+def images(s3, indir, outdir, work, report, say_running=None):
     """MODE=images:  the table of a collection of FITS images, and the files copied where they will be served from."""
     sys.path.insert(0, HERE)
     import make_image_table as mit
@@ -479,11 +675,12 @@ def images(s3, indir, outdir, work, report):
     settings = mit.settings_from(env('COLLECTION') or name, int(env('CALIB_LEVEL', '2')), mapping, base)
     rows, about = mit.describe(source, settings, skip_bad=env('SKIP_BAD') == '1')
     report['images'] = {k: about[k] for k in ('files', 'images', 'left_out')}
-    report['images']['left_out'] = about['left_out'][:200]
+    report['images']['left_out'] = [short(n, 300) for n in about['left_out'][:200]]
     report['notes'] += about['notes']
     report['imageChecks'] = [
         {'key': 'img_' + c['key'], 'name': c['name'], 'status': c['status'],
-         'detail': (f"{c['failed']:,} failed.  " + ';  '.join(c['examples'][:3])) if c['failed'] else c['what']}
+         'detail': short((f"{c['failed']:,} failed.  " + ';  '.join(short(x, 300) for x in c['examples'][:3]))
+                         if c['failed'] else c['what'], 1000)}
         for c in about['checks']]
     if not about['ok']:
         failed = [c for c in about['checks'] if c['status'] == 'fail']
@@ -494,6 +691,8 @@ def images(s3, indir, outdir, work, report):
         kept = {r['file'] for r in rows}
         total = 0
         report['images']['folder'] = folder         # said before the first copy, so that a failed ingest's files can be found
+        if say_running:
+            say_running()                           # and stored, so that those of an ingest that is killed can be found too
         for n, f in enumerate([f for f in source.files() if f['name'] in kept], 1):
             s3.copy({'Bucket': env('SRC_BUCKET'), 'Key': key + f['name']}, env('DEST_BUCKET'), folder + f['name'])
             total += f['size']
@@ -503,7 +702,10 @@ def images(s3, indir, outdir, work, report):
         print(f'{len(kept):,} files ({total:,} bytes) copied to {folder}', flush=True)
 
     try:
-        report['checkFile'] = check_file(source, rows)
+        found = check_file(source, rows)
+        if max(len(str(found['url'])), len(str(found['file']))) > 2000:
+            raise RuntimeError('its address is too long to keep')
+        report['checkFile'] = found
     except Exception as e:
         report['notes'].append(f'No file was read to be compared after publishing:  {str(e)[:200]}')
 
@@ -525,8 +727,10 @@ def main():
     dest_bucket, dest = env('DEST_BUCKET'), env('DEST_PREFIX')
     work = env('WORK', '/tmp/ingest')
     indir, outdir = os.path.join(work, 'in'), os.path.join(work, 'out')
-    os.makedirs(indir, exist_ok=True)
-    os.makedirs(outdir, exist_ok=True)
+    # Both start empty:  whatever is in the output folder at the end is checked and staged as the table.
+    for folder in (indir, outdir):
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder)
     os.environ['WORK_DIR'] = work
 
     if not dest_bucket or not dest.endswith('/') or dest.count('/') < 2:
@@ -536,7 +740,15 @@ def main():
               'source': env('SRC_KEY') or env('SRC_PREFIX')}
     status = 1
 
+    def say_running():
+        put_report(s3, dest_bucket, dest, dict(report, running=True, error=STILL_RUNNING))
+
     try:
+        if mode != 'check':
+            # Before anything is fetched:  a task that is killed on the way writes no report at its end,
+            # and the report of an earlier ingest, with its files, would go on saying all is well.
+            say_running()
+
         schema = None
         if env('SCHEMA_KEY'):
             schema = os.path.join(indir, 'schema.csv')
@@ -560,6 +772,11 @@ def main():
                 if tree:
                     root, wanted = tree
                     sizes = {o['Key'][len(key):]: o['Size'] for o in listing}
+                    # A file's name in the bucket is whatever its author made it, ".." and all.
+                    for name in wanted:
+                        if not stays_inside(name[len(root):]) or not under(os.path.join(src, name[len(root):]), src):
+                            raise RuntimeError('The catalog has a file whose name would put it outside its own folder, '
+                                               f'and nothing of it was fetched:  {short(repr(name), 200)}')
                     print(f'a HATS catalog at {key}{root}:  {sum(n.endswith(".parquet") for n in wanted)} data files', flush=True)
                     for name in wanted:
                         local_name = os.path.join(src, name[len(root):])
@@ -584,7 +801,9 @@ def main():
                                        + (' and '.join(sorted(kinds)) if kinds else 'neither') + '.')
                 local = src if kinds == {'hats'} else os.path.join(src, '*.parquet' if kinds == {'parquet'} else '*.csv*')
             else:
-                local = os.path.join(indir, os.path.basename(key))
+                # Under a plain name of its own, in a folder of its own:  the name is the uploader's.
+                os.makedirs(os.path.join(indir, 'one'), exist_ok=True)
+                local = os.path.join(indir, 'one', re.sub(r'[^A-Za-z0-9._=-]', '_', os.path.basename(key)).lstrip('.-') or 'input')
                 size = s3.head_object(Bucket=env('SRC_BUCKET'), Key=key)['ContentLength']
                 print(f'fetching s3://{env("SRC_BUCKET")}/{key} ({size:,} bytes)', flush=True)
                 s3.download_file(env('SRC_BUCKET'), key, local)
@@ -612,6 +831,9 @@ def main():
                 for o in page.get('Contents', []):
                     name = o['Key'][len(prefix):]
                     if '/' not in name and name.endswith('.parquet'):
+                        if not FILE_NAME.fullmatch(name):
+                            raise RuntimeError('A file of the catalog has a name with characters other than letters, digits, '
+                                               f'".", "_", "=" and "-", and nothing was checked:  {short(repr(name), 200)}')
                         print(f'fetching {o["Key"]} ({o["Size"]:,} bytes)', flush=True)
                         s3.download_file(env('SRC_BUCKET'), o['Key'], os.path.join(src, name))
 
@@ -628,7 +850,7 @@ def main():
                 run_tool(args, report)
 
         elif mode == 'images':
-            images(s3, indir, outdir, work, report)
+            images(s3, indir, outdir, work, report, say_running)
 
         else:
             raise RuntimeError(f'Unknown MODE {mode!r}')
@@ -653,11 +875,10 @@ def main():
 
     except Exception as e:
         traceback.print_exc()
-        report['error'] = str(e)[:1000]
+        report['error'] = str(e)[:ERROR_MOST]
 
     report['ended'] = time.time()
-    s3.put_object(Bucket=dest_bucket, Key=dest + REPORT, Body=json.dumps(report, default=str).encode(),
-                  ContentType='application/json')
+    put_report(s3, dest_bucket, dest, report)
     print((('checked ' if mode == 'check' else 'staged ') if status == 0 else 'failed ') + dest, flush=True)
     sys.exit(status)
 

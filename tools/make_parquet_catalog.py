@@ -89,6 +89,48 @@ def row_group_size(columns):
     return max(GROUP_ROWS_MIN, min(GROUP_ROWS_MAX, rows))
 
 
+def lit(text):
+    """Text as an SQL string, its quotes doubled.  A path, a heading or a description is somebody's text and never SQL."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def q(name):
+    """
+    A column's name as an SQL identifier, its quotes doubled.  A heading
+    with a double quote in it used to close the quotation and go on as SQL
+    (found by a reviewer that was not Claude, 14 December 2026).
+    """
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+# What an input says of itself is a stranger's text, and it goes on to
+# TAP_SCHEMA and to web pages:  a name, a unit and a description each have a
+# longest length, and the characters XML has no way to write are taken out.
+# One such character in one description used to make the whole VOTable
+# unreadable, so that every column lost its unit and description while the
+# converter reported them kept (review of 15 December 2026).
+NAME_MOST = 63
+META_MOST = {'unit': 64, 'ucd': 64, 'utype': 64, 'description': 2000}
+_NOT_XML = re.compile('[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')
+
+
+def tidy(text, most):
+    """Text that XML can carry, at most `most` characters of it."""
+    return _NOT_XML.sub(' ', str(text)).strip()[:most].strip()
+
+
+def tidy_meta(meta):
+    """A column's unit, ucd, utype and description, each cleaned and cut to its length;  one left empty is left out."""
+    out = {}
+    for key, value in meta.items():
+        if key in META_MOST:
+            value = tidy(value, META_MOST[key])
+            if not value:
+                continue
+        out[key] = value
+    return out
+
+
 TYPES = {'int': 'INTEGER', 'integer': 'INTEGER', 'short': 'SMALLINT', 'smallint': 'SMALLINT',
          'long': 'BIGINT', 'bigint': 'BIGINT', 'float': 'FLOAT', 'real': 'FLOAT',
          'double': 'DOUBLE', 'char': 'VARCHAR', 'varchar': 'VARCHAR', 'string': 'VARCHAR',
@@ -233,20 +275,85 @@ def hats_description(props):
     return '.  '.join(p.strip().rstrip('.') for p in parts if p.strip())[:500]
 
 
+# FITS tables, VOTables and IPAC tables go through astropy, which is told what
+# it is reading by the file's name.  Left to look inside for itself, it would
+# read as a VOTable a file named for anything else.
+ASTROPY_FORMATS = (('fits', 'FITS', ('.fits', '.fit', '.fts')),
+                   ('votable', 'a VOTable', ('.vot', '.votable', '.xml')),
+                   ('ascii.ipac', 'an IPAC table', ('.tbl',)))
+
+
+def astropy_format(path):
+    """(astropy's format, what to call it) for a file astropy is to read, by its name;  the conversion stops at any other name."""
+    low = path.lower()
+    if low.endswith('.gz'):
+        low = low[:-3]
+    for fmt, kind, endings in ASTROPY_FORMATS:
+        if low.endswith(endings):
+            return fmt, kind
+    sys.exit(f'The name of the input, "{os.path.basename(path)}", does not say what kind of table it is.  A table is '
+             'CSV (.csv, .csv.gz, .tsv, .txt), Parquet (.parquet, .pq), FITS (.fits, .fit, .fts), a VOTable '
+             '(.vot, .votable, .xml) or an IPAC table (.tbl);  the last three may be gzipped (.gz).  '
+             'Give the file the ending of what it is and convert it again.')
+
+
+def check_votable(path):
+    """
+    Stop at a VOTable that sends its reader elsewhere for its rows.
+
+    A VOTable may give its rows as <STREAM href="...">, and astropy then
+    opens that address:  file://, http:// or ftp://, whatever the file's
+    author wrote.  That is the conversion task reading a file of its own, or
+    fetching an address from where it runs, into a table that is then
+    served.  TAP/tapupload.py has refused it in uploads since 23 November
+    2026;  the converter did not until the review of 15 December.  The FITS
+    and PARQUET forms of a table's data exist only to be read from
+    elsewhere or to be unpacked by another reader, so they stop it too, and
+    so does a file that declares entities of its own.
+    """
+    import gzip
+    from xml.parsers import expat
+
+    def stop(why):
+        sys.exit(f'The VOTable {os.path.basename(path)} {why}  A table must hold its own rows, as TABLEDATA, BINARY or '
+                 'BINARY2;  save it again that way (TOPCAT and astropy both do) and convert that.')
+
+    def start(name, attrs):
+        local = name.rsplit(':', 1)[-1].upper()
+        if local in ('FITS', 'PARQUET'):
+            stop(f'holds its rows as {local}, which is not read here.')
+        if local == 'STREAM' and any(k.rsplit(':', 1)[-1].lower() == 'href' for k in attrs):
+            stop('points elsewhere for its rows (STREAM href), and is not read.')
+
+    def entity(*_):
+        stop('declares entities of its own, and is not read.')
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = start
+    parser.EntityDeclHandler = entity
+    try:
+        with open(path, 'rb') as f:
+            zipped = f.read(2) == b'\x1f\x8b'
+        with (gzip.open(path, 'rb') if zipped else open(path, 'rb')) as f:
+            parser.ParseFile(f)
+    except (expat.ExpatError, OSError, EOFError) as e:
+        sys.exit(f'{os.path.basename(path)} is not a readable VOTable:  {e}')
+
+
 def read_input(con, path, types=None, hats=None):
     """(DuckDB relation, {column: metadata the input itself carries}) for the input table."""
 
     if hats:
         # The files by name, not by a pattern:  dataset/ also holds _metadata.
         # Their paths say Norder=N/Dir=D, which DuckDB would otherwise add as columns.
-        listed = ', '.join("'" + f.replace("'", "''") + "'" for f in hats['files'])
+        listed = ', '.join(lit(f) for f in hats['files'])
         rel = con.sql(f'SELECT * FROM read_parquet([{listed}], hive_partitioning=false, union_by_name=true)')
         index = hats['properties'].get('hats_col_healpix', '')
         keep = [c for c in rel.columns if c not in HATS_COLUMNS and c != index]
         common = os.path.join(hats['root'], 'dataset', '_common_metadata')
         carried = field_metadata(common if os.path.isfile(common) else hats['files'][0]) or field_metadata(hats['files'][0])
         carried.update(parquet_metadata(con, hats['files'][0]))          # the IVOA note's metadata wins, if there is any
-        return rel.project(', '.join('"' + c.replace('"', '""') + '"' for c in keep)), carried
+        return rel.project(', '.join(q(c) for c in keep)), carried
 
     # A folder of files arrives as a pattern, "dir/*.csv*"; judge it by the name before the star.
     low = path.lower().rstrip('*')
@@ -255,20 +362,29 @@ def read_input(con, path, types=None, hats=None):
         first = sorted(glob.glob(path))[:1] if '*' in path else [path]
         carried = field_metadata(first[0]) if first and os.path.isfile(first[0]) else {}
         carried.update(parquet_metadata(con, path))
-        return con.sql(f"SELECT * FROM read_parquet('{path}')"), carried
+        return con.sql(f'SELECT * FROM read_parquet({lit(path)})'), carried
 
     if low.endswith(('.csv', '.csv.gz', '.tsv', '.txt')):
         if types:
             # Only for columns the file has; read_csv refuses unknown names.
-            have = con.sql(f"SELECT * FROM read_csv('{path}', all_varchar=true) LIMIT 0").columns
-            decl = ', '.join(f"'{c}': '{t}'" for c, t in types.items() if c in have)
-            return con.sql(f"SELECT * FROM read_csv('{path}', sample_size=-1, types={{{decl}}})"), {}
-        return con.sql(f"SELECT * FROM read_csv('{path}', sample_size=-1)"), {}
+            # The file's name and its headings go in as text, quotes doubled:  either could close the
+            # quotation and go on as SQL (review of 15 December 2026).
+            have = con.sql(f'SELECT * FROM read_csv({lit(path)}, all_varchar=true) LIMIT 0').columns
+            decl = ', '.join(f'{lit(c)}: {lit(t)}' for c, t in types.items() if c in have)
+            return con.sql(f'SELECT * FROM read_csv({lit(path)}, sample_size=-1, types={{{decl}}})'), {}
+        return con.sql(f'SELECT * FROM read_csv({lit(path)}, sample_size=-1)'), {}
 
-    # FITS tables and VOTables go through astropy.
+    # FITS tables, VOTables and IPAC tables go through astropy.
+    fmt, kind = astropy_format(path)
+    if fmt == 'votable':
+        check_votable(path)
+
     from astropy.table import Table
 
-    table = Table.read(path)
+    try:
+        table = Table.read(path, format=fmt)
+    except Exception as e:
+        sys.exit(f'{os.path.basename(path)} could not be read as {kind}:  {str(e)[:300]}')
 
     def column(col):
         """A pyarrow array for an astropy column: native byte order, text as text, blanks as nulls."""
@@ -381,12 +497,12 @@ def main():
         os.makedirs(args.work, exist_ok=True)
         scratch = os.path.join(args.work, f'convert-{os.getpid()}.duckdb')
         con = duckdb.connect(scratch)
-        con.execute(f"SET temp_directory = '{os.path.join(args.work, 'spill')}'")
+        con.execute(f"SET temp_directory = {lit(os.path.join(args.work, 'spill'))}")
     else:
         scratch = None
         con = duckdb.connect()
     if args.memory:
-        con.execute(f"SET memory_limit = '{args.memory}'")
+        con.execute(f'SET memory_limit = {lit(args.memory)}')
     con.execute('SET preserve_insertion_order = true')
     temp = '' if scratch else 'TEMP'       # a table in the database file, or in memory
 
@@ -409,14 +525,16 @@ def main():
                 setattr(args, arg, props[key])
         if not args.description:
             args.description = hats_description(props)
+        # Digits, and not what Python calls a digit:  "\u00b2" is one to isdigit() and no number to int().
         said = props.get('hats_nrows', '')
-        print(f"HATS catalog {props.get('obs_collection') or os.path.basename(hats['root'])}:  "
-              f"{len(hats['files'])} data files" + (f", {int(said):,} rows by its properties" if said.isdigit() else '')
+        said = int(said) if re.fullmatch(r'[0-9]{1,18}', said) else None
+        print(f"HATS catalog {tidy(props.get('obs_collection') or os.path.basename(hats['root']), 200)}:  "
+              f"{len(hats['files'])} data files" + (f", {said:,} rows by its properties" if said is not None else '')
               + f";  positions in {args.ra}, {args.dec}.  Its own partitions and index are not kept.")
 
     # Output names: cleaned, positions renamed, no collisions.  Two columns
     # that clean to one name ("Planets" and "#Planets") are told apart by a
-    # number, the later one getting it.
+    # number, the later one getting it.  A name is at most NAME_MOST characters, the number included.
     names = {}
     taken = {'ra', 'dec'}
     for col in rel.columns:
@@ -425,14 +543,17 @@ def main():
         elif col == args.dec:
             new = 'dec'
         else:
-            new = clean(col)
-            if new in ('ra', 'dec', 'hpx29', 'aiab_x', 'aiab_y', 'aiab_z'):
-                # The aiab_ three are added by the service's view; the rest are ours.
+            new = clean(col)[:NAME_MOST]
+            if new in ('ra', 'dec', 'hpx29', 'aiab_x', 'aiab_y', 'aiab_z', 'rowid'):
+                # The aiab_ three are added by the service's view; the rest are ours.  "rowid" is the
+                # engine's own number of a row, which the index below is joined back by:  an input
+                # column of that name took its place, and rows were lost, doubled and given each
+                # other's index while the count printed was the input's (review of 15 December 2026).
                 new = new + '_in'
             base, n = new, 1
             while new in taken:
                 n += 1
-                new = f'{base}_{n}'
+                new = f'{base[:NAME_MOST - len(str(n)) - 1]}_{n}'
             taken.add(new)
         names[col] = new
 
@@ -441,24 +562,44 @@ def main():
             sys.exit(f'No column "{given}" in the input for {need}; name it with --{need}.  '
                      f'Columns: {", ".join(rel.columns)}')
 
-    # A heading is somebody's text, and goes into the SQL quoted whole:  one with a double quote in it
-    # used to close the quotation and go on as SQL (found by a reviewer that was not Claude, 14 December 2026).
-    def q(name):
-        return '"' + str(name).replace('"', '""') + '"'
-    select = ', '.join((f'CAST({q(old)} AS {types[old]})' if old in types else q(old)) + f' AS "{new}"'
+    # Positions are numbers, in degrees.  Text (sexagesimal, say), a date or a yes-or-no is stopped
+    # here by its type, in words, where it used to fail further on in a way that said nothing.
+    kinds = {c: types.get(c) or str(t) for c, t in zip(rel.columns, rel.types)}
+    for need, given in (('ra', args.ra), ('dec', args.dec)):
+        if not re.fullmatch(r'(U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?|FLOAT|DOUBLE|REAL|DECIMAL(\(.*\))?)', kinds[given].upper()):
+            sys.exit(f'The column "{given}" given for {need} holds {kinds[given]}, not numbers.  Positions must be '
+                     f'numbers in degrees;  convert the column, or name another with --{need}.')
+
+    # A heading is somebody's text, and goes into the SQL quoted whole (see q).  A position that is
+    # NaN or infinite is no position:  such a row could never be found by one, and a single NaN used
+    # to switch the check of the range off (review of 15 December 2026).
+    def finite(name):
+        return f'isfinite(CAST({q(name)} AS DOUBLE))'
+    select = ', '.join((f'CAST({q(old)} AS {types[old]})' if old in types else q(old)) + f' AS {q(new)}'
                        for old, new in names.items())
     con.execute(f'CREATE {temp} TABLE src AS SELECT {select} FROM rel '
-                f'WHERE {q(args.ra)} IS NOT NULL AND {q(args.dec)} IS NOT NULL')
+                f'WHERE {finite(args.ra)} AND {finite(args.dec)}')
 
-    total_in = con.execute('SELECT count(*) FROM rel').fetchone()[0]
-    if hats and hats['properties'].get('hats_nrows', '').isdigit() and int(hats['properties']['hats_nrows']) != total_in:
-        print(f"NOTE:  the catalog's properties say {int(hats['properties']['hats_nrows']):,} rows;  its files hold {total_in:,}.")
-    kept, lo, hi = con.execute('SELECT count(*), min(dec), max(dec) FROM src').fetchone()
+    total_in, placed = con.execute(f'SELECT count(*), count(*) FILTER (WHERE {q(args.ra)} IS NOT NULL AND {q(args.dec)} IS NOT NULL) '
+                                   'FROM rel').fetchone()
+    if hats and said is not None and said != total_in:
+        print(f"NOTE:  the catalog's properties say {said:,} rows;  its files hold {total_in:,}.")
+    kept, lo, hi, dec_out, ra_lo, ra_hi, ra_out = con.execute(
+        'SELECT count(*), min(dec), max(dec), count(*) FILTER (WHERE dec < -90 OR dec > 90), '
+        'min(ra), max(ra), count(*) FILTER (WHERE ra < 0 OR ra > 360) FROM src').fetchone()
+
+    def rows_are(n):
+        return '1 row is' if n == 1 else f'{n:,} rows are'
 
     if kept == 0:
         sys.exit('No rows with a position.')
-    if lo < -90 or hi > 90:
-        sys.exit(f'Declination runs from {lo} to {hi}; it must be in degrees.')
+    if dec_out:
+        sys.exit(f'Declination must be in degrees, from -90 to 90:  {rows_are(dec_out)} outside that (it runs from '
+                 f'{lo} to {hi}).  Correct those rows, or name the right column with --dec.')
+    if ra_out:
+        sys.exit(f'Right ascension must be in degrees, from 0 to 360:  {rows_are(ra_out)} outside that (it runs from '
+                 f'{ra_lo} to {ra_hi}).  Hours, radians, or degrees counted from -180 must be converted first;  '
+                 'or name the right column with --ra.')
 
     # The index is computed in numpy, a slice at a time, and joined back by row id.
     con.execute(f'CREATE {temp} TABLE idx (rid BIGINT, hpx29 BIGINT)')
@@ -470,6 +611,13 @@ def main():
                                 nside, order='nested')
         chunk = pa.table({'rid': pos['rowid'], 'hpx29': pa.array(np.asarray(hpx, dtype=np.int64))})  # noqa: F841
         con.execute('INSERT INTO idx SELECT * FROM chunk')
+
+    # Every row kept has one index, and an index is never negative (the library's answer for a
+    # position it cannot place).  Either failing means the table would be wrong, so nothing is written.
+    indexed, unplaced = con.execute('SELECT count(*), count(*) FILTER (WHERE hpx29 < 0) FROM idx').fetchone()
+    if indexed != kept or unplaced:
+        sys.exit(f'The index could not be made:  {kept:,} rows have a position, {indexed:,} were given an index and '
+                 f'{unplaced:,} of those have none that is valid.  Nothing was written;  this is a fault of the converter to report.')
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -485,7 +633,7 @@ def main():
     # carried, then what --schema says, which wins.
     meta = {}
     for old, new in names.items():
-        meta[new] = {**carried.get(old, {}), **declared.get(old, {})}
+        meta[new] = tidy_meta({**carried.get(old, {}), **declared.get(old, {})})
     for pos in ('ra', 'dec'):
         meta[pos].setdefault('unit', 'deg')
     meta['hpx29'] = {'description': 'Nested HEALPix index of (ra, dec) at order 29, added on conversion; '
@@ -493,21 +641,29 @@ def main():
     out_cols = [(r[0], r[1]) for r in con.execute('DESCRIBE SELECT src.*, place.hpx29 FROM src JOIN place ON src.rowid = place.rid').fetchall()]
     text_cols = [c for c, t in out_cols if t.upper() == 'VARCHAR']
     if text_cols:
-        widths = con.execute('SELECT ' + ', '.join(f'max(length("{c}"))' for c in text_cols) + ' FROM src').fetchone()
+        widths = con.execute('SELECT ' + ', '.join(f'max(length({q(c)}))' for c in text_cols) + ' FROM src').fetchone()
         for c, w in zip(text_cols, widths):
             meta.setdefault(c, {})['width'] = max(1, w or 1)
-    votable = votable_metadata.build([(c, t, meta.get(c, {})) for c, t in out_cols], args.description)
-    kv = (f"KV_METADATA {{'{votable_metadata.VERSION_KEY}': '1.0', "
-          f"'{votable_metadata.CONTENT_KEY}': '{votable.replace(chr(39), chr(39) * 2)}'}}")
+    votable = votable_metadata.build([(c, t, meta.get(c, {})) for c, t in out_cols], tidy(args.description, META_MOST['description']))
+    # What is written is read back, as the service will read it:  the counts printed at the end are of
+    # that, and a description that cannot be read is found here and not after the table is served.
+    back = votable_metadata.parse(votable)[1]
+    if set(back) != {c for c, _ in out_cols}:
+        sys.exit('The units and descriptions of the columns could not be read back from what was to be written.  '
+                 'Nothing was written;  this is a fault of the converter to report.')
+    kv = (f"KV_METADATA {{{lit(votable_metadata.VERSION_KEY)}: '1.0', "
+          f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}}}")
 
     group = args.row_group or row_group_size(len(out_cols))
 
+    written = 0
     for part in range(parts):
         out = os.path.join(args.output_dir, f'part-{part:02d}.parquet')
         a, b = part * args.rows_per_file, (part + 1) * args.rows_per_file
         con.execute(f"""COPY (SELECT src.*, place.hpx29 FROM src JOIN place ON src.rowid = place.rid
-                              WHERE place._n >= {a} AND place._n < {b} ORDER BY place._n)
-                        TO '{out}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {group}, {kv})""")
+                              WHERE place._n >= {int(a)} AND place._n < {int(b)} ORDER BY place._n)
+                        TO {lit(out)} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {int(group)}, {kv})""")
+        written += con.execute('SELECT count(*) FROM read_parquet(?)', [out]).fetchone()[0]
 
     if scratch:
         con.close()
@@ -515,13 +671,20 @@ def main():
             if os.path.exists(leftover):
                 os.remove(leftover)
 
+    # The files hold the rows that were kept, each once, or the conversion has failed whatever else it says.
+    if written != kept:
+        sys.exit(f'{kept:,} rows have a position and {written:,} were written to {args.output_dir}.  The files there are '
+                 'wrong and must not be served;  this is a fault of the converter to report.')
+
     print(f'{kept:,} rows in {parts} file(s) under {args.output_dir}'
           + (f'  ({total_in - kept:,} rows without a position dropped)' if total_in != kept else ''))
+    if placed != kept:
+        print(f'NOTE:  {placed - kept:,} of the rows dropped have a position that is not finite (NaN or infinite).')
     renamed = {o: n for o, n in names.items() if o != n}
     if renamed:
         print('renamed: ' + ', '.join(f'{o} -> {n}' for o, n in renamed.items()))
-    described = sum(1 for c in names.values() if meta[c].get('description'))
-    with_unit = sum(1 for c in names.values() if meta[c].get('unit'))
+    described = sum(1 for c in names.values() if back[c].get('description'))
+    with_unit = sum(1 for c in names.values() if back[c].get('unit'))
     print(f'{described} of {len(names)} columns have a description, {with_unit} a unit')
 
 

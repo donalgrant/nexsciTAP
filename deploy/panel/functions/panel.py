@@ -897,14 +897,69 @@ def log_events(pattern, since, limit=20000, stream_prefix=None):
     return out
 
 
-def _record(message):
-    i = message.find(QUERY_WORD + ' {')
-    if i < 0:
+# The service's records in its log:  a line of the TAP container that STARTS with a word (TAPQ a
+# request, TAPV its versions at start, TAPC a table's status) and is JSON from there to its end.
+# The word used to be looked for anywhere in a line of any container, so whoever could have any
+# of the three containers log a line ending as they chose (Firefly logs what its users send) could
+# hand the panel a record, and the page wrote some of a record's values as markup (review of
+# 15 December 2026).  What a record holds is still written by a process that handles users' text:
+# numbers are held to numbers here, and the page escapes the rest.
+RECORD_NUMBERS = ('t', 'ms', 'rows', 'bytes', 'read')
+
+
+def _from_tap(stream):
+    """Is this log stream the TAP container's?  Stream names are <prefix>/<container>/<task id>; any other shape is let be."""
+    parts = (stream or '').split('/')
+    return len(parts) < 3 or parts[1] == 'tap'
+
+
+def _log_record(message, word, stream=None):
+    """The record a log line is, if it is one of this word's and the TAP container wrote it; else None."""
+    m = (message or '').lstrip()
+    if not m.startswith(word + ' {') or not _from_tap(stream):
         return None
     try:
-        return json.loads(message[i + len(QUERY_WORD) + 1:])
+        said = json.loads(m[len(word) + 1:])
     except ValueError:
         return None
+    return said if isinstance(said, dict) else None
+
+
+def _number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float('inf')
+
+
+def _record(message, stream=None):
+    """A request's record (TAPQ), or None for a line that is not one or whose numbers are not numbers."""
+    r = _log_record(message, QUERY_WORD, stream)
+    if r is None or any(k in r and not _number(r[k]) for k in RECORD_NUMBERS):
+        return None
+    return r
+
+
+_VERSION_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,31}')
+_VERSION_VALUE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,39}')
+
+
+def read_versions(events):
+    """What the service last said it is made of (its newest TAPV line), as short plain strings, with when; None if it has not."""
+    for e in reversed(events):
+        said = _log_record(e.get('message'), VERSION_WORD, e.get('logStreamName'))
+        if said is None:
+            continue                    # a line that only holds the word: a query's text, say
+        found = {k: v for k, v in said.items() if isinstance(k, str) and isinstance(v, str)
+                 and _VERSION_NAME.fullmatch(k) and _VERSION_VALUE.fullmatch(v)}
+        found['reported'] = e['timestamp'] / 1000
+        return found
+    return None
+
+
+def read_status(message, stream=None):
+    """A table's status as the catalog tool said it (TAPC), or None."""
+    said = _log_record(message, STATUS_WORD, stream)
+    if said is None or not isinstance(said.get('table', '?'), str):
+        return None
+    return said
 
 
 def _read_requests(start, end, deadline):
@@ -918,7 +973,7 @@ def _read_requests(start, end, deadline):
     out = []
     for page in aws('logs').get_paginator('filter_log_events').paginate(**kw):
         for e in page['events']:
-            r = _record(e['message'])
+            r = _record(e['message'], e.get('logStreamName'))
             if r is not None:
                 out.append((e['timestamp'] // 3600000, r, e.get('eventId') or f"{e['timestamp']}:{e['message']}"))
         if time.time() > deadline:
@@ -984,7 +1039,9 @@ def query_records(hours, budget=20):
     if whole:
         _live['until'] = at
     recs.extend(sorted(_live['seen'].values(), key=lambda r: r.get('t', 0)))
-    return [r for r in recs if r.get('t', since) >= since]
+    # Hours kept before 15 December 2026 were read by the looser rule: the numbers are checked again here.
+    return [r for r in recs if isinstance(r, dict) and all(k not in r or _number(r[k]) for k in RECORD_NUMBERS)
+            and r.get('t', since) >= since]
 
 
 def is_query(r):
@@ -1109,13 +1166,9 @@ def discovery():
     latest = since
     try:
         for e in log_events(f'"{STATUS_WORD}"', since, limit=5000):
-            m, t = e['message'], e['timestamp'] / 1000
-            i = m.find(STATUS_WORD + ' {')
-            if i < 0 or t <= since:
-                continue
-            try:
-                said = json.loads(m[i + len(STATUS_WORD) + 1:])
-            except ValueError:
+            t = e['timestamp'] / 1000
+            said = read_status(e['message'], e.get('logStreamName'))
+            if said is None or t <= since:
                 continue
             said['at'] = t
             held['tables'][said.get('table', '?')] = said
@@ -1333,14 +1386,7 @@ def view_components(params):
     oldest = min(d['createdAt'].timestamp() for d in svc['deployments']) - 600
 
     def reported():
-        found = None
-        for e in reversed(log_events(f'"{VERSION_WORD}"', oldest)):
-            i = e['message'].find(VERSION_WORD + ' {')
-            if i >= 0:
-                found = json.loads(e['message'][i + len(VERSION_WORD) + 1:])
-                found['reported'] = e['timestamp'] / 1000
-                break
-        return {'versions': found, 'task': svc['taskDefinition']}
+        return {'versions': read_versions(log_events(f'"{VERSION_WORD}"', oldest)), 'task': svc['taskDefinition']}
 
     versions = None
     try:

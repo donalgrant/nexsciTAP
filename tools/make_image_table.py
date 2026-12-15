@@ -35,19 +35,34 @@ for a collection of several missions.
 
 import argparse
 import csv
-import gzip
 import json
 import math
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 import warnings
+import zlib
 
 BLOCK = 2880
 MAX_HDUS = 500
-GZIP_LIMIT = 2 * 1024 ** 3          # a gzipped file is read whole;  not beyond this
+# A gzipped file cannot be read in part:  it is fetched whole and opened in memory, and neither its
+# packed size nor what it opens to may pass this.  (The gzipped images of COSMOS are a few megabytes.)
+GZIP_LIMIT = 256 * 1024 ** 2
+# What is asked of an archive for one listed file, and how long one answer may take.  The files and
+# the hosts that serve them are somebody else's:  an answer is read only as far as was asked, a
+# server that sends a byte now and then is given up on, and one file cannot keep the task asking.
+WHOLE_ALLOWANCE = 1024 ** 2         # an archive that sends the whole file for a part:  taken if the file is no more than this beyond the part
+FETCH_SECONDS = 120                 # one answer, redirects and all;  a second more for each megabyte asked
+FILE_REQUESTS = 1500                # requests for one file (500 header-data units need about 1,000)
+FILE_BYTES = 64 * 1024 ** 2         # bytes fetched for one file's headers (a gzipped file, fetched whole, has GZIP_LIMIT more)
+AXES_MOST = 7                       # NAXIS of an image:  a radio map has 4;  the coordinate library allots by the square
+WCS_AXES_MOST = 9                   # the highest axis number a coordinate keyword may name
+EXPTIME_MOST = 1e9                  # seconds;  thirty years
+MJD_RANGE = (10000, 100000)         # 1886 to 2132
+REPORT_TEXT = 300                   # characters of one line of the report that came from a file or a server
 
 CHECKS = [
     ('fits', 'Each file is FITS', 'Every file opens as FITS and its headers end properly.'),
@@ -114,6 +129,12 @@ COLUMNS = [   # name, unit, ucd, description
     ('file_etag', '', 'meta.checksum', 'The stored file\'s tag, which changes if its bytes do'),
     ('distortion_dropped', '', 'meta.code', '1 if distortion terms in the header were set aside as not meant for this image'),
 ]
+# What a mapping's "constants" may set:  what describes the observations.  Never a column this tool
+# works out from the file (where it is, what it is called, its footprint), which the checks rest on.
+CONSTANT_SETS = ('obs_id', 'target_name', 's_resolution', 't_min', 't_max', 't_exptime', 't_resolution', 't_xel',
+                 'em_min', 'em_max', 'em_res_power', 'em_xel', 'o_ucd', 'pol_states', 'pol_xel',
+                 'facility_name', 'instrument_name', 'filter', 'bunit')
+MAPPING_TEXT = 200                  # characters of one value of a mapping
 REQUIRED = ('obs_publisher_did', 'obs_collection', 'obs_id', 'dataproduct_type', 'calib_level',
             'access_url', 'access_format', 's_ra', 's_dec', 's_fov', 's_region')
 # What an entry of a mapping's "bands" may set for the files it matches.  The wavelengths first, which no
@@ -129,6 +150,13 @@ class Problem(Exception):
     def __init__(self, check, text):
         super().__init__(text)
         self.check = check
+
+
+def _plain(text, most=None):
+    """Text from a file or a server, for the report:  printable characters only, and no longer than a line."""
+    most = most or REPORT_TEXT
+    text = ''.join(c if c.isprintable() else ' ' for c in str(text))
+    return text if len(text) <= most else text[:most - 3] + '...'
 
 
 # --- where the files are -------------------------------------------------------------------------------
@@ -156,6 +184,18 @@ class LocalSource:
 
 
 _checked_hosts = {}
+# IPv6 forms that carry an IPv4 address inside them, which the library's "is it global" does not all
+# refuse:  NAT64, the old "IPv4-compatible" form, 6to4 and Teredo.  Whatever the address inside, none is read.
+_IPV4_INSIDE = ('64:ff9b::/96', '::/96', '2002::/16', '2001::/32')
+
+
+def _is_public(ip):
+    """Is this address (an ipaddress object) one on the public Internet?"""
+    import ipaddress
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    if ip.version == 6 and any(ip in ipaddress.ip_network(n) for n in _IPV4_INSIDE):
+        return False
+    return bool(ip.is_global)
 
 
 def public_host(url):
@@ -177,8 +217,7 @@ def public_host(url):
     if host not in _checked_hosts:
         try:
             found = [ipaddress.ip_address(i[4][0].split('%')[0]) for i in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
-            found = [getattr(ip, 'ipv4_mapped', None) or ip for ip in found]
-            _checked_hosts[host] = bool(found) and all(ip.is_global for ip in found)
+            _checked_hosts[host] = bool(found) and all(_is_public(ip) for ip in found)
         except (OSError, ValueError):
             _checked_hosts[host] = False
     return _checked_hosts[host]
@@ -195,10 +234,10 @@ def _public_addresses(host, port):
     found = [getattr(ip, 'ipv4_mapped', None) or ip for ip in found]
     if os.environ.get('IMAGE_HOSTS_PRIVATE') == '1':
         return [str(ip) for ip in found]
-    return [str(ip) for ip in found] if found and all(ip.is_global for ip in found) else []
+    return [str(ip) for ip in found] if found and all(_is_public(ip) for ip in found) else []
 
 
-def get_public(url, headers, timeout=120, hops=5):
+def get_public(url, headers, timeout=30, hops=5, most=None, first=0, seconds=None):
     """
     (status, headers, body, the address that answered) for a listed file, redirects followed by hand.
     At each address the host is resolved once, every answer must be a public address, and the
@@ -206,11 +245,20 @@ def get_public(url, headers, timeout=120, hops=5):
     answer;  the library then resolved the name again to connect, so a name could answer one way for
     the look and another for the call, and reach an address inside the deployment (found by a
     reviewer that was not Claude, 14 December 2026).
+
+    No more than 'most' bytes of a part are read (everything, if None).  An archive that answers with
+    the whole file (200) is read as far as the part asked for, which starts at 'first', and refused if
+    the file is more than WHOLE_ALLOWANCE longer than that.  The whole call, redirects and all, has
+    'seconds' (FETCH_SECONDS):  at the deadline the connection is shut, whatever it was waiting for.
     """
     import http.client
     import socket
     import ssl
+    import threading
     from urllib.parse import urljoin, urlsplit
+    seconds = seconds or FETCH_SECONDS
+    until = time.monotonic() + seconds
+    late = Problem('fits', f'Its archive took too long to answer (over {seconds:.0f} seconds), and was given up on.')
     for _ in range(hops + 1):
         parts = urlsplit(url)
         scheme, host = parts.scheme.lower(), parts.hostname
@@ -220,14 +268,31 @@ def get_public(url, headers, timeout=120, hops=5):
         found = _public_addresses(host, port)
         if not found:
             raise Problem('fits', 'Its address, or one it redirects to, is not on the public Internet, and is not read.')
-        sock = socket.create_connection((found[0], port), timeout=timeout)
-        if scheme == 'https':
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-            conn = http.client.HTTPSConnection(host, port, timeout=timeout)
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=timeout)
-        conn.sock = sock
+        left = until - time.monotonic()
+        if left <= 0:
+            raise late
+        held, conn = [], None
+
+        def shut():                                 # the deadline:  whatever the connection waits for, it ends
+            for sock in held:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        clock = threading.Timer(left, shut)
+        clock.daemon = True
         try:
+            sock = socket.create_connection((found[0], port), timeout=min(timeout, left))
+            held.append(sock)
+            clock.start()
+            if scheme == 'https':
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+                held[:] = [sock]
+                sock.do_handshake()
+                conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.sock = sock
             conn.request('GET', (parts.path or '/') + ('?' + parts.query if parts.query else ''), headers=headers)
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308) and r.headers.get('Location'):
@@ -235,9 +300,44 @@ def get_public(url, headers, timeout=120, hops=5):
                 continue
             if r.status not in (200, 206):
                 raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, None)
-            return r.status, r.headers, r.read(), url
+            want = most
+            if r.status == 200 and most is not None:
+                # The range was not honored and the whole file is coming.  A small file is taken;  a large
+                # one is not read through for the sake of a part of it.
+                want = first + most + WHOLE_ALLOWANCE
+                said = r.headers.get('Content-Length') or ''
+                if said.isdigit() and int(said) > want:
+                    raise Problem('fits', f'Its archive answered with the whole file ({int(said):,} bytes) where a part was asked for.  '
+                                          'This tool reads headers by parts;  the archive must serve byte ranges.')
+            got, n = [], 0
+            while want is None or n < want + (1 if r.status == 200 else 0):
+                piece = r.read1(65536 if want is None else min(65536, want + 1 - n))
+                if not piece:
+                    break
+                got.append(piece)
+                n += len(piece)
+            if time.monotonic() >= until:
+                raise late
+            if r.status == 200 and want is not None and n > want:
+                raise Problem('fits', 'Its archive answered with the whole file where a part was asked for, and the file is large.  '
+                                      'This tool reads headers by parts;  the archive must serve byte ranges.')
+            body = b''.join(got)
+            return r.status, r.headers, (body if want is None or r.status == 200 else body[:want]), url
+        except Problem:
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            if time.monotonic() >= until and not isinstance(e, urllib.error.HTTPError):
+                raise late
+            raise
         finally:
-            conn.close()
+            clock.cancel()
+            if conn is not None:
+                conn.close()
+            for sock in held:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
     raise Problem('fits', 'Its address redirects too many times.')
 
 
@@ -263,14 +363,30 @@ class UrlSource:
     def read(self, f, a, b):
         if not public_host(f['address']):
             raise Problem('fits', 'Its address is not one on the public Internet, and is not read.')
-        status, said, body, _ = get_public(f['address'], {'Range': f'bytes={a}-{b}', 'User-Agent': 'aiab-image-ingest'})
+        asked = b - a + 1
+        # One file's share of the task:  so many requests and so many bytes, and then it has failed.
+        budget = FILE_BYTES + (GZIP_LIMIT if f['name'].lower().endswith('.gz') else 0)
+        f['requests'] = f.get('requests', 0) + 1
+        if f['requests'] > FILE_REQUESTS:
+            raise Problem('fits', f'Reading its headers took more than {FILE_REQUESTS:,} requests to its archive.  It was given up on.')
+        if f.get('fetched', 0) + asked > budget:
+            raise Problem('fits', f'Reading its headers took more than {budget:,} bytes from its archive.  It was given up on.')
+        status, said, body, _ = get_public(f['address'], {'Range': f'bytes={a}-{b}', 'User-Agent': 'aiab-image-ingest'},
+                                           most=asked, first=a, seconds=FETCH_SECONDS + asked / 1e6)
+        f['fetched'] = f.get('fetched', 0) + len(body)
         total = (said.get('Content-Range') or '').rsplit('/', 1)[-1]
-        if total.isdigit():
+        if total.isascii() and total.isdigit():
             f['size'] = int(total)
         elif status == 200 and (said.get('Content-Length') or '').isdigit():
             f['size'] = int(said['Content-Length'])      # the server ignored the range
         f['etag'] = (said.get('ETag') or '').strip('"')
-        return body[a:b + 1] if status == 200 else body
+        if status == 200:
+            return body[a:b + 1]
+        if len(body) < asked and not (f.get('size') is not None and a + len(body) >= f['size']):
+            # A part shorter than asked is the end of the file or it is a fault.  Asking again for the
+            # rest, a byte at a time if the archive likes, has no end.
+            raise Problem('fits', f'Its archive sent fewer bytes than were asked for ({len(body):,} of {asked:,}) and not because the file ends there.')
+        return body
 
     def url(self, f, base):
         return f['address']
@@ -338,12 +454,37 @@ def _data_bytes(h):
     return -(-n // BLOCK) * BLOCK
 
 
+def _gunzip(packed, most):
+    """A gzipped file opened, but not beyond 'most' bytes:  a few kilobytes can be made to open to gigabytes."""
+    out, n, rest = [], 0, packed
+    try:
+        while rest:
+            d = zlib.decompressobj(31)
+            while rest and not d.eof:
+                piece = d.decompress(rest, most + 1 - n)
+                n += len(piece)
+                out.append(piece)
+                if n > most:
+                    raise Problem('fits', f'It is gzipped and opens to more than {most // 1024 ** 2:,} MB, the most this tool opens.  Give it uncompressed.')
+                rest = d.unconsumed_tail
+            if not d.eof:
+                raise Problem('fits', 'It is gzipped and ends before its data do.  It is cut short.')
+            rest = d.unused_data.lstrip(b'\0')       # another member may follow;  padding may
+    except zlib.error as e:
+        raise Problem('fits', f'It is named as gzipped and cannot be opened as gzip: {e}')
+    return b''.join(out)
+
+
 def headers_of(source, f):
     """[(hdu index, header, where its data start, bytes of data)] for every header-data unit of one file."""
     if f['name'].lower().endswith('.gz'):
+        over = Problem('fits', f'A gzipped file can only be read whole, and this one is over {GZIP_LIMIT // 1024 ** 2:,} MB.  Give it uncompressed.')
         if f['size'] and f['size'] > GZIP_LIMIT:
-            raise Problem('fits', 'A gzipped file can only be read whole, and this one is over 2 GB.  Give it uncompressed.')
-        whole = gzip.decompress(source.read(f, 0, (f['size'] or GZIP_LIMIT) - 1))
+            raise over
+        packed = source.read(f, 0, (f['size'] or GZIP_LIMIT) - 1)
+        if f['size'] and f['size'] > GZIP_LIMIT:        # a listed file's size is learned on reading it
+            raise over
+        whole = _gunzip(packed, GZIP_LIMIT)
         read, size = (lambda a, b: whole[a:b + 1]), len(whole)
     else:
         read, size = (lambda a, b: source.read(f, a, b)), None
@@ -385,6 +526,10 @@ def _image_shape(h):
     return dims[0], dims[1]
 
 
+# Keywords that tell the coordinate library how many axes there are:  the count itself, and any keyword numbered by axis.
+_AXIS_KEY = re.compile(r'(?:WCSAXES|C(?:TYPE|UNIT|RVAL|DELT|RPIX|ROTA|NAME|RDER|SYER)(\d+)|(?:PC|CD)(\d+)_(\d+)|P[VS](\d+)_\d+)[A-Z]?$')
+
+
 def _vec(ra, dec):
     ra, dec = math.radians(ra), math.radians(dec)
     return (math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec))
@@ -409,6 +554,19 @@ def geometry(h, shape):
     from astropy.wcs.utils import wcs_to_celestial_frame
     nx, ny = shape
     h = h.copy()
+    # The library allots tables by the square of the number of axes a header names, before it looks at
+    # anything else:  3,000 axes in a header of one block are gigabytes.  So the header is held to a
+    # few axes first.  (As the order of a distortion is, below.)
+    for k in ('NAXIS', 'ZNAXIS'):
+        if k in h and not (isinstance(h[k], int) and 0 <= h[k] <= AXES_MOST):
+            raise Problem('wcs', f'Its header gives {h[k]!r} axes ({k});  this tool takes images of at most {AXES_MOST} axes.')
+    for k in h:
+        m = _AXIS_KEY.match(k)
+        if m and k.startswith('WCSAXES'):
+            if not (isinstance(h[k], int) and 0 <= h[k] <= WCS_AXES_MOST):
+                raise Problem('wcs', f'Its header gives coordinates of {h[k]!r} axes ({k});  this tool takes at most {WCS_AXES_MOST} axes.')
+        elif m and max(int(g) for g in m.groups() if g) > WCS_AXES_MOST:
+            raise Problem('wcs', f'Its header has a coordinate keyword for axis {max(int(g) for g in m.groups() if g)} ({k});  this tool takes at most {WCS_AXES_MOST} axes.')
     sip = [k for k in h if re.match(r'(A|B|AP|BP)_(\d+_\d+|ORDER|DMAX)$', k)]
     # (The library makes tables of the order squared;  the convention has no order over 9.  As TAP/cutout.py.)
     for k in ('A_ORDER', 'B_ORDER', 'AP_ORDER', 'BP_ORDER'):
@@ -456,22 +614,24 @@ def geometry(h, shape):
 
 
 def _mjd(text):
+    """A date or a number from a header as MJD, or None if it is neither, or is no date an image was taken on."""
     from astropy.time import Time
+    lo, hi = MJD_RANGE
     if isinstance(text, (int, float)):
-        return float(text) if 10000 < float(text) < 100000 else None
+        return float(text) if lo < float(text) < hi else None
     text = str(text).strip()
     if not text:
         return None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            return float(Time(text, scale='utc').mjd)
+            v = float(Time(text, scale='utc').mjd)
     except Exception:
         try:
             v = float(text)
-            return v if 10000 < v < 100000 else None
         except ValueError:
             return None
+    return v if lo < v < hi else None             # (a comparison with "not a number" is false)
 
 
 def _first(keys, *headers):
@@ -510,6 +670,8 @@ def rows_of(source, f, settings):
         try:
             exptime = float(exptime) if exptime is not None else None
         except (TypeError, ValueError):
+            exptime = None
+        if exptime is not None and not 0 <= exptime <= EXPTIME_MOST:      # negative, absurd, infinite or not a number
             exptime = None
         t1 = _mjd(_first(kw['t_max'], h, primary))
         if t1 is None and t0 is not None:
@@ -554,18 +716,52 @@ def rows_of(source, f, settings):
 
 # --- the collection ------------------------------------------------------------------------------------
 
+def _mapping_value(what, v):
+    """A value a mapping gives for a column:  a piece of printable text or a finite number, or the mapping is refused."""
+    if isinstance(v, str) and v.isprintable() and len(v) <= MAPPING_TEXT:
+        return
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return
+    raise SystemExit(f'In the mapping, {what} must be a number or a piece of plain text of at most {MAPPING_TEXT} characters.')
+
+
 def settings_from(collection, calib_level=2, mapping=None, base_url=None, authority='aiab'):
-    mapping = mapping or {}
-    keywords = {k: list(mapping.get('keywords', {}).get(k, [])) + v for k, v in KEYWORDS.items()}
-    unknown = set(mapping.get('constants', {})) - {c[0] for c in COLUMNS}
+    mapping = {} if mapping is None else mapping
+    if not isinstance(mapping, dict):
+        raise SystemExit('The mapping must be a JSON object with "keywords", "constants" and "bands".')
+    given, constants, bands = mapping.get('keywords', {}), mapping.get('constants', {}), mapping.get('bands', [])
+    if not isinstance(given, dict) or not isinstance(constants, dict) or not isinstance(bands, list):
+        raise SystemExit('In the mapping, "keywords" and "constants" must be objects and "bands" a list.')
+    for k, v in given.items():
+        if k not in KEYWORDS:
+            raise SystemExit(f'The mapping gives keywords for "{_plain(k, 60)}", which is not read from a keyword.  It may give them for: ' + ', '.join(KEYWORDS))
+        if not isinstance(v, list) or not all(isinstance(x, str) and 0 < len(x) <= 80 for x in v):
+            raise SystemExit(f'In the mapping, the keywords for {k} must be a list of header keyword names.')
+    keywords = {k: list(given.get(k, [])) + v for k, v in KEYWORDS.items()}
+    unknown = set(map(str, constants)) - {c[0] for c in COLUMNS}
     if unknown:
-        raise SystemExit('The mapping gives constants for columns that do not exist: ' + ', '.join(sorted(unknown)))
+        raise SystemExit('The mapping gives constants for columns that do not exist: ' + ', '.join(_plain(u, 60) for u in sorted(unknown)))
+    worked_out = set(constants) - set(CONSTANT_SETS)
+    if worked_out:
+        raise SystemExit('The mapping gives constants for columns this tool works out from each file, which a mapping may not set: '
+                         + ', '.join(sorted(worked_out)) + '.  It may set: ' + ', '.join(CONSTANT_SETS))
+    for k, v in constants.items():
+        _mapping_value(f'the constant for {k}', v)
+    for band in bands:
+        if not isinstance(band, dict) or not isinstance(band.get('match', ''), str):
+            raise SystemExit('In the mapping, each of "bands" must be an object, with "match" a piece of text.')
+        extra = set(band) - set(BAND_SETS) - {'match'}
+        if extra:
+            raise SystemExit('In the mapping, a band may set only ' + ', '.join(BAND_SETS) + ';  not ' + ', '.join(_plain(e, 60) for e in sorted(map(str, extra))))
+        for k in BAND_SETS:
+            if band.get(k) is not None:
+                _mapping_value(f'{k} of the band "{_plain(band.get("match", ""), 60)}"', band[k])
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}', collection or ''):
         raise SystemExit('The collection name must be 1 to 63 letters, digits, ".", "_" or "-".')
     if int(calib_level) not in (0, 1, 2, 3, 4):
         raise SystemExit('The calibration level is 0 to 4.')
-    return {'collection': collection, 'calib_level': int(calib_level), 'keywords': keywords, 'bands': mapping.get('bands', []),
-            'constants': mapping.get('constants', {}), 'base_url': base_url, 'authority': authority}
+    return {'collection': collection, 'calib_level': int(calib_level), 'keywords': keywords, 'bands': bands,
+            'constants': constants, 'base_url': base_url, 'authority': authority}
 
 
 def describe(source, settings, skip_bad=False, workers=8, log=print):
@@ -584,7 +780,7 @@ def describe(source, settings, skip_bad=False, workers=8, log=print):
         except Problem as e:
             return f, None, e
         except Exception as e:                      # a file this code did not foresee is that file's failure
-            return f, None, Problem('fits', f'{type(e).__name__}: {str(e)[:200]}')
+            return f, None, Problem('fits', f'{type(e).__name__}: {str(e)[:REPORT_TEXT]}')
 
     rows, companions = [], 0
     with cf.ThreadPoolExecutor(workers) as pool:
@@ -593,8 +789,8 @@ def describe(source, settings, skip_bad=False, workers=8, log=print):
                 c = checks[bad.check]
                 c['status'], c['failed'] = 'fail', c['failed'] + 1
                 if len(c['examples']) < 10:
-                    c['examples'].append(f"{f['name']}: {bad}")
-                report['left_out'].append(f['name'])
+                    c['examples'].append(_plain(f"{_plain(f['name'], REPORT_TEXT // 3)}: {bad}"))
+                report['left_out'].append(_plain(f['name']))
             else:
                 rows += got[0]
                 companions += len(got[1])
@@ -605,11 +801,11 @@ def describe(source, settings, skip_bad=False, workers=8, log=print):
     for r in rows:
         key = (r['file'], r['hdu'])
         if key in seen:
-            twice.append(f"{r['file']}[{r['hdu']}]")
+            twice.append(_plain(f"{r['file']}[{r['hdu']}]"))
         seen.add(key)
     if twice:
         checks['unique'].update(status='fail', failed=len(twice), examples=twice[:10])
-    empty = [f"{r['file']}[{r['hdu']}]: no {k}" for r in rows for k in REQUIRED if r.get(k) in (None, '')]
+    empty = [_plain(f"{r['file']}[{r['hdu']}]: no {k}") for r in rows for k in REQUIRED if r.get(k) in (None, '')]
     if empty:
         checks['obscore'].update(status='fail', failed=len(empty), examples=empty[:10])
 

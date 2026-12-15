@@ -233,7 +233,7 @@ def test_the_request_log_is_read_once_an_hour(panel, monkeypatch):
 
         def paginate(self, **kw):
             asked.append((kw['startTime'] // 3600000, (kw['endTime'] + 1) // 3600000))
-            got = [{'timestamp': int(t * 1000), 'message': 'x TAPQ ' + json.dumps(r)}
+            got = [{'timestamp': int(t * 1000), 'message': 'TAPQ ' + json.dumps(r)}
                    for t, r in lines if kw['startTime'] <= t * 1000 <= kw['endTime']]
             return [{'events': got[:3]}, {'events': got[3:]}]
 

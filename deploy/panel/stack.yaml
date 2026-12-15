@@ -1029,6 +1029,28 @@ Resources:
         SigningBehavior: always
         SigningProtocol: sigv4
 
+  # What every answer of the panel carries.  Script in the panel's page is an administrator, and the
+  # page draws text that others wrote (queries, names, descriptions, log lines), so the policy lets
+  # script run only from the panel's own files (site/panel.js): markup that slipped into the page
+  # cannot run, and there is no inline script or handler attribute for it to imitate.  The page asks
+  # its own /api/, Cognito's sign-in host for its token (/oauth2/token; the sign-in and sign-out pages
+  # themselves are navigation, which needs no entry), and this stack's bucket for an upload's signed
+  # address.  Nothing may frame the panel.  A new host in the page's script needs a place here.
+  PageHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub ${AWS::StackName}-page-headers
+        Comment: Security headers of the Archive in a Box control panel
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: !Sub "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://${UsersDomain}.auth.${AWS::Region}.amazoncognito.com https://${Bucket}.s3.${AWS::Region}.amazonaws.com; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+          ContentTypeOptions: {Override: true}
+          FrameOptions: {Override: true, FrameOption: DENY}
+          ReferrerPolicy: {Override: true, ReferrerPolicy: no-referrer}
+          StrictTransportSecurity: {Override: true, AccessControlMaxAgeSec: 31536000, IncludeSubdomains: false, Preload: false}
+
   FunctionAccess:
     Type: AWS::CloudFront::OriginAccessControl
     Properties:
@@ -1072,6 +1094,7 @@ Resources:
           AllowedMethods: [GET, HEAD]
           Compress: true
           CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad            # managed: CachingDisabled
+          ResponseHeadersPolicyId: !Ref PageHeaders
           FunctionAssociations:
             - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
         CacheBehaviors:
@@ -1082,6 +1105,7 @@ Resources:
             Compress: true
             CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
             OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # managed: AllViewerExceptHostHeader
+            ResponseHeadersPolicyId: !Ref PageHeaders
             FunctionAssociations:
               - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
 

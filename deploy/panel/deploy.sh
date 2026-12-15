@@ -109,6 +109,16 @@ if [ -n "${ALERT_EMAIL:-}" ]; then PARAMS+=("AlertEmail=$ALERT_EMAIL"); fi
 if [ -n "${DOMAIN_NAME+x}" ]; then PARAMS+=("DomainName=$DOMAIN_NAME" "CertificateArn=${CERTIFICATE_ARN:-}"); fi
 if [ $# -ge 2 ]; then PARAMS+=("PanelSecret=$2"); fi
 
+# The page first, when the panel already exists:  the page works with the stack's
+# old response headers and with its new ones, and an old page may not work with new
+# ones (15 December 2026:  the page's script moved out of it to satisfy a policy
+# that refuses a script written into a page).
+HAVE=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+    --query "Stacks[0].Outputs[?OutputKey=='Bucket'].OutputValue" --output text 2>/dev/null || true)
+if [ -n "$HAVE" ] && [ "$HAVE" != "None" ]; then
+    aws s3 sync site "s3://$HAVE/site/" --cache-control no-cache --exclude commit.txt
+fi
+
 aws cloudformation deploy --stack-name "$STACK" --template-file "$OUT/packaged.yaml" \
     --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
     --tags Project=archive-in-a-box-pilot --parameter-overrides "${PARAMS[@]}"

@@ -41,7 +41,7 @@ import sys
 
 import duckdb
 import votable_metadata
-from make_parquet_catalog import clean, read_schema, row_group_size
+from make_parquet_catalog import META_MOST, clean, lit, q, read_schema, row_group_size, tidy, tidy_meta
 
 
 def main():
@@ -78,7 +78,10 @@ def main():
         sys.exit('OUTPUT_DIR must not be the input folder.')
     os.makedirs(args.output_dir, exist_ok=True)
 
-    cols = [(r[0], r[1]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{prefix}/*.parquet')").fetchall()]
+    # A folder's name, a file's and a column's go into the SQL as text and as names, quotes doubled (lit and q):
+    # a catalog placed in the bucket by hand need not have the names the converter would have given it.
+    pattern = lit(prefix + '/*.parquet')
+    cols = [(r[0], r[1]) for r in con.execute(f'DESCRIBE SELECT * FROM read_parquet({pattern})').fetchall()]
     have = [c for c, _ in cols]
     for old, new in renames.items():
         if old not in have:
@@ -92,7 +95,7 @@ def main():
                      f'and not a word ADQL keeps for itself);  "{clean(new)}" would do.')
         if new in have or list(renames.values()).count(new) > 1:
             sys.exit(f'There is already a column "{new}".')
-    select = '*' + (' RENAME (' + ', '.join(f'"{o}" AS "{n}"' for o, n in renames.items()) + ')' if renames else '')
+    select = '*' + (' RENAME (' + ', '.join(f'{q(o)} AS {q(n)}' for o, n in renames.items()) + ')' if renames else '')
     cols = [(renames.get(c, c), t) for c, t in cols]
 
     # What the files say already, which the schema file adds to or replaces.
@@ -101,7 +104,7 @@ def main():
     was_table, was = votable_metadata.parse(bytes(row[0]).decode('utf-8', 'replace')) if row else ('', {})
     was = {renames.get(c, c): m for c, m in was.items()}
 
-    meta = {c: {**was.get(c, {}), **declared.get(c.lower(), {})} for c, _ in cols}
+    meta = {c: tidy_meta({**was.get(c, {}), **declared.get(c.lower(), {})}) for c, _ in cols}
     for pos in ('ra', 'dec'):
         if pos in meta:
             meta[pos].setdefault('unit', 'deg')
@@ -111,15 +114,20 @@ def main():
 
     text_cols = [c for c, t in cols if t.upper() == 'VARCHAR']
     if text_cols:
-        widths = con.execute('SELECT ' + ', '.join(f'max(length("{c}"))' for c in text_cols)
-                             + f" FROM (SELECT {select} FROM read_parquet('{prefix}/*.parquet'))").fetchone()
+        widths = con.execute('SELECT ' + ', '.join(f'max(length({q(c)}))' for c in text_cols)
+                             + f' FROM (SELECT {select} FROM read_parquet({pattern}))').fetchone()
         for c, w in zip(text_cols, widths):
             meta[c]['width'] = max(1, w or 1)
 
-    description = was_table if args.description is None else args.description
+    description = tidy(was_table if args.description is None else args.description, META_MOST['description'])
     votable = votable_metadata.build([(c, t, meta[c]) for c, t in cols], description)
-    kv = (f"KV_METADATA {{'{votable_metadata.VERSION_KEY}': '1.0', "
-          f"'{votable_metadata.CONTENT_KEY}': '{votable.replace(chr(39), chr(39) * 2)}'}}")
+    # Read back as the service will read it;  the counts printed at the end are of that.
+    back = votable_metadata.parse(votable)[1]
+    if set(back) != {c for c, _ in cols}:
+        sys.exit('The units and descriptions of the columns could not be read back from what was to be written '
+                 '(a column\'s name may hold a character XML cannot carry).  Nothing was written.')
+    kv = (f"KV_METADATA {{{lit(votable_metadata.VERSION_KEY)}: '1.0', "
+          f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}}}")
 
     for path in files:
         # The row groups are what make positional searches fast; keep their size unless asked.
@@ -130,8 +138,8 @@ def main():
         else:
             group = con.execute('SELECT max(row_group_num_rows) FROM parquet_metadata(?)', [path]).fetchone()[0]
         out = os.path.join(args.output_dir, os.path.basename(path))
-        con.execute(f"""COPY (SELECT {select} FROM read_parquet('{path}'))
-                        TO '{out}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {group}, {kv})""")
+        con.execute(f"""COPY (SELECT {select} FROM read_parquet({lit(path)}))
+                        TO {lit(out)} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {int(group)}, {kv})""")
         rows = con.execute('SELECT count(*) FROM read_parquet(?)', [out]).fetchone()[0]
         print(f'{os.path.basename(path)}: {rows:,} rows' + (f', {group:,} to a row group' if args.row_group else ''), flush=True)
 
@@ -139,8 +147,8 @@ def main():
     unknown = sorted(set(declared) - {c.lower() for c in named})
     if renames:
         print('renamed: ' + ', '.join(f'{o} -> {n}' for o, n in renames.items()))
-    described = sum(1 for c in named if meta[c].get('description'))
-    with_unit = sum(1 for c in named if meta[c].get('unit'))
+    described = sum(1 for c in named if back[c].get('description'))
+    with_unit = sum(1 for c in named if back[c].get('unit'))
     print(f'{described} of {len(named)} columns have a description, {with_unit} a unit'
           + (f';  {len(unknown)} columns in {args.schema} are not in the catalog' if unknown else ''))
 
