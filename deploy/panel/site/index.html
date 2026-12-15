@@ -562,3 +562,505 @@ VIEW.Watch = async function (fresh) {
 // ---- People:  the service's accounts and every access token (panel.py, view_people) ----
 const PERSON_STATE = {FORCE_CHANGE_PASSWORD: 'invited, not signed in yet', CONFIRMED: 'signed in', RESET_REQUIRED: 'must reset the password'};
 const ymd = (t) => t ? new Date(t * 1000).toLocaleDateString('en-CA') : '';     // year-month-day, local
+VIEW.People = async function (fresh) {
+  const p = await get('people', null, fresh);
+  if (!p.configured) return '<div class="notice">The panel is not told of the people\'s pool or the store of tokens.  Deploy the panel again after stack aiab-people exists (deploy.sh finds both).</div>';
+  const count = {};
+  p.tokens.forEach((t) => { if (!t.expired) count[t.user] = (count[t.user] || 0) + 1; });
+  setTimeout(() => {
+    const inv = $('#pinvite');
+    if (inv) inv.onclick = () => {
+      const email = $('#pemail').value.trim(), groups = $('#pgroups').value.trim();
+      if (!email) { toast('Give the email address first.'); return; }
+      if (!confirm(`Invite ${email}${groups ? ' into ' + groups : ''}?\n\nCognito emails them a temporary password, good for seven days, and the address of the account page.`)) return;
+      act({action: 'people', do: 'invite', email, groups}, (o) => `Invited ${o.invited}.  The email is on its way.`);
+    };
+    document.querySelectorAll('[data-pgroups]').forEach((b) => { b.onclick = () => {
+      const email = b.dataset.pgroups, now = b.dataset.now;
+      const text = prompt(`Groups of ${email}, separated by spaces (letters, digits, _ and -).  Empty for none.\n\nTheir tokens get the new groups;  their sign-in on the account page does at its next sign-in.`, now);
+      if (text === null || text.trim() === now) return;
+      act({action: 'people', do: 'groups', email, groups: text}, (o) => `${o.email}:  ${o.groups.join(', ') || 'no groups'}.  ${o.tokens} token${o.tokens === 1 ? '' : 's'} changed.`);
+    }; });
+    document.querySelectorAll('[data-presend]').forEach((b) => { b.onclick = () => {
+      if (confirm(`Send ${b.dataset.presend} the invitation again, with a new temporary password?`)) act({action: 'people', do: 'resend', email: b.dataset.presend}, (o) => `Invitation sent again to ${o.reinvited}.`);
+    }; });
+    document.querySelectorAll('[data-premove]').forEach((b) => { b.onclick = () => {
+      const email = b.dataset.premove;
+      if (prompt(`Remove ${email}?  Their account goes, and every token of theirs is revoked.  This cannot be undone.\n\nType their email address to confirm.`) !== email) { toast('Not removed.'); return; }
+      act({action: 'people', do: 'remove', email, confirm: email}, (o) => `Removed ${o.removed} and ${o.tokens} token${o.tokens === 1 ? '' : 's'}.`);
+    }; });
+    const rs = $('#prestore');
+    if (rs) rs.onclick = () => {
+      const day = prompt('Put back the tokens of the backup that the store does not hold?\n\nNothing in the store is changed, and a token past its end stays out.  A token revoked after the copy was made comes back with it.\n\nGive a day (YYYY-MM-DD) to use that day\'s copy, or leave this empty for the latest.', '');
+      if (day === null) return;
+      if (prompt('Type the word restore to confirm.') !== 'restore') { toast('Nothing put back.'); return; }
+      act({action: 'people', do: 'restoretokens', confirm: 'restore', day: day.trim()}, (o) => `Put back ${o.restored} of the ${o.of} tokens in the backup of ${o.day}.  The door knows them within about a minute.`);
+    };
+    document.querySelectorAll('[data-pend]').forEach((b) => { b.onclick = () => {
+      if (confirm(`End session ${b.dataset.pend} of ${b.dataset.of}?  That browser is anonymous to the service within about a minute, until they sign in again.`)) act({action: 'people', do: 'endsession', id: b.dataset.pend}, (o) => `Ended session ${o.ended} of ${o.of}.`);
+    }; });
+    document.querySelectorAll('[data-pdelgroup]').forEach((b) => { b.onclick = () => {
+      if (confirm(`Delete the group ${b.dataset.pdelgroup}?  Nobody is in it and no table is open to it.`)) act({action: 'people', do: 'delgroup', group: b.dataset.pdelgroup}, (o) => `Deleted the group ${o.deleted}.`);
+    }; });
+    document.querySelectorAll('[data-prevoke]').forEach((b) => { b.onclick = () => {
+      if (confirm(`Revoke token ${b.dataset.prevoke} of ${b.dataset.of}?  Whatever uses it is refused within about a minute.`)) act({action: 'people', do: 'revoke', id: b.dataset.prevoke}, (o) => `Revoked ${o.revoked} of ${o.of}.`);
+    }; });
+  });
+  const people = p.people.length ? '<div class="scroll"><table><tr><th>Person</th><th>State</th><th>Groups</th><th class="num">Tokens in force</th><th>Invited</th><th></th></tr>' +
+    p.people.map((x) => `<tr><td class="mono">${esc(x.email)}</td><td>${esc(PERSON_STATE[x.status] || x.status)}${x.enabled ? '' : ' <span class="warnText">(disabled)</span>'}</td>` +
+      `<td class="mono">${esc(x.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="num">${count[x.email] || 0}</td><td class="note" style="white-space:nowrap">${ymd(x.created)}</td>` +
+      `<td style="white-space:nowrap"><button class="sm" data-pgroups="${esc(x.email)}" data-now="${esc(x.groups.join(' '))}">Groups</button>` +
+      `${x.status === 'FORCE_CHANGE_PASSWORD' ? ` <button class="sm" data-presend="${esc(x.email)}">Invite again</button>` : ''} <button class="sm" data-premove="${esc(x.email)}">Remove</button></td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No one has an account yet.</p>';
+  const tokens = p.tokens.length ? '<div class="scroll"><table><tr><th>Owner</th><th>Name</th><th>Groups</th><th>Made</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
+    p.tokens.map((t) => `<tr><td class="mono">${esc(t.user)}</td><td>${esc(t.name)}</td><td class="mono">${esc((t.groups || []).join(', '))}</td><td class="note" style="white-space:nowrap">${ymd(t.made)}</td>` +
+      `<td class="${t.expired ? 'badText' : 'note'}" style="white-space:nowrap">${t.expired ? 'expired ' : ''}${ymd(t.until)}</td><td class="mono">${esc(t.id)}</td>` +
+      `<td><button class="sm" data-prevoke="${esc(t.id)}" data-of="${esc(t.user)}">Revoke</button></td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No access tokens.</p>';
+  const warn = (w) => (w || []).map((x) => `<div class="warnText">${esc(x)}</div>`).join('');
+  const a = p.access || {groups: [], tables: []};
+  const few = (list) => list.length ? esc(list.slice(0, 4).join(', ')) + (list.length > 4 ? `, and ${list.length - 4} more` : '') : '<span class="note">nobody</span>';
+  const privateTables = a.tables.length ? '<div class="scroll"><table><tr><th>Private table</th><th>Open to the groups</th><th>People who can see it</th><th>Private until</th><th></th></tr>' +
+    a.tables.map((t) => `<tr><td class="mono">${esc(t.table)}</td><td class="mono">${esc(t.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="mono">${few(t.people)}</td><td class="note">${t.until ? esc(t.until) : 'no end'}</td><td>${warn(t.warnings)}</td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No table is private:  every served table is open to everyone who can reach the service.</p>';
+  const groupRows = a.groups.length ? '<div class="scroll"><table><tr><th>Group</th><th>People in it</th><th>Tables it opens</th><th class="num">Tokens</th><th class="num">Sessions</th><th></th><th></th></tr>' +
+    a.groups.map((g) => `<tr><td class="mono">${esc(g.name)}</td><td class="mono">${few(g.people)}</td><td class="mono">${esc(g.tables.join(', ')) || '<span class="note">none</span>'}</td>` +
+      `<td class="num">${g.tokens}</td><td class="num">${g.sessions}</td><td>${warn(g.warnings)}</td>` +
+      `<td>${g.inPool && !g.people.length && !g.tables.length ? `<button class="sm" data-pdelgroup="${esc(g.name)}">Delete</button>` : ''}</td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No groups.  A group is made when it is first named for a person.</p>';
+  const sessions = (p.sessions || []).length ? '<div class="scroll"><table><tr><th>Person</th><th>Groups</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
+    p.sessions.map((x) => `<tr><td class="mono">${esc(x.user)}</td><td class="mono">${esc((x.groups || []).join(', '))}</td><td class="note" style="white-space:nowrap">${when(x.until)}</td><td class="mono">${esc(x.id)}</td>` +
+      `<td><button class="sm" data-pend="${esc(x.id)}" data-of="${esc(x.user)}">End</button></td></tr>`).join('') + '</table></div>'
+    : '<p class="note">Nobody\'s browser is signed in to the service now.</p>';
+  const ACT = {list: 'looked at their tokens', make: 'made a token', revoke: 'revoked a token', session: 'signed in (a browser session)', endsession: 'signed out', end: 'signed out', handoff: 'asked for a sign-in code', redeem: 'used a sign-in code'};
+  const activity = p.activity === null ? '<p class="note">The panel is not told of the store keeper\'s log.</p>'
+    : (p.activity || []).length ? '<div class="scroll"><table><tr><th>When</th><th>Person</th><th>From</th><th>What</th><th></th></tr>' +
+      p.activity.slice(0, 60).map((x) => `<tr><td class="note" style="white-space:nowrap">${when(x.at)}</td><td class="mono">${esc(x.who) || '<span class="note">not signed in</span>'}</td><td class="mono">${esc(x.addr)}</td>` +
+        `<td>${esc(ACT[x.act] || x.act)}</td><td class="${x.status >= 400 ? 'badText' : 'note'}">${x.status >= 400 ? 'refused (' + x.status + ')' : ''}</td></tr>`).join('') + '</table></div>' +
+      (p.activity.length > 60 ? `<p class="note">The latest 60 of ${p.activity.length}.</p>` : '')
+    : '<p class="note">Nothing on the account page in the last 24 hours.</p>';
+  const bk = p.backup;
+  const backup = p.backupProblem ? `<p class="note warnText">${esc(p.backupProblem)}</p>`
+    : !bk ? '<p class="note">No backup has been made yet;  the timer makes one within five minutes.</p>'
+    : `<p>The latest copy was made ${when(bk.at)} and holds ${bk.tokens} token${bk.tokens === 1 ? '' : 's'}.  There are copies for ${bk.days.length} day${bk.days.length === 1 ? '' : 's'}${bk.days.length ? ' (' + esc(bk.days[0]) + ' to ' + esc(bk.days[bk.days.length - 1]) + ')' : ''}.</p>` +
+      (bk.missing ? `<p class="warnText">${bk.missing} token${bk.missing === 1 ? '' : 's'} of that copy ${bk.missing === 1 ? 'is' : 'are'} not in the store now:  revoked since it was made, or lost with the store.</p>` : '') +
+      '<div class="form"><button id="prestore">Put back tokens from the backup</button></div>';
+  return '<div class="card"><h2>Invite a person</h2><div class="form"><input id="pemail" type="email" placeholder="name@example.edu" style="min-width:18em">' +
+    '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><button id="pinvite" class="go">Invite</button></div>' +
+    '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table is opened to (Datasets, Access).</p></div>' +
+    `<div class="card gap"><h2>People (${p.people.length})</h2>${people}<p class="note">An account does not end by itself:  remove a person who has left, and an invitation never taken up.</p></div>` +
+    `<div class="card gap"><h2>Who can see what</h2>${a.problem ? `<p class="note warnText">${esc(a.problem)}</p>` : ''}${privateTables}<h3 style="margin-top:1em">Groups</h3>${groupRows}` +
+    '<p class="note">A private table is seen by the people in any of its groups, and by nobody else.  A group can be deleted once nobody is in it and no table is open to it.  Set a table\'s groups in Datasets (Access), a person\'s groups above.</p></div>' +
+    `<div class="card gap"><h2>Browser sessions (${(p.sessions || []).length})</h2>${sessions}` +
+    '<p class="note">A session starts when a person signs in on the account page and lasts eight hours.  Ending one makes that browser anonymous to the service within about a minute.</p></div>' +
+    `<div class="card gap"><h2>Access tokens (${p.tokens.filter((t) => !t.expired).length} in force)</h2>${tokens}` +
+    '<p class="note">Every token the service\'s door knows, made on the account page or with tools/access_token.py.  Only its hash is kept;  a token cannot be shown again.  Removing a person revokes their tokens.</p></div>' +
+    `<div class="card gap"><h2>Backup of the access tokens</h2>${backup}` +
+    '<p class="note">The tokens live only in the store the service\'s door reads, which goes if the service\'s stack is ever deleted or replaced.  The panel copies them to its own bucket when they change and once a day, and keeps 35 days.  Only what the store holds is copied (a hash, never a token).  Sessions are not copied:  people sign in again.</p></div>' +
+    `<div class="card gap"><h2>On the account page, last 24 hours</h2>${p.activityProblem ? `<p class="note warnText">${esc(p.activityProblem)}</p>` : ''}${activity}` +
+    '<p class="note">Sign-ins, and tokens made and revoked, from the store keeper\'s own record.  Queries are in Activity.</p></div>';
+};
+VIEW.Record = async function (fresh) {
+  const r = await get('record', null, fresh);
+  return '<div class="card"><h2>Record of controls used</h2>' + (r.entries.length ? '<div class="scroll"><table><tr><th>When</th><th>From</th><th>Control</th><th>Detail</th></tr>' +
+    r.entries.map((e) => `<tr><td class="note" style="white-space:nowrap">${when(e.at)}</td><td class="mono">${esc(e.who)}</td><td>${esc(e.action)}</td><td class="mono q">${esc(detail(e))}</td></tr>`).join('') + '</table></div>' : '<p class="note">No control has been used yet.</p>') +
+    '<p class="note">A control is recorded by who was signed in and the address it came from;  entries from before sign-in was added show the address alone.  "schedule" is the panel\'s own timer.</p></div>';
+};
+function detail(e) {
+  const d = e.detail || {};
+  if (d.before !== undefined && d.after !== undefined && typeof d.before !== 'object') return d.before + ' \u2192 ' + d.after + (d.why === 'schedule' ? '  (by the schedule)' : '');
+  return JSON.stringify(d);
+}
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+function bannerCard(s) {
+  const b = s.banner || {}, most = s.bannerMost || 300;
+  setTimeout(() => {
+    const save = $('#bsave'); if (!save) return;
+    const text = $('#btext'), left = $('#bleft');
+    const count = () => { left.textContent = `${text.value.length} of ${most}`; };
+    text.oninput = count; count();
+    save.onclick = () => {
+      const message = text.value.trim();
+      if (!message) { toast('Write the notice first, or use "Take it away".'); return; }
+      act({action: 'banner', message, level: $('#blevel').value},
+        (o) => o.paused ? 'Notice set.  The service is in standby, so it is on the paused page now.' : 'Notice set.  The pages show it within about a minute.');
+    };
+    const clear = $('#bclear');
+    if (clear) clear.onclick = () => act({action: 'banner', message: ''}, () => 'Notice taken away.  It leaves the pages within about a minute.');
+  });
+  const now = b.error ? `<p class="note warnText">The notice could not be read:  ${esc(b.error)}</p>`
+    : b.message ? `<p class="note">Showing now, set ${when(b.set)}.  The Record says by whom.</p>`
+    : '<p class="note">No notice is showing.</p>';
+  return '<div class="card gap"><h2>Notice to users</h2>' + now +
+    `<div class="form"><textarea id="btext" rows="2" maxlength="${most}" style="flex:1;min-width:20em" placeholder="For example:  The archive will be unavailable on Thursday from 9 to 11 am Pacific for maintenance.">${esc(b.message || '')}</textarea></div>` +
+    `<div class="form"><select id="blevel"><option value="info" ${b.level === 'warn' ? '' : 'selected'}>Information (blue)</option><option value="warn" ${b.level === 'warn' ? 'selected' : ''}>Warning (amber)</option></select>` +
+    `<span class="note" id="bleft"></span><button id="bsave">Show this notice</button>${b.message ? '<button id="bclear">Take it away</button>' : ''}</div>` +
+    '<p class="note">A strip across the top of the front page, the examples page and Firefly, as plain text.  In standby it is on the paused page.  It is not sent to TAP clients such as pyvo or TOPCAT.</p></div>';
+}
+function scheduleCard(s) {
+  const c = s.schedule || {};
+  setTimeout(() => {
+    const b = $('#ssave'); if (!b) return;
+    b.onclick = () => act({action: 'schedule', enabled: $('#son').checked, days: DAYS.map((d, i) => $('#sd' + i).checked ? i : -1).filter((i) => i >= 0),
+      start: $('#sstart').value, end: $('#send').value, tz: $('#stz').value, count: +$('#scount').value},
+      (o) => o.schedule.enabled ? 'Schedule saved.  It acts at its next start or stop time.' : 'Schedule saved, and switched off.');
+  });
+  const now = !c.enabled ? 'No schedule:  the service runs until it is put in standby.' : `By the schedule the service should be ${s.scheduleNow === 'run' ? 'running' : 'in standby'} now.  A change made by hand stands until the schedule's next start or stop time.`;
+  return '<div class="card gap"><h2>Standby schedule</h2><div class="form">' +
+    `<label class="d"><input type="checkbox" id="son" ${c.enabled ? 'checked' : ''}> Run only</label>` +
+    DAYS.map((d, i) => `<label class="d"><input type="checkbox" id="sd${i}" ${(c.days || []).includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
+    `<span>from <input type="time" id="sstart" value="${esc(c.start || '07:00')}"> to <input type="time" id="send" value="${esc(c.end || '19:00')}"></span>` +
+    `<select id="stz">${['America/Los_Angeles', 'America/Denver', 'America/Chicago', 'America/New_York', 'UTC', 'Europe/London', 'Europe/Paris'].map((z) => `<option ${z === c.tz ? 'selected' : ''}>${z}</option>`).join('')}</select>` +
+    `<span>with <select id="scount">${Array.from({length: s.taskCap}, (_, i) => `<option ${i + 1 === (c.count || 1) ? 'selected' : ''}>${i + 1}</option>`).join('')}</select> task(s)</span>` +
+    `<button id="ssave">Save</button></div><p class="note">${now}  Outside those hours the service is in standby.  The timer looks every five minutes.</p></div>`;
+}
+function stampText(v) { const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)/.exec(v); return m ? `${m[2]}/${m[3]} ${m[4]}:${m[5]} UTC${v.endsWith('removed') ? ' (removed)' : ''}` : v; }
+function incomingBlock(d) {
+  const area = d.uploadArea || '', list = d.incoming || [];
+  return '<details class="gap" ' + (list.length ? 'open' : '') + '><summary>A file too large for the browser, or already on a machine with the AWS command line</summary>' +
+    '<p class="note gap">Copy it to the incoming area yourself, then start the conversion here.  Fill in the table name and the other fields above first;  they apply to whichever item you convert.</p>' +
+    `<p class="note">One file:</p><div class="log">aws s3 cp MY_TABLE.csv ${esc(area)}</div>` +
+    `<p class="note gap">Several CSV files, or several Parquet files, that together are one table:</p><div class="log">aws s3 cp MY_FOLDER ${esc(area)}MY_TABLE/ --recursive</div>` +
+    '<p class="note gap">The command line sends a large file in parts, so there is no 5 GB limit.  Files left in the incoming area are deleted after seven days.</p>' +
+    (list.length ? '<table class="gap"><tr><th>In the incoming area</th><th class="num">Size</th><th>Copied</th><th></th></tr>' +
+      list.map((x) => `<tr><td class="mono">${esc(x.name)}${x.files ? ` <span class="note">${x.files} file${x.files === 1 ? '' : 's'}</span>` : ''}</td><td class="num">${bytes(x.bytes)}</td><td class="note">${when(x.modified)}</td><td><button class="sm" data-incoming="${esc(x.key)}">Convert this</button></td></tr>`).join('') + '</table>'
+      : '<p class="note gap">Nothing is in the incoming area now.  <a href="#" id="increfresh">Look again</a></p>') + '</details>';
+}
+// An image collection:  FITS files described as a table with a row for each image.  The files are a folder
+// in the incoming area, which the conversion copies into the bucket, or a list of addresses, which stay put.
+function imageCard(d) {
+  const area = d.uploadArea || '', folders = (d.incoming || []).filter((x) => x.name.endsWith('/'));
+  return '<div class="card gap"><h2>Add an image collection</h2><div class="form">' +
+    '<label>Table name <input id="iname" size="18" placeholder="my_images"></label>' +
+    '<label>Collection <input id="icoll" size="14" placeholder="as users know it"></label>' +
+    '<label>Calibration level <select id="ilevel"><option value="0">0  raw, instrument format</option><option value="1">1  raw, standard format</option>' +
+    '<option value="2" selected>2  calibrated</option><option value="3">3  mosaics and other products</option><option value="4">4  analysis products</option></select></label>' +
+    '<label>Mapping (optional) <input type="file" id="imap" accept=".json"></label></div>' +
+    '<div class="form" style="margin-top:10px"><label style="flex:1">Description <input id="idesc" style="width:100%" placeholder="What the images are, shown to users"></label>' +
+    '<label class="check"><input type="checkbox" id="iskip"> Leave out files that fail a check</label></div>' +
+    '<h3 class="gap">Files to be held by this service</h3>' +
+    `<p class="note">Copy the folder of FITS files to the incoming area, keeping its own folders:</p><div class="log">aws s3 cp MY_IMAGES ${esc(area)}MY_COLLECTION/ --recursive</div>` +
+    (folders.length ? '<table class="gap"><tr><th>Folders in the incoming area</th><th class="num">Size</th><th>Copied</th><th></th></tr>' +
+      folders.map((x) => `<tr><td class="mono">${esc(x.name)} <span class="note">${num(x.files)} file${x.files === 1 ? '' : 's'}</span></td><td class="num">${bytes(x.bytes)}</td><td class="note">${when(x.modified)}</td><td><button class="sm" data-images="${esc(x.key)}">Describe these images</button></td></tr>`).join('') + '</table>'
+      : '<p class="note gap">No folder is in the incoming area now.</p>') +
+    '<h3 class="gap">Files that stay where they are</h3>' +
+    '<div class="form"><label>A text file of their addresses, one a line <input type="file" id="ilist" accept=".txt,.csv,.list"></label><button id="igo">Describe the images at these addresses</button></div>' +
+    '<p class="note gap" id="istate">Only the headers of the FITS files are read.  Each two-dimensional image with sky coordinates becomes a row, with its center, footprint, time, band and the file\'s address, in the IVOA\'s ObsCore columns;  the table goes to staging like any other.  Files in a folder are copied into the catalog bucket unchanged and are handed out by the service, counted against the download caps.  Files given by address are not copied, and the service\'s caps do not cover them.  A file that is not FITS, is cut short, holds a cube, or has no sky coordinates stops the collection, unless the box above is ticked.  The mapping is a JSON file of header keywords, constants and bands for collections whose headers do not use the usual names.</p></div>';
+}
+async function describeImages(key, list) {
+  const name = $('#iname').value.trim(), map = $('#imap').files[0], state = $('#istate');
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) return toast('Give the table a name first:  a letter, then lower-case letters, digits and "_".');
+  const collection = $('#icoll').value.trim() || name;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(collection)) return toast('A collection name has letters, digits, ".", "_" and "-", and no spaces.');
+  if (!key && !list) return toast('Choose the text file of addresses first.');
+  if (!confirm(key ? `Describe the images in ${key.replace('upload/incoming/', '')} as a table named ${name}?\n\nTheir files will be copied into the catalog bucket.`
+                   : `Describe the images listed in ${list.name} as a table named ${name}?\n\nThe files stay where they are.`)) return;
+  try {
+    let mappingKey = '';
+    if (map) { const m = await post({action: 'upload', filename: 'mapping.json'}); await putFile(m.url, map, () => {}); mappingKey = m.key; }
+    if (list) { const u = await post({action: 'upload', filename: 'addresses.txt'}); await putFile(u.url, list, () => {}); key = u.key; }
+    await post({action: 'ingest', kind: 'images', name, key, mappingKey, collection, calibLevel: +$('#ilevel').value,
+                description: $('#idesc').value, skipBad: $('#iskip').checked});
+    for (const k in store) delete store[k];
+    toast('The images of ' + name + ' are being described.  The table appears at the top of this page when it is staged.');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    show(true);
+  } catch (e) { state.innerHTML = `<span class="badText">${esc(e.message)}</span>`; }
+}
+async function convertIncoming(key) {
+  const name = $('#uname').value.trim(), schema = $('#uschema').files[0];
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) return toast('Give the table a name first:  a letter, then lower-case letters, digits and "_".');
+  if (!confirm(`Convert ${key.replace('upload/incoming/', '')} into a table named ${name}?`)) return;
+  try {
+    let schemaKey = '';
+    if (schema) { const s2 = await post({action: 'upload', filename: 'schema.csv'}); await putFile(s2.url, schema, () => {}); schemaKey = s2.key; }
+    await post({action: 'ingest', name, key, schemaKey, description: $('#udesc').value, ra: $('#ura').value, dec: $('#udec').value});
+    for (const k in store) delete store[k];
+    toast('Conversion of ' + name + ' started.  A large table can take many minutes;  it appears at the top of this page when it finishes.');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    show(true);
+  } catch (e) { toast('Not started:  ' + e.message); }
+}
+const openChecks = new Set();
+const openDesc = new Set();
+const CHECK_WORD = {pass: 'pass', warn: 'warning', fail: 'FAILED', none: 'not run', waiting: 'waiting', na: '\u2014'};
+const CHECK_CLASS = {pass: 'goodText', warn: 'warnText', fail: 'badText', none: 'note', waiting: 'note', na: 'note'};
+function checkSummary(list, testing) {
+  const n = (s) => list.filter((c) => c.status === s).length, counted = list.filter((c) => c.status !== 'na').length;
+  const fail = n('fail'), warn = n('warn'), none = n('none'), wait = n('waiting'), pass = n('pass');
+  const dot = fail ? 'bad' : warn || wait ? 'warn' : none ? '' : 'ok';
+  const parts = [];
+  if (fail) parts.push(`<span class="badText">${fail} failed</span>`);
+  if (warn) parts.push(`<span class="warnText">${warn} warning${warn === 1 ? '' : 's'}</span>`);
+  parts.push(`${pass} of ${counted} pass`);
+  if (none) parts.push(`${none} not run`);
+  if (wait) parts.push(`${wait} waiting`);
+  return `<span class="dot ${dot}"></span> ${parts.join(', ')}${testing ? ' <span class="note">(testing\u2026)</span>' : ''}`;
+}
+function checkTable(list) {
+  return '<table class="gap"><tr><th>Check</th><th>Result</th><th>What was found</th><th>When</th><th>By</th></tr>' + list.map((c) =>
+    `<tr><td>${esc(c.name)}</td><td class="${CHECK_CLASS[c.status]}" style="white-space:nowrap">${CHECK_WORD[c.status]}</td><td class="note">${esc(c.detail)}</td><td class="note" style="white-space:nowrap">${c.at ? when(c.at) : ''}</td><td class="note" style="white-space:nowrap">${c.at ? esc(c.by || '') : ''}</td></tr>`).join('') + '</table>';
+}
+function checkPanel(t, testing) {
+  const from = t.checkedFrom || {}, f = esc(t.folder);
+  const basis = t.restored ? `These files are the earlier version ${esc(stampText(t.restored.version))}, restored ${when(t.restored.at)}.  ` : t.published ? `Published ${when(t.published.at)} by ${esc((t.published.who || '?').split(' ')[0])}.  ` : 'Put in the bucket by hand, or published before the panel kept these reports.  ';
+  const read = from.kind === 'full test' ? `The checks on the files are from the full test of ${when(from.at)}.` : from.kind === 'ingest' ? `The checks on the files are from its conversion, ${when(from.at)}.` : 'No test has been run on the files served now.';
+  return `<p class="note">${basis}${read}</p>${checkTable(t.checks)}` +
+    `<div class="tools gap"><button class="sm" data-ask="${f}">Ask the service again</button><button class="sm" data-fulltest="${f}" ${testing ? 'disabled' : ''}>${testing ? 'Full test running\u2026' : 'Run the full test'}</button>` +
+    '<span class="note">"Ask the service again" takes seconds:  the row count and one cone search, against what the files hold.  "Run the full test" reads every row in a task of its own, for a few cents:  about a minute for a small table, several for a large one.  Neither changes what is served.</span></div>';
+}
+function stagedCard(r) {
+  const f = esc(r.folder);
+  if (!r.ok) return `<div class="card" style="margin-bottom:16px"><h2>Staged:  <span class="mono">${f}</span> <span class="badText">failed</span></h2><p>${esc(r.error || 'The conversion did not finish.')}</p>${r.checks ? `<details class="gap" open><summary>${checkSummary(r.checks)}</summary>${checkTable(r.checks)}</details>` : ''}${r.toolOutput ? `<details><summary class="note">Output of the conversion</summary><div class="log">${esc(r.toolOutput)}</div></details>` : ''}<div class="tools gap"><button data-discard="${f}">Discard</button></div></div>`;
+  const p = r.position || {}, deg = (v) => v == null ? '?' : Number(v).toFixed(4);
+  let h = `<div class="card" style="margin-bottom:16px"><h2>Staged:  <span class="mono">${f}</span> ${r.replaces ? '<span class="warnText">replaces the served table of that name</span>' : '<span class="note">a new table</span>'}</h2>`;
+  h += `<div class="grid g4">${tile('Rows', num(r.rows), '')}${tile('Size', bytes(r.bytes), (r.files || []).length + ' file' + ((r.files || []).length === 1 ? '' : 's'))}${tile('Columns', num((r.columns || []).length - 1), `${r.noDescription} lack a description;  ${r.noUnit} have no unit`)}` +
+       tile('Positions', `<span style="font-size:14px;font-weight:400">RA ${deg(p.raMin)} to ${deg(p.raMax)}<br>Dec ${deg(p.decMin)} to ${deg(p.decMax)}</span>`, r.samePosition ? num(r.samePosition) + ' rows share a position' : 'no repeated positions') + '</div>';
+  if (r.description) h += `<p class="gap">${esc(r.description)}</p>`;
+  if (r.images) h += `<p class="note gap"><b>An image collection.</b>  ${num(r.images.images)} image${r.images.images === 1 ? '' : 's'} in ${num(r.images.files)} FITS file${r.images.files === 1 ? '' : 's'}, one row each.  ` +
+    (r.images.folder ? `The files (${bytes(r.images.bytes)}) were copied to <span class="mono">${esc(r.images.folder)}</span> and are handed out by the service once the table is published.` : 'The files stay where they are;  the table gives their addresses.') +
+    ((r.images.left_out || []).length ? `  <span class="warnText">${num(r.images.left_out.length)} file${r.images.left_out.length === 1 ? ' was' : 's were'} left out:</span>  <span class="mono">${esc(r.images.left_out.slice(0, 6).join(', '))}${r.images.left_out.length > 6 ? ' \u2026' : ''}</span>` : '') + '</p>';
+  if (r.checks) h += `<details class="gap" open><summary>${checkSummary(r.checks)}</summary>${checkTable(r.checks)}</details>`;
+  const c = r.compare;
+  if (c && c.problem) h += `<p class="note gap">Could not compare with the served table:  ${esc(c.problem)}</p>`;
+  else if (c) h += `<div class="${c.warn ? 'notice' : 'note'} gap" style="margin-bottom:0"><b>Against the table it replaces:</b>  rows ${num(c.rowsBefore)} \u2192 ${num(c.rowsAfter)}` +
+    (c.rowsAfter !== c.rowsBefore ? ` (${c.rowsAfter > c.rowsBefore ? '+' : ''}${num(c.rowsAfter - c.rowsBefore)})` : ' (unchanged)') +
+    (c.removed.length ? `;  <b>${c.removed.length} column${c.removed.length === 1 ? '' : 's'} removed:</b>  <span class="mono">${esc(c.removed.slice(0, 12).join(', '))}${c.removed.length > 12 ? ' \u2026' : ''}</span>` : ';  no column removed') +
+    (c.added.length ? `;  ${c.added.length} added:  <span class="mono">${esc(c.added.slice(0, 12).join(', '))}${c.added.length > 12 ? ' \u2026' : ''}</span>` : '') + '</div>';
+  if ((r.notes || []).length) h += '<div class="notice gap" style="margin-bottom:0">' + r.notes.map(esc).join('<br>') + '</div>';
+  if (r.sample) h += `<details class="gap"><summary class="note">First rows</summary><div class="scroll"><table><tr>${r.sample.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>${r.sample.rows.map((row) => `<tr>${row.map((v) => `<td class="mono">${v == null ? '<span class="note">null</span>' : esc(v)}</td>`).join('')}</tr>`).join('')}</table></div></details>`;
+  h += `<details class="gap"><summary class="note">Columns</summary><div class="scroll"><table><tr><th>Column</th><th>Type</th><th>Unit</th><th class="num">Empty</th><th>Description</th></tr>${(r.columns || []).map((c) => `<tr><td class="mono">${esc(c.name)}</td><td class="note">${esc(c.type)}</td><td>${esc(c.unit)}${c.unitProblem ? `<div class="warnText">${esc(c.unitProblem)}</div>` : ''}</td><td class="num">${num(c.nulls)}</td><td class="note">${esc(c.description)}${c.ucd ? `<div class="mono">${esc(c.ucd)}</div>` : ''}${c.ucdProblem ? `<div class="warnText">UCD ${esc(c.ucdProblem)}</div>` : ''}</td></tr>`).join('')}</table></div></details>`;
+  return h + `<div class="tools gap"><button class="go" data-publish="${f}" data-replaces="${r.replaces ? 1 : ''}">Publish</button><button data-discard="${f}">Discard</button><span class="note">Converted ${when(r.ended)}${r.mode === 'describe' ? ';  rewritten from the served files, with the same rows' : ''}.</span></div></div>`;
+}
+const UNTIL_ASK = 'Private until when?\n\nLeave this empty for no end.  Or give a date, YYYY-MM-DD:  from 00:00 UTC that day the table is public to everyone, by itself (a proprietary period).';
+function wireDatasets(d) {
+  const each = (sel, fn) => document.querySelectorAll(sel).forEach((b) => { b.onclick = (e) => { e.preventDefault(); fn(b.dataset); }; });
+  const move = (action, folder, more, done) => act(Object.assign({action, folder}, more || {}), () => done);
+  each('[data-publish]', (x) => {
+    if (x.replaces) {
+      if (confirm(`Publish ${x.publish}?\n\nIt replaces the served table of that name, and keeps who may see it.  The files it replaces are kept as an earlier version.`)) move('publish', x.publish, null, 'Publishing ' + x.publish + '.');
+      return;
+    }
+    // A new table:  who may see it is said now, so that a private one is never public, even for minutes.
+    const groups = prompt(`Publish ${x.publish}?  The service will list it within five minutes.\n\nWho may see it?  Leave this empty for everyone, or give the groups it is open to, separated by spaces (put people in groups on the People tab).  To everyone else a private table does not exist.`, '');
+    if (groups === null) return;
+    let until = '';
+    if (groups.trim()) {
+      until = prompt(UNTIL_ASK, '');
+      if (until === null) return;
+    }
+    move('publish', x.publish, {access: groups.trim(), until: until.trim()}, 'Publishing ' + x.publish + (groups.trim() ? ', open to ' + groups.trim() + ' only' + (until.trim() ? ' until ' + until.trim() : '') + '.' : '.'));
+  });
+  each('[data-discard]', (x) => { if (confirm(`Discard the staged ${x.discard}?  Its converted files are deleted, and so are image files its ingest copied into the bucket;  nothing served changes.`)) move('discard', x.discard, null, 'Discarding.'); });
+  each('[data-hide]', (x) => { if (confirm(`Hide ${x.hide}?\n\nThe service stops listing it within five minutes.  Its files are kept and it can be served again.`)) move('hide', x.hide, null, 'Hiding ' + x.hide + '.'); });
+  each('[data-unhide]', (x) => move('unhide', x.unhide, null, 'Serving ' + x.unhide + ' again.'));
+  each('[data-access]', (x) => {
+    const text = prompt(`Who may see ${x.access}?\n\nThe groups it is open to, separated by spaces (put people in groups on the People tab).  Leave it empty to make it public.\n\nTo everyone else a private table does not exist:  not listed, and refused as unknown.  The service sees a change within about five minutes.`, x.now);
+    if (text === null) return;
+    let until = '';
+    if (text.trim()) {
+      until = prompt(UNTIL_ASK, x.until || '');
+      if (until === null) return;
+    }
+    if (text.trim() === x.now && until.trim() === (x.until || '')) return;
+    act({action: 'access', folder: x.access, groups: text, until: until.trim()}, (o) => o.groups ? `${o.folder} is open to ${o.groups.join(', ')} only${o.until ? ', until ' + o.until : ''}.  ${o.note}` : `${o.folder} is public.  ${o.note}`);
+  });
+  each('[data-remove]', (x) => { const typed = prompt(`Remove ${x.remove} from the service?\n\nIts files are kept as an earlier version and can be restored.  Type the folder name to confirm.`); if (typed !== null) move('remove', x.remove, {confirm: typed.trim()}, 'Removing ' + x.remove + '.'); });
+  each('[data-restore]', (x) => { if (confirm(`Serve the version of ${x.restore} kept at ${stampText(x.version)}?\n\nWhat is served now, if anything, is kept as another earlier version.`)) move('restore', x.restore, {version: x.version}, 'Restoring ' + x.restore + '.'); });
+  each('[data-log]', async (x) => { const slot = $('#logslot'); slot.innerHTML = '<p class="note">Reading…</p>'; try { const l = await api('ingestlog', {task: x.log}); slot.innerHTML = '<div class="log gap">' + (l.lines.map((y) => `<span class="t">${clock(y.at)}</span> ${esc(y.message)}`).join('\n') || 'No lines yet.') + '</div>'; } catch (e) { slot.innerHTML = `<p class="badText">${esc(e.message)}</p>`; } });
+  each('[data-meta]', (x) => metaEditor(x.meta, x.folder));
+  each('[data-desc]', (x) => { const el = document.querySelector(`[data-descof="${x.desc}"]`); if (!el) return; el.hidden = !el.hidden; el.hidden ? openDesc.delete(x.desc) : openDesc.add(x.desc); });
+  each('[data-checks]', (x) => { const row = document.querySelector(`[data-checkrow="${x.checks}"]`); if (!row) return; row.hidden = !row.hidden; row.hidden ? openChecks.delete(x.checks) : openChecks.add(x.checks); });
+  each('[data-fulltest]', (x) => { if (confirm(`Run the full test of ${x.fulltest}?\n\nIt reads every row of the served files and changes nothing.`)) act({action: 'fulltest', folder: x.fulltest}, () => 'Full test of ' + x.fulltest + ' started.  Its results replace the list when it finishes.'); });
+  each('[data-ask]', (x) => act({action: 'ask', folder: x.ask}, (o) => o.ok === true ? `The service answers as the files of ${x.ask} say.${o.canary ? '  The canary will now ask this every five minutes.' : ''}` : o.ok === false ? `The service does NOT answer as the files of ${x.ask} say.  See the list.` : `The service says ${num(o.seen.rows)} rows.  There is no report to compare with;  run the full test first.`));
+  each('[data-incoming]', (x) => convertIncoming(x.incoming));
+  each('[data-images]', (x) => describeImages(x.images, null));
+  { const b = $('#igo'); if (b) b.onclick = () => describeImages('', $('#ilist').files[0]); }
+  const again = $('#increfresh'); if (again) again.onclick = (e) => { e.preventDefault(); delete store['datasets{}']; show(true); };
+  const go = $('#ugo'); if (go) go.onclick = () => uploadAndConvert();
+  const file = $('#ufile'); if (file) file.onchange = () => { const n = $('#uname'); if (!n.value && file.files[0]) n.value = file.files[0].name.replace(/\.[^.]*$/, '').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '').slice(0, 40); };
+}
+function putFile(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('PUT', url);
+    x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error('The upload was refused (' + x.status + ').')));
+    x.onerror = () => reject(new Error('The upload did not go through.'));
+    x.send(file);
+  });
+}
+async function uploadAndConvert() {
+  const file = $('#ufile').files[0], schema = $('#uschema').files[0], name = $('#uname').value.trim(), state = $('#ustate');
+  if (!file) return toast('Choose a file first.');
+  if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) return toast('A table name starts with a letter and has only lower-case letters, digits and "_".');
+  if (file.size > 5e9) return toast('That file is over 5 GB.  Copy it to the bucket from the command line instead.');
+  const go = $('#ugo'); go.disabled = true; go.id = 'upbusy';
+  try {
+    const slot = await post({action: 'upload', filename: file.name});
+    await putFile(slot.url, file, (f) => { state.textContent = `Uploading ${file.name}:  ${(100 * f).toFixed(0)}% of ${bytes(file.size)}`; });
+    let schemaKey = '';
+    if (schema) { const s2 = await post({action: 'upload', filename: 'schema.csv'}); await putFile(s2.url, schema, () => {}); schemaKey = s2.key; }
+    state.textContent = 'Uploaded.  Starting the conversion.';
+    await post({action: 'ingest', name, key: slot.key, schemaKey, description: $('#udesc').value, ra: $('#ura').value, dec: $('#udec').value});
+    for (const k in store) delete store[k];
+    toast('Conversion of ' + name + ' started.  In about a minute it appears at the top of this page, to publish.');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    show(true);
+  } catch (e) { state.innerHTML = `<span class="badText">${esc(e.message)}</span>`; const b = $('#upbusy'); if (b) { b.disabled = false; b.id = 'ugo'; } }
+}
+let limitRows = [];
+// Whom the firewall refused, and the addresses blocked by hand: two tables inside the Firewall card.
+function refusedAddresses(F) {
+  const byLog = F.refusedAddresses || [], samples = F.sampled || [];
+  const why = {};
+  for (const x of samples) (why[x.address] = why[x.address] || []).push(x);
+  const blocked = new Set((F.blocked || []).map((a) => a.replace(/\/32$/, '')));
+  const seen = new Set(byLog.map((r) => r.address));
+  const rows = byLog.map((r) => ({address: r.address, refused: r.refused, rate: r.rate, last: r.last}))
+    .concat(Object.keys(why).filter((a) => !seen.has(a)).map((a) => ({address: a, refused: null})));
+  if (!rows.length) return '<p class="note gap">No address was refused by the firewall in the last day.</p>';
+  setTimeout(() => document.querySelectorAll('[data-block]').forEach((b) => { b.onclick = () => blockAddress(b.dataset.block, true); }));
+  return '<h3 class="gap">Addresses the firewall refused</h3><table><tr><th>Address</th><th class="num">Refused, last day</th><th class="num">For its rate (429)</th><th>Rule, by the last three hours\' samples</th><th></th></tr>' +
+    rows.map((r) => `<tr><td class="mono">${esc(r.address)}</td><td class="num">${r.refused == null ? 'not yet in the log' : num(r.refused)}</td><td class="num">${r.refused == null ? '' : num(r.rate)}</td>` +
+      `<td>${(why[r.address] || []).map((x) => `${esc(x.rule)} (${x.count}${x.uri ? ', ' + esc(x.uri) : ''})`).join('<br>') || '<span class="note">no sample</span>'}</td>` +
+      `<td>${!F.canBlock ? '' : blocked.has(r.address) ? '<span class="note">blocked</span>' : `<button data-block="${esc(r.address)}">Block</button>`}</td></tr>`).join('') +
+    '</table><p class="note">Counts are from CloudFront\'s log, which arrives up to an hour late, and take a refusal to be any 403 or 429 answered within 10 ms.  The rule comes from AWS\'s samples of the last three hours, which say who and why, not how many.  Scanners refused by AWS\'s rule sets are ordinary.</p>';
+}
+function blockedAddresses(F, busy) {
+  if (!F.canBlock) return '<p class="note gap">Blocking an address from here needs the firewall\'s stack to be deployed again from deploy/fargate/waf.yaml.</p>';
+  const list = F.blocked || [];
+  setTimeout(() => {
+    const b = $('#blockadd'); if (!b) return;
+    b.onclick = () => { const a = $('#blockaddr').value.trim(); if (a) blockAddress(a, true); };
+    document.querySelectorAll('[data-unblock]').forEach((u) => { u.onclick = () => blockAddress(u.dataset.unblock, false); });
+  });
+  return '<h3 class="gap">Blocked addresses</h3>' +
+    (list.length ? '<table>' + list.map((a) => `<tr><td class="mono">${esc(a)}</td><td><button data-unblock="${esc(a)}" ${busy ? 'disabled' : ''}>Unblock</button></td></tr>`).join('') + '</table>'
+                 : '<p class="note">None.</p>') +
+    `<div class="form gap"><input id="blockaddr" placeholder="192.0.2.7 or 192.0.2.0/24" size="24"><button id="blockadd" ${busy ? 'disabled' : ''}>Block this address</button></div>` +
+    '<p class="note">A blocked address is answered 403 by the firewall, before anything else looks at its request.  It takes effect in about a minute and restarts nothing.  The panel itself is not behind this firewall.</p>';
+}
+function blockAddress(address, on) {
+  if (!confirm(on ? `Block ${address}?\n\nEvery request from it to the service will be refused until it is unblocked here.` : `Stop blocking ${address}?`)) return;
+  act({action: 'block', address, on}, (o) => on ? `Blocking ${o.address}.  It takes effect in about a minute.` : `No longer blocking ${o.address}.  It takes effect in about a minute.`);
+}
+// What each client was sent in the last day, against the cap on it.
+function sentCard(v) {
+  if (!v) return '';
+  if (v.error) return `<div class="notice err gap">What clients were sent could not be read:  ${esc(v.error)}</div>`;
+  const rows = v.clients || [];
+  const cap = (c) => c ? bytes(c) : 'no cap';
+  return '<div class="card gap"><h2>Sent in the last day, by client</h2>' +
+    (rows.length ? '<table><tr><th>Client</th><th class="num">Sent</th><th class="num">Cap</th><th class="num">Of the cap</th></tr>' +
+      rows.map((r) => `<tr><td class="mono">${esc(r.client)}</td><td class="num">${bytes(r.bytes)}</td><td class="num">${cap(r.cap)}</td><td class="num ${r.share >= 0.8 ? 'warnText' : ''}">${r.share == null ? '' : (r.share * 100).toFixed(r.share < 0.1 ? 1 : 0) + '%'}</td></tr>`).join('') + '</table>'
+      : '<p class="note">Nothing of size was sent in the last day.</p>') +
+    `<p class="note">The caps are ${cap(v.cap)} a day for one client and ${cap(v.sharedCap)} for Firefly's users together.  Added up from the service's request records, without answers under 4 KB, as the service counts;  the service's own count is what refuses.</p></div>`;
+}
+// What AWS's rule sets matched: a table inside the Firewall card.  Nothing when the firewall has none.
+function ruleSets(F) {
+  if (!F.managed) return '';
+  const blocking = F.managed === 'block';
+  let h = `<h3 class="gap">AWS's rule sets</h3>`;
+  if (F.rulesError) return h + `<p class="note">Their numbers could not be read:  ${esc(F.rulesError)}</p>`;
+  const rows = F.rules || [];
+  if (!rows.length) return h + `<p class="note">Nothing matched in this period.  A match is ${blocking ? 'refused with status 403, except for the rules ordinary use matches, which are only counted' : 'only counted'}.</p>`;
+  return h + '<table><tr><th>Set</th><th>Rule</th><th class="num">Refused (403)</th><th class="num">Counted, let through</th></tr>' +
+    rows.map((r) => `<tr><td>${esc(r.set)}</td><td>${esc(r.rule)}</td><td class="num">${num(r.refused)}</td><td class="num">${num(r.counted)}</td></tr>`).join('') +
+    `</table><p class="note">Only rules that matched something are listed.  ${blocking ? 'A rule with requests under "Counted" is one that ordinary use of the service matches (an uploaded table, Firefly\'s own requests, a client with no User-Agent), so it never refuses.' : 'The rule sets are only counting:  nothing is refused.'}  If something ordinary was refused, its rule is the one to move to counting in <code>deploy/fargate/waf.yaml</code>.</p>`;
+}
+function limitEditor() {
+  const card = $('#limits'); if (!card) return;
+  clearTimeout(VIEW.Load.timer);
+  card.querySelectorAll('td[data-limit]').forEach((td) => {
+    const r = limitRows.find((x) => x[0] === td.dataset.limit);
+    td.innerHTML = r[0] === 'Mode' || r[0] === 'ManagedRules' || r[0] === 'OverallMode'
+      ? `<select data-set="${r[0]}"><option value="block" ${r[2] === 'block' ? 'selected' : ''}>refuses (${r[0] === 'ManagedRules' ? 403 : r[0] === 'OverallMode' ? 503 : 429})</option><option value="count" ${r[2] === 'count' ? 'selected' : ''}>only counts</option></select>`
+      : `<input data-set="${r[0]}" size="10" style="text-align:right" value="${esc(r[2] ?? '')}">${r[3]}`;
+  });
+  card.querySelector('.tools').innerHTML = '<button class="go" id="limsave">Save</button><button id="limcancel">Cancel</button><span class="note">A change to a limit marked * restarts the service;  the others restart nothing.  0 means no limit for the counts, and no cap for the two volumes, which are written like 20GB.</span>';
+  $('#limcancel').onclick = () => show(true);
+  $('#limsave').onclick = () => {
+    const changes = {}, said = [];
+    card.querySelectorAll('[data-set]').forEach((el) => {
+      const r = limitRows.find((x) => x[0] === el.dataset.set), v = el.value.trim();
+      if (v !== String(r[2] ?? '')) { changes[r[0]] = v; said.push(`${r[1]}:  ${r[2]} to ${v}`); }
+    });
+    if (!said.length) return toast('Nothing was changed.');
+    const restarts = limitRows.some((r) => r[4] === 'service' && r[0] in changes);
+    if (!confirm('Change these limits?\n\n' + said.join('\n') + (restarts ? '\n\nThe service restarts on the new settings.  That takes about five minutes;  an async job running now is lost, and the number of tasks returns to the stack\'s own setting.' : '\n\nNothing restarts.'))) return;
+    act({action: 'limits', changes}, (out) => 'The change is under way' + (out.restarts ? ';  the service is restarting on the new settings.' : '.') + (out.notes && out.notes.length ? '  ' + out.notes.join('  ') : ''));
+  };
+}
+async function metaEditor(table, folder) {
+  const slot = $('#metaslot');
+  slot.innerHTML = '<div class="card gap"><p class="note">Reading the columns…</p></div>';
+  try {
+    const c = await api('columns', {table});
+    slot.innerHTML = `<div class="card gap" id="meta"><h2>Metadata and columns of <span class="mono">${esc(table)}</span></h2>` +
+      `<label>Description of the table <input id="mdesc" style="width:100%" value="${esc(c.description)}"></label>` +
+      '<div class="scroll gap" style="max-height:55vh;overflow:auto"><table><tr><th>Column</th><th>Type</th><th>Unit</th><th>UCD</th><th style="width:55%">Description</th></tr>' +
+      c.columns.map((x, i) => `<tr><td class="mono">${x.column_name === 'ra' || x.column_name === 'dec' ? esc(x.column_name) : `<input data-i="${i}" data-k="name" class="mono" size="18" value="${esc(x.column_name)}">`}</td><td class="note">${esc(x.datatype)}</td><td><input data-i="${i}" data-k="unit" size="9" value="${esc(x.unit)}"></td><td><input data-i="${i}" data-k="ucd" size="16" value="${esc(x.ucd)}"></td><td><input data-i="${i}" data-k="description" style="width:100%" value="${esc(x.description)}"></td></tr>`).join('') +
+      '</table></div>' +
+      `<label class="gap" style="display:block"><input type="checkbox" id="mregroup"> Also write the rows in row groups sized for this table's ${c.columns.length} columns.  <span class="note">For a table written before 20 November 2026, or placed in the bucket by hand, on which a query for every column runs out of memory.  The rows and their order stay the same.</span></label>` +
+      '<div class="tools gap"><button class="go" id="msave">Save to staging</button><button id="mcancel">Cancel</button><span class="note">Saving rewrites the files, which takes about a minute for a small table.  The result then appears at the top of this page with a Publish button.  A column takes a new name if you change it here (<span class="mono">ra</span> and <span class="mono">dec</span> keep theirs);  queries that use the old name must change.  The rows do not change, and nothing is served until you publish.</span></div></div>';
+    slot.scrollIntoView({behavior: 'smooth'});
+    $('#mcancel').onclick = () => { slot.innerHTML = ''; };
+    $('#msave').onclick = () => {
+      slot.querySelectorAll('input[data-i]').forEach((el) => { c.columns[+el.dataset.i][el.dataset.k] = el.value; });
+      const named = (x) => (x.name == null ? x.column_name : x.name.trim());
+      const rename = c.columns.filter((x) => named(x) !== x.column_name).map((x) => ({from: x.column_name, to: named(x)}));
+      const bad = rename.find((r) => !/^[a-z][a-z0-9_]{0,62}$/.test(r.to));
+      if (bad) return toast(`"${bad.to}" cannot be a column name:  lower-case letters, digits and "_", starting with a letter.`);
+      if (rename.length && !confirm('Rename ' + rename.map((r) => r.from + ' to ' + r.to).join(', ') + '?\n\nOnce published, queries that use the old name' + (rename.length > 1 ? 's' : '') + ' will fail.')) return;
+      act({action: 'describe', folder, description: $('#mdesc').value, rename, rowGroup: $('#mregroup').checked ? 'auto' : '',
+           columns: c.columns.map((x) => ({column_name: named(x), unit: x.unit, ucd: x.ucd, description: x.description}))},
+          () => { window.scrollTo({top: 0, behavior: 'smooth'}); return 'Rewriting ' + folder + '.  In about a minute it appears at the top of this page, to publish.'; });
+    };
+  } catch (e) { slot.innerHTML = `<div class="notice err gap">The columns could not be read:  ${esc(e.message)}</div>`; }
+}
+function short(n) { return n.replace('Amazon ', '').replace('AWS ', '').replace('Elastic Container Service', 'ECS (tasks)').replace('Elastic Load Balancing', 'Load balancer').replace('Virtual Private Cloud', 'Public addresses').replace('Simple Storage Service', 'S3').replace('Elastic File System', 'EFS').replace('EC2 Container Registry (ECR)', 'ECR').replace('Elastic Compute Cloud - Compute', 'EC2'); }
+function rel(u, have) { if (!u) return ''; if (u.error) return 'could not check'; const same = have && String(u.tag).replace(/^v/, '') === String(have).replace(/^v/, ''); return `latest release ${esc(u.tag)}${have ? (same ? ' <span class="goodText">(same)</span>' : ' <span class="warnText">(differs)</span>') : ''}`; }
+function hoursPicker(hours) {
+  setTimeout(() => { const s = $('#hp'); if (s) s.onchange = () => { sessionStorage.setItem('hours', s.value); show(); }; });
+  return '<div class="tools"><select id="hp">' + [[6, 'last 6 hours'], [24, 'last 24 hours'], [72, 'last 3 days'], [168, 'last 7 days']].map((m) => `<option value="${m[0]}" ${m[0] === hours ? 'selected' : ''}>${m[1]}</option>`).join('') + '</select></div>';
+}
+function canaryDetail(l) {
+  if (!l || !l.checks || !l.checks.length) return '';
+  return '<table class="gap"><tr><th>Check</th><th class="num">Expected</th><th class="num">Got</th><th class="num">Time</th><th>Result</th></tr>' + l.checks.map((c) =>
+    `<tr><td>${esc(c.name)}</td><td class="num">${num(c.expected)}</td><td class="num">${num(c.got)}</td><td class="num">${ms(c.ms)}</td><td class="${c.ok ? 'goodText' : 'badText'}">${c.ok ? 'pass' : esc(c.error || 'wrong answer')}</td></tr>`).join('') + '</table>';
+}
+function datasetTable(d, brief) {
+  return '<div class="scroll"><table><tr><th>Table</th><th class="num">Rows</th><th class="num">Size</th><th class="num">Files</th><th class="num">Columns</th><th>Metadata</th><th class="num">Queries, 24 h</th>' + (brief ? '' : '<th>Changed</th><th>Description</th>') + '</tr>' +
+    d.tables.map((t) => {
+      const meta = t.columns == null ? '<span class="note">unknown</span>' : (t.noUnit || t.noDescription) ? `<span class="note">${t.noDescription ? t.noDescription + ' lack a description' : 'all described'};  ${t.noUnit} have no unit</span>` : 'complete';
+      const state = t.served === false ? ' <span class="warnText">(in the bucket, not served)</span>' : t.folder ? '' : ' <span class="warnText">(served, no folder found)</span>';
+      return `<tr><td class="mono">${esc(t.table)}${state}</td><td class="num">${num(t.rows)}</td><td class="num">${bytes(t.bytes)}</td><td class="num">${num(t.files)}</td><td class="num">${num(t.columns)}</td><td>${meta}</td><td class="num">${num(t.queries24h)}</td>` +
+        (brief ? '' : `<td class="note" style="white-space:nowrap">${when(t.modified)}</td><td class="note">${esc(t.description || '')}</td>`) + '</tr>';
+    }).join('') + '</table></div>';
+}
+function queryCard(title, list, withError) {
+  if (!list || !list.length) return '';
+  return `<div class="card gap"><h2>${title}</h2><div class="scroll"><table><tr><th>When</th><th>Client</th><th class="num">Time</th><th class="num">Rows</th><th>Query</th></tr>` +
+    list.map((r) => `<tr><td class="note" style="white-space:nowrap">${when(r.t)}</td><td class="mono">${esc(r.client)}</td><td class="num">${ms(r.ms)}</td><td class="num">${r.phase === 'ERROR' ? '<span class="badText">failed</span>' : num(r.rows)}</td><td class="mono q">${esc(r.q)}${r.job ? ' <span class="note">(async)</span>' : ''}${withError || r.err ? `<div class="badText">${esc(r.err || '')}</div>` : ''}</td></tr>`).join('') + '</table></div></div>';
+}
+
+let turn = 0;
+async function show(fresh) {
+  const mine = ++turn, main = $('#main');
+  if (!main.innerHTML) main.innerHTML = '<p class="note">Reading…</p>';
+  try {
+    const html = await VIEW[tab](fresh);
+    if (mine !== turn) return;
+    main.innerHTML = html;
+    if (tab !== 'Status') get('status').then(pill).catch(() => {});
+    $('#foot').textContent = 'Read ' + new Date().toLocaleTimeString() + '.  Every control used is in the Record.';
+  } catch (e) {
+    if (mine === turn) main.innerHTML = `<div class="notice err">This view could not be read:  ${esc(e.message)}</div>`;
+  }
+}
+nav(); signIn().then(show).catch((e) => { $('#main').innerHTML = `<div class="notice err">The panel could not start:  ${esc(e.message)}</div>`; });
+setInterval(() => { if (document.visibilityState === 'visible' && tab === 'Status') show(true); }, 120000);
+</script>
+</body>
+</html>
