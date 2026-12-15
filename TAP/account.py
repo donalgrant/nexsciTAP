@@ -147,7 +147,7 @@ def _new_session(kvs, arn, user, groups, now):
     return token, key, kept, stale[:40]
 
 
-def start_session(kvs, arn, user, groups=(), now=None):
+def start_session(kvs, arn, user, groups=(), now=None, signed=None):
     """
     A session for this person's browser:  a token of its own kind, which
     the door reads from the cookie SESSION_COOKIE as it reads an access
@@ -162,6 +162,10 @@ def start_session(kvs, arn, user, groups=(), now=None):
     # that, sign-ins arriving together each saw room under the cap (found in review, 14 December 2026).
     for _ in range(8):
         etag = kvs.describe_key_value_store(KvsARN=arn)['ETag']
+        # (And a sign-in from before the person's groups were changed starts nothing:  looked at
+        # here, after the store's state is noted, so a change since refuses the write below.)
+        if signed is not None and tool().too_old(kvs, arn, user, signed):
+            raise tool().Stale(user)
         token, key, kept, stale = _new_session(kvs, arn, user, groups, now)
         try:
             kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': key, 'Value': json.dumps(kept, separators=(',', ':'))}],
@@ -186,14 +190,20 @@ HANDOFF_SECONDS = 60
 CODE = re.compile(r'[A-Za-z0-9_-]{40,60}')
 
 
-def start_handoff(kvs, arn, user, groups=(), now=None):
-    """A code good once, for HANDOFF_SECONDS, that becomes this person's session where it is redeemed."""
+def start_handoff(kvs, arn, user, groups=(), now=None, signed=None):
+    """
+    A code good once, for HANDOFF_SECONDS, that becomes this person's session where it is redeemed.
+    The code carries the time of the sign-in it was made from, for redeem() to hold against the
+    person's mark (tools/access_token.py, STALE_PREFIX).
+    """
     import hashlib
     import secrets
     now = int(now or time.time())
     code = secrets.token_urlsafe(32)
     key = HANDOFF_KEY + hashlib.sha256(code.encode()).hexdigest()
     kept = {'user': user, 'groups': list(groups), 'until': now + HANDOFF_SECONDS}
+    if signed is not None:
+        kept['signed'] = int(signed or 0)
     stale, more = [], {}
     while True:                         # codes never redeemed go with the next one made
         page = kvs.list_keys(KvsARN=arn, **more)
@@ -208,7 +218,13 @@ def start_handoff(kvs, arn, user, groups=(), now=None):
         if not page.get('NextToken'):
             break
         more = {'NextToken': page['NextToken']}
-    tool().change(kvs, arn, puts=[(key, json.dumps(kept, separators=(',', ':')))], deletes=stale[:40])
+    value = json.dumps(kept, separators=(',', ':'))
+    if signed is None:
+        tool().change(kvs, arn, puts=[(key, value)], deletes=stale[:40])
+    else:
+        tool().guarded(kvs, arn, user, signed,
+                       lambda etag: kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': key, 'Value': value}],
+                                                    Deletes=[{'Key': k} for k in stale[:40]]))
     return code
 
 
@@ -239,6 +255,11 @@ def redeem(kvs, arn, code, now=None):
             return None
         groups = [g for g in kept.get('groups') or [] if isinstance(g, str) and tool().GROUP.fullmatch(g)]
         if kept.get('until', 0) <= now:
+            tool().change(kvs, arn, deletes=[key])
+            return None
+        # A code made from a sign-in that no longer speaks for the person becomes no session.  (A code
+        # with no time is from before 15 December 2026, and is good unless the person has a mark at all.)
+        if tool().too_old(kvs, arn, user, kept.get('signed', 0)):
             tool().change(kvs, arn, deletes=[key])
             return None
         token, skey, skept, stale = _new_session(kvs, arn, user, groups, now)
@@ -336,7 +357,7 @@ def sweep(kvs, arn, user=None, now=None, most=40):
     return len(gone)
 
 
-def act(kvs, arn, user, asked, groups=()):
+def act(kvs, arn, user, asked, groups=(), signed=None):
     """
     Do what the page asked, for this person.  Returns (status, answer).
     asked is the page's JSON:  {"action": "list"}, {"action": "make",
@@ -363,7 +384,7 @@ def act(kvs, arn, user, asked, groups=()):
         sweep(kvs, arn, user)
         if sum(not t['expired'] for t in theirs(kvs, arn, user)) >= MOST_TOKENS:
             return 400, {'error': f'You have {MOST_TOKENS} tokens in force, the most one person may hold.  Revoke one first.'}
-        token = at.make(kvs, arn, user, list(groups), days, name)
+        token = at.make(kvs, arn, user, list(groups), days, name, signed=signed)
         # Requests at once could each have counted room (security review of 12 December 2026,
         # item 5):  count again with this one in, and take it back if the person is now over.
         mine = sorted((kept.get('made', 0), k) for k, kept in at.held(kvs, arn)
@@ -402,20 +423,30 @@ def keep(signed, asked, kvs, arn, cognito=None):
                 'note': {'err': 'not signed in'}, 'cookie': None}
     action = str(asked.get('action', ''))[:20] if isinstance(asked, dict) else ''
     out = {'user': user, 'mfa': mfa, 'cookie': None}
-    if action == 'session':
-        # The browser's session:  the token goes in a cookie its pages cannot read, never in the body.
-        token, ident, until = start_session(kvs, arn, user, groups_of(signed))
-        return dict(out, status=200, body={'session': ident, 'until': until}, note={'act': action, 'id': ident},
-                    cookie=cookie(token, until))
-    if action == 'handoff':
-        # For the service's host, which sets the session's cookie (above, HANDOFF_KEY).
-        return dict(out, status=200, body={'code': start_handoff(kvs, arn, user, groups_of(signed))},
-                    note={'act': action})
-    if action == 'endsession':
-        ended = end_session(kvs, arn, user, asked.get('id'))
-        return dict(out, status=200, body={'ended': ended}, cookie=cookie(None),
-                    note={'act': action, 'id': str(asked.get('id', ''))[:12]})
-    status, body = act(kvs, arn, user, asked, groups_of(signed))
+    # When the sign-in was made, by its own word (Cognito has vouched for the token whole):  whatever
+    # it makes is held against the time the person's groups were last changed.
+    try:
+        at = int(claims(signed).get('iat') or 0)
+    except (TypeError, ValueError):
+        at = 0
+    try:
+        if action == 'session':
+            # The browser's session:  the token goes in a cookie its pages cannot read, never in the body.
+            token, ident, until = start_session(kvs, arn, user, groups_of(signed), signed=at)
+            return dict(out, status=200, body={'session': ident, 'until': until}, note={'act': action, 'id': ident},
+                        cookie=cookie(token, until))
+        if action == 'handoff':
+            # For the service's host, which sets the session's cookie (above, HANDOFF_KEY).
+            return dict(out, status=200, body={'code': start_handoff(kvs, arn, user, groups_of(signed), signed=at)},
+                        note={'act': action})
+        if action == 'endsession':
+            ended = end_session(kvs, arn, user, asked.get('id'))
+            return dict(out, status=200, body={'ended': ended}, cookie=cookie(None),
+                        note={'act': action, 'id': str(asked.get('id', ''))[:12]})
+        status, body = act(kvs, arn, user, asked, groups_of(signed), signed=at)
+    except tool().Stale:
+        return dict(out, status=401, body={'error': 'Your groups have been changed since you signed in.  Sign in again.'},
+                    note={'act': action, 'err': 'sign-in older than a change of groups'})
     if status == 200:
         body['mfa'] = mfa
     note = {'act': action}

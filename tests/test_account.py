@@ -286,7 +286,7 @@ def test_requests_at_once_cannot_pass_the_cap(monkeypatch):
     at = account.tool()
     make = at.make
 
-    def both(kvs, arn, user, groups, days, name):
+    def both(kvs, arn, user, groups, days, name, signed=None):
         make(kvs, arn, user, groups, days, 'the other request')       # the other one, written meanwhile
         return make(kvs, arn, user, groups, days, name)
     monkeypatch.setattr(at, 'make', both)

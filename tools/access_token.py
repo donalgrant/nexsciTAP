@@ -51,6 +51,60 @@ def key_of(token):
     return PREFIX + hashlib.sha256(token.encode()).hexdigest()
 
 
+# For each person whose groups an administrator has changed, or who has been removed:  the time
+# before which a sign-in no longer speaks for them.  A request the pool had vouched for just before
+# such a change could write its token or session just after it, with the groups that were taken
+# away (found by a reviewer that was not Claude, 14 December 2026).  So whatever makes a credential
+# from a sign-in looks at this mark in the same step as it writes (guarded).  The door reads no
+# such key.
+STALE_PREFIX = 'r-'
+
+
+class Stale(Exception):
+    """The sign-in is from before the person's groups were changed:  they sign in again."""
+
+
+def stale_key(user):
+    return STALE_PREFIX + hashlib.sha256(user.encode()).hexdigest()
+
+
+def stale_before(kvs, arn, user):
+    """The time before which a sign-in of this person makes nothing (0:  no such time)."""
+    try:
+        return int(float(kvs.get_key(KvsARN=arn, Key=stale_key(user))['Value']))
+    except ValueError:
+        return 1 << 62                  # a mark that cannot be read lets nothing through
+    except Exception as e:
+        if 'NotFound' in type(e).__name__ or 'NotFound' in str(e):
+            return 0
+        raise
+
+
+def too_old(kvs, arn, user, signed):
+    """Is a sign-in of this time from before the person's mark?  (No mark:  no sign-in is.)"""
+    mark = stale_before(kvs, arn, user)
+    return bool(mark) and int(signed or 0) <= mark
+
+
+def guarded(kvs, arn, user, signed, write, tries=8):
+    """
+    Make a credential for a sign-in of time `signed`:  write(etag) is called to do the one write to
+    the store, with the store's state as it was before the person's mark was looked at, so a mark
+    set since then refuses the write, and the look is made again.  Stale if the sign-in is too old.
+    """
+    for _ in range(tries):
+        etag = kvs.describe_key_value_store(KvsARN=arn)['ETag']
+        if too_old(kvs, arn, user, signed):
+            raise Stale(user)
+        try:
+            return write(etag)
+        except Exception as e:
+            if 'Conflict' not in type(e).__name__ and 'Conflict' not in str(e):
+                raise
+            time.sleep(0.3)
+    raise RuntimeError('the store kept changing under eight tries')
+
+
 def change(kvs, arn, puts=(), deletes=()):
     """Write to the store, again if something else wrote first."""
     for _ in range(5):
@@ -82,8 +136,11 @@ def held(kvs, arn):
         more = {'NextToken': page['NextToken']}
 
 
-def make(kvs, arn, user, groups=(), days=90, name='', now=None):
-    """Make a token for the user and return it.  It cannot be had again."""
+def make(kvs, arn, user, groups=(), days=90, name='', now=None, signed=None):
+    """
+    Make a token for the user and return it.  It cannot be had again.  signed:  the time of the
+    sign-in it is made from (the account page's), or None for one an administrator makes by hand.
+    """
     if not USER.fullmatch(user) or len(user) > 64:
         raise ValueError(f'not an account (written like an email address, at most 64 characters): {user!r}')
     groups = [g for g in groups if g]
@@ -101,7 +158,11 @@ def make(kvs, arn, user, groups=(), days=90, name='', now=None):
     value = json.dumps(kept, separators=(',', ':'))
     if len(value.encode()) > MOST_VALUE:
         raise ValueError('the token\'s groups and name are too long for the store (1 KB a token)')
-    change(kvs, arn, puts=[(key_of(token), value)])
+    if signed is None:
+        change(kvs, arn, puts=[(key_of(token), value)])
+    else:
+        guarded(kvs, arn, user, signed,
+                lambda etag: kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': key_of(token), 'Value': value}], Deletes=[]))
     return token
 
 

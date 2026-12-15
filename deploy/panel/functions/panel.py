@@ -3707,6 +3707,47 @@ def tokens_change(puts=(), deletes=()):
     raise Refused('The store of tokens kept changing under five tries.  Try again.')
 
 
+STALE_KEY = 'r-'            # a person's mark:  the time before which a sign-in makes nothing (tools/access_token.py)
+STORE_VALUE_MOST = 1024     # bytes the store keeps under one key
+
+
+def stale_key(email):
+    return STALE_KEY + hashlib.sha256(email.encode()).hexdigest()
+
+
+def tokens_update(change, rounds=40):
+    """
+    Change the store from a reading of it, as one step:  change(held) is given every token, session,
+    sign-in code and mark as they stand and returns (puts, deletes);  the write goes through only if
+    nothing else wrote since the reading, and otherwise the reading and the change are made again.
+    Fifty keys go in one write, so this goes round until change() has nothing more to ask.
+
+    tokens_change() writes what its caller worked out from an earlier reading, which is right for a
+    deletion and wrong for a put:  a token revoked between the reading and the write came back
+    (found by a reviewer that was not Claude, 14 December 2026).
+    """
+    for _ in range(rounds):
+        etag = _kvs().describe_key_value_store(KvsARN=TOKEN_STORE)['ETag']
+        puts, deletes = change(tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY, STALE_KEY)))
+        deletes = list(deletes)[:50]
+        puts = list(puts)[:50 - len(deletes)]
+        if not puts and not deletes:
+            return
+        try:
+            _kvs().update_keys(KvsARN=TOKEN_STORE, IfMatch=etag, Puts=[{'Key': k, 'Value': v} for k, v in puts],
+                               Deletes=[{'Key': k} for k in deletes])
+        except Exception as e:
+            if 'Conflict' not in type(e).__name__ and 'Conflict' not in str(e):
+                raise
+            time.sleep(0.5)
+    raise Refused('The store of tokens kept changing.  Try again.')
+
+
+def _marked(held, email, at):
+    """Is the person's mark in this reading of the store, at this time or later?"""
+    return any(k == stale_key(email) and isinstance(v, (int, float)) and v >= at for k, v in held)
+
+
 def _person(user):
     attrs = {a['Name']: a['Value'] for a in user.get('Attributes', user.get('UserAttributes', []))}
     return (attrs.get('email') or user.get('Username') or '').lower()
@@ -3867,9 +3908,19 @@ def _find(email):
     return None
 
 
-def _set_groups(username, email, groups):
-    """Put the person in exactly these groups, and write them into the person's tokens."""
+def _set_groups(username, email, groups, new=False):
+    """
+    Put the person in exactly these groups, and write them into the person's tokens and sessions.
+    Returns how many were rewritten.  new:  an account just made, which has no sign-in to end.
+    """
     pool = _pool()
+    if not new:
+        # Their sign-in on the account page names the old groups for up to 8 hours, and a token made
+        # with it would carry them for a year:  end it (security review of 12 December 2026).  First,
+        # and whatever the change:  when this was done only after a group had been taken away, a
+        # change that failed half way and was tried again found nothing to take away, and ended
+        # nothing (found by a reviewer that was not Claude, 14 December 2026).
+        pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=username)
     have = {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}
     now_in = {g['GroupName'] for g in pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=username).get('Groups', [])}
     for g in groups:
@@ -3879,23 +3930,37 @@ def _set_groups(username, email, groups):
             pool.admin_add_user_to_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
     for g in now_in - set(groups):
         pool.admin_remove_user_from_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
-    if now_in - set(groups):
-        # Their sign-in on the account page still names the old groups for up to 8 hours, and a
-        # token made with it would carry them for a year:  end it (security review of 12 December 2026).
-        pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=username)
-    puts, codes = [], []
-    for key, kept in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)):
-        if kept.get('user') != email:
-            continue
-        if key.startswith(HANDOFF_KEY):
-            # A code on its way to a session would become one with the groups it was made
-            # with:  it goes, and the person signs in again (found in review, 14 December 2026).
-            codes.append(key)
-        elif sorted(kept.get('groups', [])) != groups:
-            kept['groups'] = groups
-            puts.append((key, json.dumps(kept, separators=(',', ':'))))
-    tokens_change(puts=puts, deletes=codes)
-    return len(puts)
+    # From here on a sign-in made before now makes no token or session for this person (the mark,
+    # which the account code looks at in the same step as it writes).  The mark, the rewritten
+    # records and the codes removed go in guarded writes made from a fresh reading each.
+    at, rewritten = int(time.time()), set()
+
+    def change(held):
+        puts, deletes = [], []
+        for key, kept in held:
+            if not isinstance(kept, dict) or kept.get('user') != email:
+                continue
+            if key.startswith(HANDOFF_KEY):
+                # A code on its way to a session would become one with the groups it was made
+                # with:  it goes, and the person signs in again (found in review, 14 December 2026).
+                deletes.append(key)
+            elif sorted(kept.get('groups', [])) != groups:
+                kept = dict(kept, groups=groups)
+                value = json.dumps(kept, separators=(',', ':'))
+                if len(value.encode()) > STORE_VALUE_MOST:
+                    # The store keeps 1 KB under a key.  A token whose name leaves no room for its new groups
+                    # loses the name;  one that still does not fit is revoked.  Neither is left as it was.
+                    value = json.dumps(dict(kept, name=''), separators=(',', ':'))
+                if len(value.encode()) > STORE_VALUE_MOST:
+                    deletes.append(key)
+                else:
+                    puts.append((key, value))
+                rewritten.add(key)
+        if not new and not _marked(held, email, at):
+            puts.append((stale_key(email), str(at)))
+        return puts, deletes
+    tokens_update(change)
+    return len(rewritten)
 
 
 def people_control(body, who):
@@ -3955,7 +4020,7 @@ def people_control(body, who):
                                UserAttributes=[{'Name': 'email', 'Value': email}, {'Name': 'email_verified', 'Value': 'true'}])
         person = _find(email)
         if groups:
-            _set_groups(person['username'], email, groups)
+            _set_groups(person['username'], email, groups, new=True)
         record(who, 'people', {'invited': email, 'groups': groups})
         return {'invited': email, 'groups': groups}
     person = _find(email)
@@ -3976,9 +4041,24 @@ def people_control(body, who):
     if do == 'remove':
         if body.get('confirm') != email:
             raise Refused('To remove a person, confirm with their email address.')
-        mine = [k for k, v in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)) if v.get('user') == email]
-        tokens_change(deletes=mine)
+        mine = set()
+
+        def clear():
+            # Everything of theirs goes, and a mark stays:  a request the pool vouched for before the
+            # account went can write nothing after it (found by a reviewer that was not Claude,
+            # 14 December 2026).  Done before the account is deleted and again after, so that a try
+            # cut short in the middle leaves nothing that a second try cannot find.
+            at = int(time.time())
+
+            def change(held):
+                gone = [k for k, v in held if isinstance(v, dict) and v.get('user') == email]
+                mine.update(gone)
+                return ([] if _marked(held, email, at) else [(stale_key(email), str(at))]), gone
+            tokens_update(change)
+        pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        clear()
         pool.admin_delete_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        clear()
         tokens = sum(k.startswith(TOKEN_KEY) for k in mine)
         record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': sum(k.startswith(SESSION_KEY) for k in mine)})
         return {'removed': email, 'tokens': tokens}
@@ -4402,7 +4482,9 @@ def signed_in(headers):
     if not token or len(token) > 4096:
         return None
     held = _known.get(token)
-    if held and time.time() - held[1] < 120:
+    # Remembered for two minutes, and never past the token's own end (it was, by up to those two
+    # minutes:  found by a reviewer that was not Claude, 14 December 2026).
+    if held and time.time() - held[1] < 120 and time.time() < held[2]:
         return held[0]
     # The claims are read from the token unverified, and count only because
     # GetUser then confirms that Cognito signed this very token.
@@ -4417,7 +4499,11 @@ def signed_in(headers):
     who = attrs.get('email') or user.get('Username') or 'someone'
     if len(_known) > 200:
         _known.clear()
-    _known[token] = (who, time.time())
+    try:
+        ends = float(token_claims(token).get('exp') or 0)
+    except (TypeError, ValueError):
+        ends = 0
+    _known[token] = (who, time.time(), ends)
     return who
 
 

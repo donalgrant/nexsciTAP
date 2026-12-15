@@ -20,6 +20,11 @@ class Store:
     def list_keys(self, KvsARN):
         return {'Items': [{'Key': k, 'Value': v} for k, v in self.items.items()]}
 
+    def get_key(self, KvsARN, Key):
+        if Key not in self.items:
+            raise type('ResourceNotFoundException', (Exception,), {})('NotFound')
+        return {'Value': self.items[Key]}
+
     def update_keys(self, KvsARN, IfMatch, Puts, Deletes):
         if self.conflicts:
             self.conflicts -= 1

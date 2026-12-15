@@ -117,7 +117,8 @@ def test_removing_a_person_wants_their_address_and_revokes_their_tokens(people):
         panel.people_control({'do': 'remove', 'email': 'alice@example.edu'}, 'me')
     assert panel.people_control({'do': 'remove', 'email': 'alice@example.edu', 'confirm': 'alice@example.edu'}, 'me') == \
         {'removed': 'alice@example.edu', 'tokens': 1}
-    assert not pool.users and list(kvs.items) == ['t-' + 'bb' * 32]
+    # (What stays of the person is a mark:  the time before which a sign-in of theirs makes nothing.)
+    assert not pool.users and [k for k in kvs.items if not k.startswith('r-')] == ['t-' + 'bb' * 32]
 
 
 def test_an_invitation_is_sent_again_only_before_the_first_sign_in(people):
@@ -153,7 +154,7 @@ def test_a_persons_sessions_follow_their_groups_and_go_with_them(people):
     assert json.loads(kvs.items['s-' + 'cc' * 32])['groups'] == ['cosmos']
     assert [t['id'] for t in panel.view_people({})['tokens']] == ['aa' * 6]          # sessions are not listed as tokens
     out = panel.people_control({'do': 'remove', 'email': 'alice@example.edu', 'confirm': 'alice@example.edu'}, 'me')
-    assert out['tokens'] == 1 and not kvs.items
+    assert out['tokens'] == 1 and not [k for k in kvs.items if not k.startswith('r-')]
 
 
 def test_the_timer_clears_expired_sessions_only(people):
@@ -178,10 +179,11 @@ def test_taking_a_person_out_of_a_group_ends_their_sign_in(people):
     # 8 hours, and a token made with it would carry a group taken away for a year.
     panel, pool, kvs, _ = people
     pool.users['alice@example.edu'] = 'CONFIRMED'
+    # (Since 15 December 2026 every change of groups ends it, an addition too:  a change tried a
+    # second time after failing half way has nothing left to take away, and must still end it.)
     panel.people_control({'do': 'groups', 'email': 'alice@example.edu', 'groups': ['a', 'b']}, 'me')
-    assert ('alice@example.edu', 'SIGNED_OUT') not in pool.sent          # added to groups:  nothing to end
     panel.people_control({'do': 'groups', 'email': 'alice@example.edu', 'groups': ['a']}, 'me')
-    assert ('alice@example.edu', 'SIGNED_OUT') in pool.sent
+    assert pool.sent.count(('alice@example.edu', 'SIGNED_OUT')) == 2
 
 
 def test_an_unknown_action_on_a_known_person_is_refused(people):
