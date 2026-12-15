@@ -166,7 +166,10 @@ def yours(jobdir, client):
     """May this client see the job in jobdir?  Anyone, unless a signed-in person started it."""
     try:
         with open(os.path.join(jobdir, OWNER)) as f:
-            return f.read().strip() == client
+            who = f.read().strip()
+        # A file caught between its making and its writing is empty, and '' is how someone not
+        # signed in is called:  an empty file is nobody's to see (15 December 2026).
+        return bool(who) and who == client
     except FileNotFoundError:
         return True
     except OSError:
@@ -181,15 +184,24 @@ def claim(jobdir, client):
     run it (a form posted from another page of the same site carries the member's session),
     and read the result with the job's id (review of 13 December 2026).  Nothing for an
     anonymous client, or a job that has an owner.
+
+    Says whether the request may go on.  Two signed-in people can both pass yours() while the
+    job is nobody's;  only one makes the file, and the other used to go on regardless, so a
+    member's request could run a job that had just become someone else's, with the member's
+    groups (Copilot's second review, looked into on 15 December 2026).  The one who loses, and
+    anyone whose claim cannot be written, is refused.
     """
     if '@' not in (client or ''):
-        return                              # a person only:  the panel stopping someone's job does not take it from them
+        return True                         # a person only:  the panel stopping someone's job does not take it from them
     try:
         fd = os.open(os.path.join(jobdir, OWNER), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return yours(jobdir, client)
     except OSError:
-        return
+        return False
     with os.fdopen(fd, 'w') as f:
         f.write(client)
+    return True
 
 
 def owner(jobdir):
@@ -207,23 +219,29 @@ def owner(jobdir):
 
 
 def stop(jobdir, pid):
-    """Stop the process running the job in jobdir, wherever it is."""
+    """
+    Stop the process running the job in jobdir, wherever it is.
+
+    A process is killed by its number only when the worker file says it is on this host and
+    was heard from lately.  A number from a worker long silent, or from the status document
+    when the worker file is missing or cannot be read, may be another process's by now, or a
+    process of another host's job;  killing by it could end someone else's request (Copilot's
+    second review, looked into on 15 December 2026).  In every other case the worker is asked
+    to stop by the mark it looks for at each sign of life (`pid` is no longer acted on).
+    """
 
     own = owner(jobdir)
 
-    if own is not None and own[0] != _host():
+    if own is None or own[0] != _host() or own[2] >= STALE:
         try:
             with open(os.path.join(jobdir, ABORT), 'w'):
                 pass
         except OSError as e:
-            logging.error(f'Could not ask the worker on {own[0]} to stop: {e}')
-        return
-
-    if own is not None:
-        pid = own[1]
-
-    if pid > 0 and pid != os.getpid():
-        os.kill(pid, signal.SIGKILL)
+            logging.error(f'Could not ask the worker of {jobdir} to stop: {e}')
+        if own is not None and own[0] != _host():
+            return                          # its own host says when it has gone
+    elif own[1] > 0 and own[1] != os.getpid():
+        os.kill(own[1], signal.SIGKILL)
 
     # The worker cannot say it is no longer running; say it for it.
     try:

@@ -93,10 +93,16 @@ def test_worker_exits_when_its_status_says_aborted(tmp_path):
     assert proc.wait(timeout=5) == 1
 
 
-def test_job_without_a_worker_file_is_stopped_by_number(tmp_path):
+def test_job_without_a_worker_file_is_asked_to_stop_and_not_killed_by_number(tmp_path):
+    """Until 15 December 2026 the number in the status document was killed;  it may be another's (tests/test_review_night_jobs.py)."""
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    jobworker.stop(tmp_path, proc.pid)
-    assert proc.wait(timeout=5) != 0
+    try:
+        jobworker.stop(tmp_path, proc.pid)
+        assert (tmp_path / "abort").exists()
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def test_mark_lost(tmp_path):

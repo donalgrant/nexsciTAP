@@ -737,7 +737,11 @@ class Tap:
                                     errcode='405')
 
             if self.request_method in ('POST', 'PUT', 'DELETE'):
-                jobworker.claim(self.userWorkdir, jobworker.holder(os.environ.get('TAP_CLIENT'), os.environ.get('TAP_USER')))
+                # The one who loses a race for the claim, having passed the look above while the job
+                # was still nobody's, is answered as for a job that is not theirs (15 December 2026).
+                if not jobworker.claim(self.userWorkdir, jobworker.holder(os.environ.get('TAP_CLIENT'), os.environ.get('TAP_USER'))):
+                    self.__printError__('votable', 'Job not found: ' + self.id,
+                                        errcode='404')
 
             if ((self.tapcontext == 'async') and
                     (self.statuskey.strip('/') == '') and
