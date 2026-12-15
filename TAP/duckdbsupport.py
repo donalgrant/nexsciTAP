@@ -450,7 +450,6 @@ class Cursor:
         self._cur.close()
 
 
-_BARE = None                    # query_tables' own connection, made on first use in each process
 _ALIAS_RE = re.compile(r'\s+AS\s+(?:"(?:[^"]|"")*"|[^\s"]+)\s*$', re.IGNORECASE)
 _PART_RE = re.compile(r'"(?:[^"]|"")*"|[^."]+')
 
@@ -547,13 +546,35 @@ def query_tables(conn, sql):
     connection, and so read a private table whole for anyone (review of
     13 December 2026, the critical finding).  The tree is the same for both.
     """
-    global _BARE, _NO_MACROS
-    if _BARE is None:
-        import duckdb
-        _BARE = duckdb.connect(':memory:')
-        _BARE.execute('SET enable_external_access = false')
-        _BARE.execute('SET lock_configuration = true')
-    duck = _BARE
+    duck = _bare()
+    try:
+        return _tables_read(duck, sql)
+    finally:
+        # Closed before the query runs.  Left open (12 to 15 December 2026) it
+        # held about 150 MB of address space and its own threads in the
+        # request's process.  The process's limit (TAP_PROCESS_MEMORY) counts
+        # address space reserved, not memory used, and an uploaded cross-match
+        # of scattered positions reserves about 1.85 GB of the 2 GB by itself:
+        # with this engine open it passed the limit and failed "Out of
+        # Memory" on every large table (measured in the service's image,
+        # 15 December 2026).
+        try:
+            duck.close()
+        except Exception:
+            pass
+
+
+def _bare():
+    """An empty engine with no access to files, as small as one can be made."""
+    import duckdb
+    duck = duckdb.connect(':memory:', config={'threads': 1, 'memory_limit': '256MB'})
+    duck.execute('SET enable_external_access = false')
+    duck.execute('SET lock_configuration = true')
+    return duck
+
+
+def _tables_read(duck, sql):
+    global _NO_MACROS
     if _NO_MACROS is None:
         _NO_MACROS = _no_macros(duck)
     import json
