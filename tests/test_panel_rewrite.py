@@ -454,8 +454,10 @@ def test_an_image_ingest_is_held_to_its_fields(panel, monkeypatch):
 # ---- image collections after publishing:  a file fetched and compared, and a discarded ingest's files ----
 
 @pytest.fixture
-def file_server():
+def file_server(panel, monkeypatch):
     """A stand-in for the service's /data/ route and for the bucket it redirects to;  it notes what each was sent."""
+    # (The panel asks public addresses only;  this stand-in, on this machine, is let pass for one.)
+    monkeypatch.setattr(panel, '_public_addresses', lambda host, port: ['127.0.0.1'])
     import hashlib
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

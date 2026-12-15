@@ -365,28 +365,76 @@ def fetch_start(url, n, timeout=40):
     """
     if not re.match(r'https?://', url or ''):
         raise ServiceError('The address is not an http or https one.')
-    opener = urllib.request.build_opener(_NoRedirect)
     for hop in range(4):
         headers = {'Range': f'bytes=0-{n - 1}', 'User-Agent': 'aiab-panel'}
         if hop == 0 and SECRET and SERVICE_URL and url.startswith(SERVICE_URL + '/'):
             headers['X-Panel-Secret'] = SECRET
         try:
-            with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
-                data = r.read(n)
-                total = r.headers.get('Content-Range', '').rsplit('/', 1)[-1] if r.status == 206 else r.headers.get('Content-Length', '')
-                return data, int(total) if total.isdigit() else None
-        except urllib.error.HTTPError as e:
-            where = e.headers.get('Location') if e.code in (301, 302, 303, 307, 308) else None
-            if not where:
-                raise ServiceError(f'The address answered {e.code}.')
-            url = urllib.parse.urljoin(url, where)
-            if not re.match(r'https?://', url):
-                raise ServiceError('The address redirects to something that is not http or https.')
+            status, said, data = get_public(url, headers, n, timeout)
         except ServiceError:
             raise
         except Exception as e:
             raise ServiceError(f'No answer from the address: {e}')
+        if status in (200, 206):
+            total = (said.get('Content-Range') or '').rsplit('/', 1)[-1] if status == 206 else said.get('Content-Length') or ''
+            return data, int(total) if total.isdigit() else None
+        where = said.get('Location') if status in (301, 302, 303, 307, 308) else None
+        if not where:
+            raise ServiceError(f'The address answered {status}.')
+        url = urllib.parse.urljoin(url, where)
+        if not re.match(r'https?://', url):
+            raise ServiceError('The address redirects to something that is not http or https.')
     raise ServiceError('The address redirects too many times.')
+
+
+def _public_addresses(host, port):
+    """The addresses a host name stands for, every one of them on the public Internet, or ServiceError."""
+    import ipaddress
+    import socket
+    try:
+        found = [ipaddress.ip_address(i[4][0].split('%')[0]) for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    except (OSError, ValueError):
+        raise ServiceError('The address names a host that cannot be found.')
+    found = [getattr(ip, 'ipv4_mapped', None) or ip for ip in found]
+    if not found or not all(ip.is_global for ip in found):
+        raise ServiceError('The address is not one on the public Internet, and is not asked.')
+    return [str(ip) for ip in found]
+
+
+def get_public(url, headers, n, timeout=40):
+    """
+    (status, headers, the first n bytes) of an address a table gives, asked without following any
+    redirect.  The address is an archive's word, here and at every redirect:  its host must stand
+    for public addresses only, and the connection is made to the address that was looked at, so
+    that a name cannot answer one way for the look and another for the call.  Until 14 December
+    2026 only the scheme was looked at, and an archive could send this function to an address
+    inside AWS (found by a reviewer that was not Claude).
+    """
+    import http.client
+    import socket
+    import ssl
+    parts = urllib.parse.urlsplit(url)
+    scheme, host = parts.scheme.lower(), parts.hostname
+    if scheme not in ('http', 'https') or not host or parts.username is not None or parts.password is not None:
+        raise ServiceError('The address is not a plain http or https one.')
+    try:
+        port = parts.port or (443 if scheme == 'https' else 80)
+    except ValueError:
+        raise ServiceError('The address has no port a connection can be made to.')
+    address = _public_addresses(host, port)[0]
+    sock = socket.create_connection((address, port), timeout=timeout)
+    if scheme == 'https':
+        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn.sock = sock
+    try:
+        conn.request('GET', (parts.path or '/') + ('?' + parts.query if parts.query else ''), headers=headers)
+        r = conn.getresponse()
+        return r.status, r.headers, r.read(n) if r.status in (200, 206) else b''
+    finally:
+        conn.close()
 
 
 def file_seen(expect, whole=True):

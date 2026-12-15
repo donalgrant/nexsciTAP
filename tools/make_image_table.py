@@ -184,11 +184,61 @@ def public_host(url):
     return _checked_hosts[host]
 
 
-class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not public_host(newurl):
-            raise urllib.error.HTTPError(newurl, code, 'redirected to an address that is not public', headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+def _public_addresses(host, port):
+    """The addresses a host name stands for, if every one is on the public Internet;  otherwise none."""
+    import ipaddress
+    import socket
+    try:
+        found = [ipaddress.ip_address(i[4][0].split('%')[0]) for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    except (OSError, ValueError):
+        return []
+    found = [getattr(ip, 'ipv4_mapped', None) or ip for ip in found]
+    if os.environ.get('IMAGE_HOSTS_PRIVATE') == '1':
+        return [str(ip) for ip in found]
+    return [str(ip) for ip in found] if found and all(ip.is_global for ip in found) else []
+
+
+def get_public(url, headers, timeout=120, hops=5):
+    """
+    (status, headers, body, the address that answered) for a listed file, redirects followed by hand.
+    At each address the host is resolved once, every answer must be a public address, and the
+    connection is made to the address that was looked at.  public_host() looks first and keeps its
+    answer;  the library then resolved the name again to connect, so a name could answer one way for
+    the look and another for the call, and reach an address inside the deployment (found by a
+    reviewer that was not Claude, 14 December 2026).
+    """
+    import http.client
+    import socket
+    import ssl
+    from urllib.parse import urljoin, urlsplit
+    for _ in range(hops + 1):
+        parts = urlsplit(url)
+        scheme, host = parts.scheme.lower(), parts.hostname
+        if scheme not in ('http', 'https') or not host or parts.username is not None:
+            raise Problem('fits', 'Its address is not a plain http or https one, and is not read.')
+        port = parts.port or (443 if scheme == 'https' else 80)
+        found = _public_addresses(host, port)
+        if not found:
+            raise Problem('fits', 'Its address, or one it redirects to, is not on the public Internet, and is not read.')
+        sock = socket.create_connection((found[0], port), timeout=timeout)
+        if scheme == 'https':
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.sock = sock
+        try:
+            conn.request('GET', (parts.path or '/') + ('?' + parts.query if parts.query else ''), headers=headers)
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308) and r.headers.get('Location'):
+                url = urljoin(url, r.headers['Location'])
+                continue
+            if r.status not in (200, 206):
+                raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, None)
+            return r.status, r.headers, r.read(), url
+        finally:
+            conn.close()
+    raise Problem('fits', 'Its address redirects too many times.')
 
 
 class UrlSource:
@@ -196,7 +246,6 @@ class UrlSource:
 
     def __init__(self, urls):
         self.urls = urls
-        self.opener = urllib.request.build_opener(_CheckedRedirects)
 
     def files(self):
         for u in self.urls:
@@ -212,18 +261,16 @@ class UrlSource:
         return [{'name': '/'.join(u.split('/')[shared:]), 'size': None, 'etag': '', 'address': u} for u in self.urls]
 
     def read(self, f, a, b):
-        r = urllib.request.Request(f['address'], headers={'Range': f'bytes={a}-{b}', 'User-Agent': 'aiab-image-ingest'})
         if not public_host(f['address']):
             raise Problem('fits', 'Its address is not one on the public Internet, and is not read.')
-        with self.opener.open(r, timeout=120) as h:
-            total = h.headers.get('Content-Range', '').rsplit('/', 1)[-1]
-            if total.isdigit():
-                f['size'] = int(total)
-            elif h.status == 200 and h.headers.get('Content-Length', '').isdigit():
-                f['size'] = int(h.headers['Content-Length'])      # the server ignored the range
-            f['etag'] = (h.headers.get('ETag') or '').strip('"')
-            body = h.read()
-            return body[a:b + 1] if h.status == 200 else body
+        status, said, body, _ = get_public(f['address'], {'Range': f'bytes={a}-{b}', 'User-Agent': 'aiab-image-ingest'})
+        total = (said.get('Content-Range') or '').rsplit('/', 1)[-1]
+        if total.isdigit():
+            f['size'] = int(total)
+        elif status == 200 and (said.get('Content-Length') or '').isdigit():
+            f['size'] = int(said['Content-Length'])      # the server ignored the range
+        f['etag'] = (said.get('ETag') or '').strip('"')
+        return body[a:b + 1] if status == 200 else body
 
     def url(self, f, base):
         return f['address']
@@ -363,6 +410,10 @@ def geometry(h, shape):
     nx, ny = shape
     h = h.copy()
     sip = [k for k in h if re.match(r'(A|B|AP|BP)_(\d+_\d+|ORDER|DMAX)$', k)]
+    # (The library makes tables of the order squared;  the convention has no order over 9.  As TAP/cutout.py.)
+    for k in ('A_ORDER', 'B_ORDER', 'AP_ORDER', 'BP_ORDER'):
+        if k in h and not (isinstance(h[k], int) and 0 <= h[k] <= 9):
+            raise Problem('wcs', f'Its header asks for a distortion of order {h[k]!r} ({k});  the most there is is 9.')
     dropped = 0
     if sip and '-SIP' not in str(h.get('CTYPE1', '')):
         # Distortion terms carried over from the frames a mosaic was made of.  Without the label that
