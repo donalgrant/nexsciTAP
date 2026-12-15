@@ -1442,3 +1442,754 @@ def rule_arn(max_age=3600):
     return arn
 
 
+def rule_arns():
+    """
+    Every rule that passes CloudFront's requests on:  the plain-HTTP one, and the HTTPS
+    one when the service's stack has it (OriginDomainName, OriginCertificateArn).
+    Standby changes them together, whichever CloudFront is using.
+
+    The stack is asked what it has now, not the list kept for an hour:  a stack update that
+    adds the HTTPS rule, or takes it away, must be known to the next standby.  (Seen
+    13 December 2026:  a standby six minutes after HTTPS was switched on paused the plain rule
+    alone, so CloudFront, by then on the HTTPS one, got the load balancer's bare 503 and not
+    the paused page.  Redeploying the panel does not clear the kept list:  it is in the bucket.)
+    """
+    tls = service_resources(60).get('TlsListenerRule')
+    return [rule_arn(60)] + ([tls] if tls else [])
+
+
+def is_paused():
+    """Is the load balancer answering with the paused page instead of the service?"""
+    rules = aws('elbv2').describe_rules(RuleArns=rule_arns())['Rules']
+    return any(a['Type'] == 'fixed-response' for rule in rules for a in rule['Actions'])
+
+
+def set_paused(on, message=None):
+    if on:
+        if message is None:
+            try:
+                message = (banner() or {}).get('message', '')
+            except Exception as e:              # the page matters more than the notice on it
+                print(f'paused page: no notice read: {e!r}')
+                message = ''
+        actions = [{'Type': 'fixed-response', 'FixedResponseConfig': {
+            'StatusCode': '503', 'ContentType': 'text/html', 'MessageBody': paused_page(message)}}]
+    else:
+        actions = [{'Type': 'forward', 'TargetGroupArn': service_resources()['TargetGroup']}]
+    for arn in rule_arns():
+        aws('elbv2').modify_rule(RuleArn=arn, Actions=actions)
+
+
+def healthy_tasks():
+    r = aws('elbv2').describe_target_health(TargetGroupArn=service_resources()['TargetGroup'])
+    return sum(1 for t in r['TargetHealthDescriptions'] if t['TargetHealth']['State'] == 'healthy')
+
+
+def settle():
+    """Once a task answers again, give users the service back instead of the paused page."""
+    svc = ecs_service()
+    # A task of the new start must be running: for a short while after
+    # standby begins, the task being stopped still counts as healthy.
+    if svc['desiredCount'] > 0 and svc['runningCount'] > 0 and is_paused() and healthy_tasks() > 0:
+        set_paused(False)
+        save_state('gaveback', {'at': time.time()})
+        return True
+    return False
+
+
+def just_given_back():
+    """The load balancer takes some seconds to act on a changed rule (20 s seen); don't judge the service in them."""
+    return time.time() - (load_state('gaveback') or {}).get('at', 0) < 90
+
+
+def set_tasks(count, who, why='asked'):
+    if not 0 <= count <= TASK_CAP:
+        raise Refused(f'The panel runs between 0 and {TASK_CAP} tasks.')
+    before = ecs_service()['desiredCount']
+    if count == before:
+        return {'tasks': count, 'changed': False}
+
+    if count == 0:
+        set_paused(True)        # first, so that no user meets a bare gateway error
+    aws('ecs').update_service(cluster=STACK, service=STACK, desiredCount=count)
+    record(who, 'standby' if count == 0 else ('wake' if before == 0 else 'tasks'),
+           {'before': before, 'after': count, 'why': why})
+    return {'tasks': count, 'changed': True, 'before': before}
+
+
+def scheduled_state(at=None):
+    """'run' or 'standby' by the schedule, or None when there is no schedule in force."""
+    sch = load_state('schedule', DEFAULT_SCHEDULE)
+    if not sch.get('enabled'):
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        local = (at or now()).astimezone(ZoneInfo(sch.get('tz', 'UTC')))
+    except Exception:
+        return None
+    hhmm = local.strftime('%H:%M')
+    inside = local.weekday() in sch.get('days', []) and sch['start'] <= hhmm < sch['end']
+    return 'run' if inside else 'standby'
+
+
+def keep_schedule():
+    """
+    Called by the timer.  The schedule acts on its edges only:  when the
+    scheduled state changes, it is applied once.  What the administrator
+    sets by hand in between stands until the next edge.
+    """
+    want = scheduled_state()
+    if want is None:
+        return None
+    sch = load_state('schedule', DEFAULT_SCHEDULE)
+    if sch.get('applied') == want:
+        return None
+    set_tasks(0 if want == 'standby' else max(1, min(int(sch.get('count', 1)), TASK_CAP)), 'schedule', 'schedule')
+    sch['applied'] = want
+    save_state('schedule', sch)
+    return want
+
+
+def set_schedule(body, who):
+    sch = dict(DEFAULT_SCHEDULE)
+    sch['enabled'] = bool(body.get('enabled'))
+    days = sorted({int(d) for d in body.get('days', []) if 0 <= int(d) <= 6})
+    start, end = str(body.get('start', '')), str(body.get('end', ''))
+    for v in (start, end):
+        if not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', v):
+            raise Refused('Times are written HH:MM, 00:00 to 23:59.')
+    if not start < end:
+        raise Refused('The service must start before it stops, on the same day.')
+    if sch['enabled'] and not days:
+        raise Refused('Choose at least one day for the service to run.')
+    tz = str(body.get('tz') or DEFAULT_SCHEDULE['tz'])
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz)
+    except Exception:
+        raise Refused(f'Unknown time zone {tz!r}.')
+    count = int(body.get('count', 1))
+    if not 1 <= count <= TASK_CAP:
+        raise Refused(f'The schedule runs between 1 and {TASK_CAP} tasks.')
+
+    sch.update(days=days, start=start, end=end, tz=tz, count=count)
+    before = load_state('schedule', dict(DEFAULT_SCHEDULE))
+    # Start from the state the schedule calls for now, so that saving it
+    # changes nothing by itself; the next edge is the first to act.
+    save_state('schedule', sch)
+    sch['applied'] = scheduled_state()
+    save_state('schedule', sch)
+    record(who, 'schedule', {'before': {k: before.get(k) for k in DEFAULT_SCHEDULE},
+                             'after': {k: sch.get(k) for k in DEFAULT_SCHEDULE}})
+    return {'schedule': sch}
+
+
+def start_build(who):
+    cb = aws('codebuild')
+    ids = cb.list_builds_for_project(projectName=BUILD_PROJECT, sortOrder='DESCENDING')['ids'][:1]
+    if ids and cb.batch_get_builds(ids=ids)['builds'][0]['buildStatus'] == 'IN_PROGRESS':
+        raise Refused('A build is already running.  One at a time.')
+    b = cb.start_build(projectName=BUILD_PROJECT)['build']
+    record(who, 'rebuild', {'build': b.get('buildNumber')})
+    return {'build': b.get('buildNumber')}
+
+
+def roll_back(tag, who):
+    """Run an earlier image: move the 'live' tag to it and restart the tasks."""
+    if not re.fullmatch(r'[0-9a-f]{7,40}', tag or ''):
+        raise Refused('Name the image by its commit tag.')
+    ecr = aws('ecr')
+    before = (image_tags(f'{ECR_PREFIX}-tap').get('tags') or ['?'])[0]
+    moved = []
+    for repo in (f'{ECR_PREFIX}-tap', f'{ECR_PREFIX}-proxy'):
+        got = ecr.batch_get_image(repositoryName=repo, imageIds=[{'imageTag': tag}],
+                                  acceptedMediaTypes=['application/vnd.docker.distribution.manifest.v2+json',
+                                                      'application/vnd.oci.image.manifest.v1+json',
+                                                      'application/vnd.oci.image.index.v1+json',
+                                                      'application/vnd.docker.distribution.manifest.list.v2+json'])
+        if not got.get('images'):
+            raise Refused(f'There is no image tagged {tag} in {repo}.')
+        image = got['images'][0]
+        try:
+            ecr.put_image(repositoryName=repo, imageManifest=image['imageManifest'],
+                          imageManifestMediaType=image.get('imageManifestMediaType'), imageTag='live')
+            moved.append(repo)
+        except ClientError as e:
+            if e.response['Error']['Code'] != 'ImageAlreadyExistsException':
+                raise
+    restarted = False
+    if ecs_service()['desiredCount'] > 0:
+        aws('ecs').update_service(cluster=STACK, service=STACK, forceNewDeployment=True)
+        restarted = True
+    record(who, 'rollback', {'before': before, 'after': tag, 'moved': moved, 'restarted': restarted})
+    return {'live': tag, 'moved': moved, 'restarted': restarted}
+
+
+# ---- limits ---------------------------------------------------------------
+#
+# The limits are settings of two stacks: the service's, and the firewall's
+# in us-east-1.  The stacks stay their owners.  A change from the panel asks
+# CloudFormation to update the stack with its own template and every other
+# setting as it is, which is what tools/stack-set.sh does by hand; nothing
+# drifts.  CloudFormation acts with this function's permissions, which cover
+# a new task definition, the service's restart on it, and the web ACL.
+
+def _whole(low, high):
+    def check(v):
+        s = str(v).strip().replace(',', '')
+        if not re.fullmatch(r'\d{1,9}', s) or not low <= int(s) <= high:
+            raise ValueError(f'a whole number from {low:,} to {high:,}')
+        return str(int(s))
+    return check
+
+
+def _memory(v):
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(MB|GB)', str(v).strip().upper())
+    mb = float(m.group(1)) * (1000 if m.group(2) == 'GB' else 1) if m else 0
+    if not 200 <= mb <= 3000:
+        raise ValueError('a size from 200MB to 3GB, written like 800MB or 1.5GB')
+    return f'{m.group(1)}{m.group(2)}'
+
+
+def _process_memory(v):
+    """What one request's process may hold: 0 (no limit) or 500MB to 8GB."""
+    t = str(v).strip().upper().replace(' ', '')
+    if t == '0':
+        return '0'
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)(MB|GB)', t)
+    mb = float(m.group(1)) * (1000 if m.group(2) == 'GB' else 1) if m else 0
+    if not 500 <= mb <= 8000:
+        raise ValueError('0 for no limit, or a size from 500MB to 8GB, written like 2GB')
+    return f'{m.group(1)}{m.group(2)}'
+
+
+# Settings of the service's stack that change no task definition: nothing restarts.
+NO_RESTART = ('WorkAreaAlarmGB',)
+
+
+def _volume(v):
+    """A daily volume: 0 (no cap) or a size from 1MB up, written like 500MB, 20GB or 1.5TB."""
+    t = str(v).strip().upper().replace(' ', '')
+    if t in ('0', ''):
+        return '0'
+    m = re.fullmatch(r'(\d{1,6}(?:\.\d{1,3})?)(MB|GB|TB)', t)
+    if not m or float(m.group(1)) * {'MB': 1, 'GB': 1000, 'TB': 1000000}[m.group(2)] < 1:
+        raise ValueError('0 for no cap, or a size written like 500MB, 20GB or 1.5TB')
+    return f'{m.group(1)}{m.group(2)}'
+
+
+def _result_size(v):
+    """The most one result may be: 0 (no limit) or 10MB to 100GB."""
+    t = _volume(v)
+    if t != '0' and (t.endswith('TB') or not 10 <= float(t[:-2]) * (1000 if t.endswith('GB') else 1) <= 100000):
+        raise ValueError('0 for no limit, or a size from 10MB to 100GB')
+    return t
+
+
+def _image_size(v):
+    """What is read of an image for one cutout or preview: 1MB to 16GB."""
+    t = _volume(v)
+    if t == '0' or t.endswith('TB') or not 1 <= float(t[:-2]) * (1000 if t.endswith('GB') else 1) <= 16000:
+        raise ValueError('a size from 1MB to 16GB')
+    return t
+
+
+BLOCKED_MOST = 50
+
+
+def _address(text):
+    """One IPv4 address or range as the firewall holds it ('192.0.2.7/32'); ValueError if it is not one."""
+    import ipaddress
+    t = str(text or '').strip()
+    try:
+        net = ipaddress.ip_network(t if '/' in t else t + '/32', strict=False)
+    except ValueError:
+        raise ValueError('an IPv4 address, or a range written like 192.0.2.0/24')
+    if net.version != 4:
+        raise ValueError('an IPv4 address (the service takes requests over IPv4 only)')
+    if net.prefixlen < 16:
+        raise ValueError('a single address or a range no wider than /16')
+    return str(net)
+
+
+def _addresses(v):
+    seen = []
+    for a in blocked_addresses(str(v or '').replace(' ', '')):
+        a = _address(a)
+        if a not in seen:
+            seen.append(a)
+    if len(seen) > BLOCKED_MOST:
+        raise ValueError(f'at most {BLOCKED_MOST} addresses')
+    return ','.join(sorted(seen))
+
+
+def block_address(body, who):
+    """Refuse an address at the firewall, or stop refusing it: the firewall's BlockedAddresses setting, changed like a limit."""
+    try:
+        address = _address(body.get('address'))
+    except ValueError as e:
+        raise Refused(f'The address must be {e}.')
+    name = firewall_name()
+    if not name:
+        raise Refused('The service has no firewall to block an address at.')
+    st = aws('cloudformation', FIREWALL_REGION).describe_stacks(StackName=name)['Stacks'][0]
+    now_ = {p['ParameterKey']: p.get('ParameterValue', '') for p in st.get('Parameters', [])}
+    if 'BlockedAddresses' not in now_:
+        raise Refused("The firewall's stack has no list of blocked addresses yet.  Deploy deploy/fargate/waf.yaml again first.")
+    have = blocked_addresses(now_['BlockedAddresses'])
+    if body.get('on', True):
+        if address in have:
+            raise Refused(f'{address} is blocked already.')
+        want = have + [address]
+    else:
+        if address not in have:
+            raise Refused(f'{address} is not blocked.')
+        want = [a for a in have if a != address]
+    out = change_limits({'changes': {'BlockedAddresses': ','.join(want)}}, who)
+    return dict(out, address=address, blocked=bool(body.get('on', True)))
+
+
+def _mode(v):
+    if str(v).strip().lower() not in ('count', 'block'):
+        raise ValueError('"block" or "count"')
+    return str(v).strip().lower()
+
+
+LIMITS = {
+    # setting: (which stack, what it must be, what it is)
+    'ClientLimit': ('service', _whole(0, 100), 'requests in progress, one client, per task'),
+    'AsyncClientLimit': ('service', _whole(0, 100), 'async jobs running, one client'),
+    'AsyncLimit': ('service', _whole(0, 100), 'async jobs running, in all'),
+    'FireflyLimit': ('service', _whole(0, 100), "requests in progress, all of Firefly's users, per task"),
+    'FireflyAsyncLimit': ('service', _whole(0, 100), "async jobs running, all of Firefly's users"),
+    'FireflyUserLimit': ('service', _whole(0, 100), "requests in progress, one of Firefly's users, per task"),
+    'FireflyUserAsyncLimit': ('service', _whole(0, 100), "async jobs running, one of Firefly's users"),
+    'QueryMemory': ('service', _memory, 'memory, one query'),
+    'QueryTimeout': ('service', _whole(10, 3600), 'seconds, one query'),
+    'MaxRecLimit': ('service', _whole(1000, 50000000), 'rows, one result'),
+    'DownloadLimit': ('service', _volume, 'volume sent to one client in a day'),
+    'FireflyDownloadLimit': ('service', _volume, "volume sent to all of Firefly's users in a day"),
+    'TotalDownloadLimit': ('service', _volume, 'volume sent to all clients together in a day'),
+    'ResultSize': ('service', _result_size, 'the most one result may be'),
+    'CutoutSize': ('service', _image_size, 'the most of an image read for one cutout'),
+    'PreviewSize': ('service', _image_size, 'the most of an image read for one preview'),
+    'ProcessMemory': ('service', _process_memory, "memory, one request's process"),
+    'WorkAreaAlarmGB': ('service', _whole(1, 1000), 'gigabytes in the work area that raise an alarm'),
+    'RateLimit': ('firewall', _whole(10, 1000000), 'requests in five minutes, one address'),
+    'OverallLimit': ('firewall', _whole(10, 10000000), 'requests in five minutes, all addresses'),
+    'OverallMode': ('firewall', _mode, 'whether the firewall refuses or only counts past the overall limit'),
+    'Mode': ('firewall', _mode, 'whether the firewall refuses or only counts'),
+    'ManagedRules': ('firewall', _mode, "whether AWS's rule sets refuse or only count"),
+    'BlockedAddresses': ('firewall', _addresses, 'addresses the firewall refuses outright'),
+    'TotalLimit': ('service', _whole(0, 14), 'requests in progress, all clients together, per task'),
+}
+
+
+def limit_changes(asked, now):
+    """
+    What is to change, by stack: {'service': {setting: (old, new)}, 'firewall': {...}}.
+    asked is {setting: value}; now is {'service': {setting: value}, 'firewall': {...}}.
+    A value that is what the stack already has is not a change.
+    """
+    out = {}
+    if not isinstance(asked, dict) or not asked:
+        raise Refused('No limit was sent.')
+    for key, value in asked.items():
+        if key not in LIMITS:
+            raise Refused(f'{key!r} is not a limit that is changed from here.')
+        where, check, what = LIMITS[key]
+        try:
+            new = check(value)
+        except ValueError as e:
+            raise Refused(f'{key} ({what}) must be {e}.')
+        if where not in now:
+            raise Refused('The service has no firewall whose limit could be changed.')
+        old = str(now[where].get(key, ''))
+        if new != old:
+            out.setdefault(where, {})[key] = (old, new)
+    limit = lambda k: int(out.get('service', {}).get(k, (0, now.get('service', {}).get(k) or 0))[1])     # noqa: E731
+    if 'service' in out and 0 < limit('AsyncLimit') < limit('AsyncClientLimit'):
+        raise Refused('One client cannot be allowed more async jobs than there may be in all.')
+    return out
+
+
+def change_limits(body, who):
+    cf = {'service': (aws('cloudformation'), STACK)}
+    name = firewall_name()
+    if name:
+        cf['firewall'] = (aws('cloudformation', FIREWALL_REGION), name)
+    stacks = {where: c.describe_stacks(StackName=n)['Stacks'][0] for where, (c, n) in cf.items()}
+    now = {where: {p['ParameterKey']: p.get('ParameterValue', '') for p in st.get('Parameters', [])}
+           for where, st in stacks.items()}
+    changes = limit_changes(body.get('changes'), now)
+    if not changes:
+        raise Refused('Those are the limits in force already.')
+
+    notes = []
+    for where in changes:
+        status = stacks[where]['StackStatus']
+        if status not in ('CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE'):
+            raise Refused(f"The {where}'s settings are being changed now ({status}).  Wait for that to finish.")
+    restarts = any(k not in NO_RESTART for k in changes.get('service', {}))
+    if restarts:
+        svc = ecs_service()
+        if svc['desiredCount'] == 0:
+            raise Refused('The service is in standby.  Start it first:  a change of its limits restarts it, '
+                          'and would start it now.')
+        if len(svc.get('deployments', [])) > 1:
+            raise Refused('The service is restarting now.  Wait for that to finish.')
+        stack_count = int(now['service'].get('DesiredCount') or 1)
+        if svc['desiredCount'] != stack_count:
+            notes.append(f"The number of tasks returns to {stack_count}, the stack's own setting;  it was {svc['desiredCount']}.")
+
+    for where, change in changes.items():
+        c, n = cf[where]
+        c.update_stack(
+            StackName=n, UsePreviousTemplate=True,
+            Parameters=[{'ParameterKey': k, 'ParameterValue': change[k][1]} if k in change
+                        else {'ParameterKey': k, 'UsePreviousValue': True} for k in now[where]],
+            Capabilities=['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM'], Tags=stacks[where].get('Tags', []))
+        record(who, 'limits', {'of': where, **{k: f'{old} to {new}' for k, (old, new) in change.items()}})
+        # What is held of the stack is out of date from this moment: mark it so, to be read again.
+        # (Overwritten, not deleted: this function may not delete from its bucket.)
+        save_state('stack' if where == 'service' else 'firewall',
+                   {'at': 0, 'status': 'UPDATE_IN_PROGRESS', 'updated': time.time(),
+                    'params': dict(now[where], **{k: v[1] for k, v in change.items()})})
+    return {'changed': {where: {k: list(v) for k, v in change.items()} for where, change in changes.items()},
+            'restarts': restarts, 'notes': notes}
+
+
+JOB_ID = re.compile(r'tap_[A-Za-z0-9_]+')
+
+
+def view_jobs(params):
+    """Async jobs that started and have not been seen to end, checked against the service."""
+    hours = max(1, min(int(params.get('hours', '6')), 48))
+    jobs = {}
+    for r in sorted(query_records(hours), key=lambda r: r.get('t', 0)):
+        jid = r.get('id')
+        if not jid or not JOB_ID.fullmatch(jid):
+            continue
+        j = jobs.setdefault(jid, {'id': jid, 'client': r.get('client'), 'started': r.get('t'), 'q': '', 'ended': False})
+        if r.get('q') and not j['q']:
+            j['q'] = r['q']
+        if r.get('job') or r.get('m') == 'DELETE':
+            j['ended'] = True
+
+    running, problem = [], None
+    for j in [j for j in jobs.values() if not j['ended'] and j['q']][-25:]:
+        try:
+            code, text = service(f"/async/{j['id']}/phase", timeout=10)
+        except ServiceError as e:
+            problem = str(e)
+            break
+        j['phase'] = text.strip() if code == 200 else f'({code})'
+        if j['phase'] in ('EXECUTING', 'QUEUED', 'PENDING'):
+            running.append(j)
+    return {'hours': hours, 'jobs': running, 'problem': problem}
+
+
+def abort_job(jid, who):
+    if not JOB_ID.fullmatch(jid or ''):
+        raise Refused('That is not a job id.')
+    code, text = service(f'/async/{jid}/phase', {'PHASE': 'ABORT'}, timeout=20)
+    _, phase = service(f'/async/{jid}/phase', timeout=10)
+    record(who, 'abort', {'job': jid, 'answer': code, 'phase': phase.strip()[:20]})
+    return {'job': jid, 'phase': phase.strip()[:20]}
+
+
+def control(body, who):
+    action = body.get('action')
+    if action == 'tasks':
+        return set_tasks(int(body.get('count', -1)), who)
+    if action == 'people':
+        return people_control(body, who)
+    if action == 'settle':
+        return {'settled': settle()}
+    if action == 'schedule':
+        return set_schedule(body, who)
+    if action == 'rebuild':
+        return start_build(who)
+    if action == 'rollback':
+        return roll_back(body.get('tag'), who)
+    if action == 'abort':
+        return abort_job(body.get('id'), who)
+    if action == 'limits':
+        return change_limits(body, who)
+    if action == 'block':
+        return block_address(body, who)
+    if action == 'banner':
+        return set_banner(body, who)
+    if action == 'upload':
+        return upload_slot(body)
+    if action == 'ingest':
+        return start_ingest(body, who)
+    if action == 'describe':
+        return start_describe(body, who)
+    if action == 'fulltest':
+        return start_full_test(body.get('folder'), who)
+    if action == 'ask':
+        return ask_again(body.get('folder'), who)
+    if action in ('publish', 'discard', 'hide', 'unhide', 'remove', 'restore'):
+        return start_move(action, body.get('folder'), who, confirm=body.get('confirm'), version=body.get('version'),
+                          access=body.get('access'), until=body.get('until'))
+    if action == 'access':
+        return set_access(body.get('folder'), body.get('groups'), who, body.get('until'))
+    raise Refused(f'No control named {action!r}.')
+
+
+# ---- datasets: ingest, publish, hide, remove (stage 3) --------------------
+
+FOLDER = re.compile(r'[a-z][a-z0-9_]{0,62}')
+RESERVED = {'tap_schema', 'staging', 'hidden', 'versions', 'catalogs', 'upload', 'incoming'}
+AREAS = ('staging/', 'hidden/', 'versions/')
+
+
+def folder_name(name):
+    name = str(name or '').strip()
+    if not FOLDER.fullmatch(name) or name in RESERVED:
+        raise Refused('A table name starts with a letter and has only lower-case letters, digits and "_".')
+    return name
+
+
+def keys_under(prefix, bucket=None):
+    out = []
+    for page in aws('s3').get_paginator('list_objects_v2').paginate(Bucket=bucket or CATALOG_BUCKET, Prefix=prefix):
+        out.extend(page.get('Contents', []))
+    return out
+
+
+def area_folders(prefix):
+    """Folders of Parquet files directly under a prefix: name -> files, bytes, modified."""
+    folders = {}
+    for o in keys_under(prefix):
+        rest = o['Key'][len(prefix):]
+        if rest.count('/') != 1 or not rest.endswith('.parquet'):
+            continue
+        f = folders.setdefault(rest.split('/')[0], {'files': 0, 'bytes': 0, 'modified': 0})
+        f['files'] += 1
+        f['bytes'] += o['Size']
+        f['modified'] = max(f['modified'], o['LastModified'].timestamp())
+    return [{'folder': k, **v} for k, v in sorted(folders.items())]
+
+
+def versions():
+    out = {}
+    for o in keys_under('versions/'):
+        parts = o['Key'].split('/')
+        if len(parts) != 4 or not parts[3].endswith('.parquet'):
+            continue
+        v = out.setdefault(parts[1], {}).setdefault(parts[2], {'version': parts[2], 'files': 0, 'bytes': 0})
+        v['files'] += 1
+        v['bytes'] += o['Size']
+    return {k: sorted(v.values(), key=lambda x: x['version'], reverse=True) for k, v in out.items()}
+
+
+def staged():
+    """Every folder in staging with its report."""
+    out = []
+    seen = set()
+    for o in keys_under('staging/'):
+        parts = o['Key'].split('/')
+        if len(parts) != 3 or parts[1] in seen or parts[2] != '_report.json':
+            continue
+        seen.add(parts[1])
+        try:
+            report = json.loads(aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=o['Key'])['Body'].read())
+        except (ClientError, ValueError) as e:
+            report = {'ok': False, 'error': f'The report could not be read: {e}'}
+        report['folder'] = parts[1]
+        report['replaces'] = bool(keys_under(f'{CATALOG_PREFIX}/{parts[1]}/')[:1])
+        if report['replaces'] and report.get('ok'):
+            report['compare'] = compare_with_served(parts[1], report)
+        if not report.get('ok') and image_checks(report):
+            report['checks'] = image_checks(report)     # a collection that failed:  which check, and on which files
+        if report.get('ok'):
+            report['checks'] = file_checks(report, report) + [
+                replaced_check(report.get('compare'), report['replaces'], report.get('ended'))] + [
+                {'key': k, 'name': n, 'status': 'na', 'detail': 'Made after publishing.'}
+                for k, n in LATER_CHECKS + ((FILE_CHECK,) if check_file_of(report) else ())]
+        out.append(report)
+    return out
+
+
+NOT_THE_TABLES_OWN = {'hpx29', 'aiab_x', 'aiab_y', 'aiab_z'}        # added on conversion and by the service
+
+
+def table_of(folder):
+    """The name the service gives a folder's table."""
+    for name, f in table_folders({folder: {}}).items():
+        if f == folder:
+            return name
+    return folder
+
+
+def compare_with_served(folder, report):
+    """What publishing this staged table would change, against the one served now."""
+    key = f"{folder}:{report.get('ended')}"
+    held = load_state('compare', {})
+    if held.get('key') == key:
+        return held['value']
+    table = table_of(folder)
+    try:
+        rows, _ = tap(f'SELECT count(*) AS n FROM {table}')
+        cols, _ = tap(f"SELECT column_name FROM TAP_SCHEMA.columns WHERE table_name = '{table}'")
+    except ServiceError as e:
+        return {'problem': str(e)}
+    before = {c['column_name'] for c in cols} - NOT_THE_TABLES_OWN
+    after = {c['name'] for c in report.get('columns', [])} - NOT_THE_TABLES_OWN
+    was, now_ = int(rows[0]['n']), int(report.get('rows') or 0)
+    value = {'rowsBefore': was, 'rowsAfter': now_, 'added': sorted(after - before), 'removed': sorted(before - after),
+             'warn': bool(before - after) or now_ < 0.9 * was}
+    save_state('compare', {'key': key, 'value': value})
+    return value
+
+
+def ingests():
+    """The conversion tasks the panel has started, newest first, with how each stands now."""
+    held = load_state('ingests', {}).get('list', [])
+    live = [i for i in held if i.get('status') in ('PROVISIONING', 'PENDING', 'RUNNING', 'STARTING')]
+    if live:
+        try:
+            got = aws('ecs').describe_tasks(cluster=INGEST_CLUSTER, tasks=[i['task'] for i in live])
+            by_arn = {t['taskArn']: t for t in got.get('tasks', [])}
+            for i in live:
+                t = by_arn.get(i['task'])
+                if not t:
+                    i['status'] = 'GONE'
+                    continue
+                if t['lastStatus'] == 'STOPPED':
+                    code = (t.get('containers') or [{}])[0].get('exitCode')
+                    i['status'] = 'STAGED' if code == 0 else 'FAILED'
+                    i['ended'] = (t.get('stoppedAt') or now()).timestamp()
+                    if i.get('what') == 'check':
+                        said = full_test(i['folder']) or {}
+                        record('panel', 'full-test-result', {'table': i['folder'], 'result': 'passed' if code == 0 else 'FAILED',
+                                                             'why': said.get('error')})
+                    if code != 0:
+                        i['reason'] = t.get('stoppedReason') or (t.get('containers') or [{}])[0].get('reason') or ''
+                else:
+                    i['status'] = 'STARTING' if t['lastStatus'] in ('PROVISIONING', 'PENDING', 'ACTIVATING') else 'RUNNING'
+            learned = {i['task']: i for i in live}
+            held = change_state('ingests', lambda d: {'list': [learned.get(i['task'], i) for i in d.get('list', [])][-50:]},
+                                {})['list']
+        except ClientError as e:
+            print(f'ingests: {e!r}')
+    return list(reversed(held))[:15]
+
+
+INCOMING = 'upload/incoming/'
+
+
+def incoming():
+    """
+    Files an administrator copied to the bucket by hand, for tables too large
+    to send from a browser: single files, and folders of files that are one table.
+    """
+    files, folders = [], {}
+    for o in keys_under(INCOMING, STATE_BUCKET):
+        rest = o['Key'][len(INCOMING):]
+        if not rest or rest.endswith('/'):
+            continue
+        if '/' not in rest:
+            files.append({'key': o['Key'], 'name': rest, 'bytes': o['Size'], 'modified': o['LastModified'].timestamp()})
+        else:                       # a folder, with whatever folders it holds (an image collection has them)
+            f = folders.setdefault(rest.split('/')[0], {'files': 0, 'bytes': 0, 'modified': 0})
+            f['files'] += 1
+            f['bytes'] += o['Size']
+            f['modified'] = max(f['modified'], o['LastModified'].timestamp())
+    return files + [{'key': f'{INCOMING}{k}/', 'name': k + '/', **v} for k, v in sorted(folders.items())]
+
+
+def upload_slot(body):
+    """Somewhere to put a file, and a link good for an hour that lets the browser put it there."""
+    import secrets
+    name = os.path.basename(str(body.get('filename') or 'table'))
+    name = re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120] or 'table'
+    key = f"upload/{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{secrets.token_hex(5)}/{name}"
+    # Signed for the bucket's own region: a link to the general S3 address
+    # is answered with a redirect for a new bucket, which an upload cannot follow.
+    from botocore.config import Config
+    region = os.environ['AWS_REGION']
+    signer = boto3.client('s3', region_name=region, endpoint_url=f'https://s3.{region}.amazonaws.com',
+                          config=Config(signature_version='s3v4', s3={'addressing_style': 'virtual'}))
+    url = signer.generate_presigned_url('put_object', Params={'Bucket': STATE_BUCKET, 'Key': key}, ExpiresIn=3600)
+    return {'key': key, 'url': url}
+
+
+def run_ingest(folder, env, who, what):
+    held = load_state('ingests', {}).get('list', [])
+    ingests()
+    held = load_state('ingests', {}).get('list', [])
+    if any(i['folder'] == folder and i.get('status') in ('STARTING', 'RUNNING') for i in held):
+        raise Refused(f'A conversion or a test of {folder} is already running.')
+
+    env = dict({'DEST_BUCKET': CATALOG_BUCKET, 'DEST_PREFIX': f'staging/{folder}/'}, **env, NAME=folder)
+    r = aws('ecs').run_task(
+        cluster=INGEST_CLUSTER, taskDefinition=INGEST_TASKDEF, launchType='FARGATE', count=1,
+        networkConfiguration={'awsvpcConfiguration': {
+            'subnets': INGEST_SUBNETS, 'securityGroups': [INGEST_SG], 'assignPublicIp': 'ENABLED'}},
+        overrides={'containerOverrides': [{'name': 'ingest', 'environment': [
+            {'name': k, 'value': str(v)} for k, v in env.items() if v not in (None, '')]}]},
+        propagateTags='TASK_DEFINITION')
+    if not r.get('tasks'):
+        raise Refused('The conversion task could not be started: ' + json.dumps(r.get('failures', []))[:300])
+    task = r['tasks'][0]['taskArn']
+    started = {'folder': folder, 'task': task, 'started': time.time(), 'status': 'STARTING', 'what': what}
+    change_state('ingests', lambda d: {'list': (d.get('list', []) + [started])[-50:]}, {})
+    record(who, what, {'table': folder, 'task': task.split('/')[-1], 'source': env.get('SRC_KEY') or env.get('SRC_PREFIX'),
+                       **{k: env[k] for k in ('RENAME', 'ROW_GROUP') if env.get(k)}})
+    return {'folder': folder, 'task': task.split('/')[-1]}
+
+
+def start_ingest(body, who):
+    folder = folder_name(body.get('name'))
+    key = str(body.get('key') or '')
+    if not key.startswith('upload/') or '..' in key:
+        raise Refused('Upload the file first.')
+    if key.endswith('/'):
+        if not key.startswith(INCOMING) or not keys_under(key, STATE_BUCKET)[:1]:
+            raise Refused('That folder is not in the incoming area.')
+    else:
+        try:
+            aws('s3').head_object(Bucket=STATE_BUCKET, Key=key)
+        except ClientError:
+            raise Refused('The uploaded file is not there.  Upload it again.')
+    schema = str(body.get('schemaKey') or '')
+    if schema and (not schema.startswith('upload/') or '..' in schema):
+        raise Refused('The column list was not uploaded.')
+    # A heading is whatever the table's author wrote, "RA (deg)" for one.  It reaches the
+    # converter as one argument, never through a shell; a leading "-" would read as an option.
+    col = re.compile(r'[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]{0,63}')
+    ra, dec = str(body.get('ra') or 'ra').strip(), str(body.get('dec') or 'dec').strip()
+    if not col.fullmatch(ra) or not col.fullmatch(dec):
+        raise Refused('The names of the two position columns must be 1 to 64 characters and must not start with "-".')
+    if body.get('kind') == 'images':
+        # A collection of FITS images:  a folder of them in the incoming area, or an uploaded list of addresses.
+        mapping = str(body.get('mappingKey') or '')
+        if mapping and (not mapping.startswith('upload/') or '..' in mapping):
+            raise Refused('The mapping file was not uploaded.')
+        collection = str(body.get('collection') or folder).strip()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}', collection):
+            raise Refused('The collection name must be 1 to 63 letters, digits, ".", "_" or "-".')
+        level = str(body.get('calibLevel', 2))
+        if level not in ('0', '1', '2', '3', '4'):
+            raise Refused('The calibration level is 0 to 4.')
+        before = staged_report(folder)
+        started = run_ingest(folder, {'MODE': 'images', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'MAPPING_KEY': mapping,
+                                      'COLLECTION': collection, 'CALIB_LEVEL': level, 'SERVICE_URL': SERVICE_URL,
+                                      'SKIP_BAD': '1' if body.get('skipBad') else '',
+                                      'DESCRIPTION': str(body.get('description') or '')[:500]}, who, 'ingest')
+        # This ingest replaces what is staged under the name:  the files an earlier one copied go with it.
+        try:
+            gone = drop_image_files(folder, before)
+            if gone:
+                record(who, 'discard', {'table': folder, 'imageFiles': gone, 'why': 'replaced by a new ingest'})
+        except Exception as e:
+            print(f'image files of the earlier staging not removed: {e!r}')
+        return started
+    return run_ingest(folder, {'MODE': 'convert', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'SCHEMA_KEY': schema,
+                               'DESCRIPTION': str(body.get('description') or '')[:500], 'RA': ra, 'DEC': dec},
+                      who, 'ingest')
+
+
