@@ -1,0 +1,341 @@
+# One front door on port 80:  / and /about -> the service's own pages,
+# /firefly -> Firefly,  /TAP and /workspace -> TAP.
+#
+# The three containers of a Fargate task share one network namespace, so the
+# other two are reached on localhost:  Firefly on 8080, the TAP service on 8081.
+# Every route to the TAP service sends it $tap_secret (X-Proxy-Secret), which
+# proxy-secret.sh defines at start;  the server refuses a request without it, so
+# Firefly cannot ask its port directly (security review of 12 December 2026, item 4).
+# PUBLIC_HOST, PUBLIC_SCHEME, PROXY_COOKIE_FLAGS and HIPS_URL are filled in
+# from the environment at start-up, wherever they appear as ${NAME}.  TLS, when there is any, ends
+# in front of this container (CloudFront or the load balancer), so requests
+# always arrive here over plain HTTP; PUBLIC_SCHEME says what the user sees.
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
+# Load balancer hostnames are longer than nginx's default allows.
+server_names_hash_bucket_size 128;
+
+# Anything that arrives under another name is sent to the one public hostname
+# (see deploy/ec2/nginx.conf for why).  The load balancer's health checks
+# arrive under the task's private address, so they are answered here.
+server_tokens off;
+
+# Who is asking, as the door named it (X-Viewer-IP:  an address, or "panel").  Insurance
+# for the day the service is reached some other way than through CloudFront, which
+# today always sets it (security review of 11 December, "Left open";  item F of 23
+# November):  a value that is not one of those becomes "unverified", an ordinary
+# client, so nobody can call themselves "health" or the portal.  Only Firefly's own
+# requests, from inside the task with none, go on without it and count as the portal's.
+map "$remote_addr|$http_x_viewer_ip" $viewer_ip {
+    # From inside the task, whatever it says of itself:  a request there that called itself
+    # "panel" would have seen every private table (review of 13 December 2026).
+    "~^127\.0\.0\.1\|"                                   "";
+    "~^[^|]*\|(?<said>(\d{1,3}\.){3}\d{1,3}|panel)$"        $said;
+    default                                                "unverified";
+}
+
+# What only the door may say (X-User, X-Groups:  the account of a good token or session;
+# X-Panel-Anonymous:  the panel asking as nobody) passes from the door's side alone.  From
+# inside the task nothing sets them rightly, so they are taken off (the same review).
+map $remote_addr $door_user {
+    "127.0.0.1"   "";
+    default       $http_x_user;
+}
+map $remote_addr $door_groups {
+    "127.0.0.1"   "";
+    default       $http_x_groups;
+}
+map $remote_addr $door_anonymous {
+    "127.0.0.1"   "";
+    default       $http_x_panel_anonymous;
+}
+
+# Who Firefly is told its viewer is:  the account, for a request with a good
+# access token (the door's X-User), and otherwise the viewer's address.
+map $door_user $portal_user {
+    ''      $viewer_ip;
+    default $door_user;
+}
+# And the groups of that account, which the door names with it and only with it.
+# Nothing for a viewer named by address:  an empty value sends no header at all,
+# so a viewer cannot send one of their own past this proxy.
+map $door_user $portal_groups {
+    ''      '';
+    default $door_groups;
+}
+
+# Whom the portal asks for (Firefly's adapter:  a bearer name and X-Portal-Groups) is
+# believed by the TAP server from the portal alone, so it passes only from inside the
+# task.  From anywhere else the door has already taken both off;  this holds without
+# the door too (security review of 12 December 2026).  An empty value sends none.
+map $remote_addr $inside_authorization {
+    "127.0.0.1"   $http_authorization;
+    default       "";
+}
+map $remote_addr $inside_portal_groups {
+    "127.0.0.1"   $http_x_portal_groups;
+    default       "";
+}
+
+server {
+    listen 80 default_server;
+    location = /healthz { access_log off; return 200 "ok\n"; }
+    # Never kept by a cache: CloudFront keeps some of Firefly's files by
+    # their path alone, and a kept redirect to the same path would be
+    # served under the public name too, to everyone.
+    location / {
+        add_header Cache-Control "no-store" always;
+        return 301 ${PUBLIC_SCHEME}://${PUBLIC_HOST}$request_uri;
+    }
+}
+
+server {
+    listen 80;
+    # "localhost" is the name Firefly's server uses for the TAP service next
+    # to it; the restricted public address is closed to it.
+    server_name ${PUBLIC_HOST} localhost;
+    client_max_body_size 600m;
+
+    # For every answer of this server.  (A location that adds a header of
+    # its own must repeat these: nginx does not then inherit them.)
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    ${HSTS_HEADER}
+
+    gzip on;
+    gzip_proxied any;
+    gzip_types application/javascript text/css application/json;
+
+    location = /healthz { access_log off; return 200 "ok\n"; }
+    # The service's own pages:  a front page that says what this is and
+    # leads to Firefly and to TAP, and a page of examples (deploy/fargate/site).
+    # Static files in this container, so they answer whatever TAP is doing.
+    root /usr/share/nginx/aiab;
+    location = / { try_files /index.html =404; }
+    location /about/ { try_files $uri =404; }
+
+    # A person's account (AUTH-DESIGN.md, phase 1):  the page is static,
+    # and its questions go to the TAP server (TAP/account.py).
+    location = /account { return 301 /account/; }
+    location = /account/api {
+        if ($account_host) { return 404; }     # served on the account host only (account-host.sh)
+        limit_except POST { deny all; }
+        client_max_body_size 16k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+    }
+    # With the account page on a host of its own (ACCOUNT_HOST, account-host.sh;
+    # security review of 12 December 2026, item 2), the browser's session is still
+    # this host's cookie:  the page hands it a code here (TAP/account.py), and a
+    # person sent to sign in comes back by way of /account/back/.
+    location = /account/session {
+        limit_except POST { deny all; }
+        client_max_body_size 1k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+    }
+    location /account/back/ {
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cache-Control "no-store" always;
+        ${HSTS_HEADER}
+        try_files $uri $uri/index.html =404;
+    }
+    # The page holds a person's sign-in in its memory;  it runs no script but
+    # its own, talks to nothing but this service and the people's pool, is
+    # never framed, sends no referrer and is never kept (security review of
+    # 12 December 2026).  The pool's sign-in host is the one in config.json.
+    location /account/ {
+        if ($account_host) { return 301 ${PUBLIC_SCHEME}://$account_host$request_uri; }
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cognito-idp.us-west-2.amazonaws.com https://aiab-people-024489621410.auth.us-west-2.amazoncognito.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cache-Control "no-store" always;
+        ${HSTS_HEADER}
+        try_files $uri $uri/index.html =404;
+    }
+
+    # Firefly's own administration pages are not for the public door.
+    location ^~ /firefly/admin { return 404; }
+
+    location /firefly {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto ${PUBLIC_SCHEME};
+        # Who the viewer is, for the services Firefly calls for them:
+        # written here on every request, whatever the viewer sent, since
+        # the TAP server takes the name on trust (TAP/forkserver.py, _user).
+        # (Not X-Forwarded-Host:  Firefly writes the addresses it gives the
+        # browser from it, and with "localhost" there a search in a browser
+        # polled https://localhost/ and hung.  Seen live, 11 December 2026.)
+        # Nor one the viewer sent:  Firefly sends its user's credential to its
+        # own host, which it reads from these (security review of 12 December
+        # 2026).  An empty value sends none, as an honest browser sends none.
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-User $portal_user;
+        # Their groups, which Firefly's adapter passes on as X-Portal-Groups, so a
+        # private table is theirs through Firefly as at the door (AUTH-DESIGN.md, phase 3).
+        proxy_set_header X-Forwarded-Groups $portal_groups;
+        # Firefly sees plain HTTP and writes its redirects that way.
+        proxy_redirect ~^http://([^/]+)/(.*)$ ${PUBLIC_SCHEME}://$1/$2;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+
+        # Firefly marks its session cookies "Secure".  Over plain HTTP a
+        # browser discards those and searches hang (see deploy/ec2/nginx.conf),
+        # so a deployment without TLS strips the flag here.  Over HTTPS this
+        # line is a comment and the cookies pass through untouched.
+        ${PROXY_COOKIE_FLAGS}
+
+        # CDS's sky-image servers, Firefly's default for the coverage image,
+        # are unreachable (November 2026).  Point the page at another copy.
+        # The page must arrive uncompressed for the substitution to apply.
+        proxy_set_header Accept-Encoding "";
+        sub_filter "http://alasky.u-strasbg.fr/DSS/DSSColor" "${HIPS_URL}";
+        # Firefly 2026.4.1 names the image by its IVOA identifier, which it
+        # resolves through CDS and so cannot (seen 23 November 2026).
+        sub_filter "ivo://CDS/P/DSS2/color" "${HIPS_URL}";
+        # The administrator's notice to users, shown by the service's own
+        # script on the portal's page too.
+        sub_filter "</body>" "<script src=\"/about/banner.js\" defer></script></body>";
+        sub_filter_once off;
+    }
+
+    location /TAP {
+        # An uploaded table may be 50 MB (TAP/tapupload.py);  nothing else
+        # sent to TAP comes near.  The server's 600 MB is for the portal.
+        client_max_body_size ${TAP_BODY_MAX};
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 900s;
+    }
+
+    location /workspace {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+    }
+
+    # The image protocol (TAP/sia.py):  a request for images, answered by
+    # the TAP server as a query.
+    location /sia/ {
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+        proxy_buffering off;
+        proxy_read_timeout 900s;
+    }
+
+    # Cutouts of images (TAP/cutout.py), made and sent by the TAP server.
+    location /soda/ {
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+        proxy_buffering off;
+        proxy_read_timeout 900s;
+    }
+
+    # The links of an image (TAP/datalink.py):  its file and its cutouts.
+    location /datalink/ {
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+    }
+
+    # Pictures of images (TAP/preview.py), made by the TAP server and kept in its work area.
+    location /preview/ {
+        # Not in the request log:  a picture's address may carry a signature that is
+        # good for a quarter of an hour.  The TAP server's own record has the request.
+        access_log off;
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 600s;
+    }
+
+    # Files of an image collection.  The server answers with a redirect to
+    # the bucket (TAP/datafiles.py);  no file passes through here.
+    location /data/ {
+        limit_except GET HEAD { deny all; }
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header Host $http_host;
+    }
+}
