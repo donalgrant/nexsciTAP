@@ -3619,3 +3619,700 @@ ACCOUNT_WORDS = {'list': 'looked at their tokens', 'make': 'made a token', 'revo
                  'endsession': 'signed out', 'handoff': 'asked for a sign-in code', 'redeem': 'a sign-in code used', 'end': 'signed out'}
 
 
+def account_activity(hours=24, most=300):
+    """
+    What people did on the account page, from the store keeper's own log (since 12 December 2026 the
+    page's requests reach the keeper without passing the service, so the Activity tab does not see
+    them):  [{at, who, addr, act, status}], newest first.  None if the panel is not told of the log.
+    """
+    if not KEEPER_LOG:
+        return None
+    out, more = [], {}
+    while len(out) < most * 3:
+        page = aws('logs').filter_log_events(logGroupName=KEEPER_LOG, startTime=int((time.time() - hours * 3600) * 1000),
+                                             filterPattern='"keeper"', limit=1000, **more)
+        for e in page.get('events', []):
+            text = e.get('message', '')
+            try:
+                d = json.loads(text[text.index('{'):])
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get('keeper') not in ('api', 'session', 'http', 'redeem') or 'status' not in d:
+                continue
+            out.append({'at': e['timestamp'] / 1000, 'who': str(d.get('user') or '')[:64], 'addr': str(d.get('addr') or '')[:45],
+                        'act': str(d.get('act') or d.get('keeper'))[:20], 'status': int(d.get('status') or 0)})
+        if not page.get('nextToken'):
+            break
+        more = {'nextToken': page['nextToken']}
+    return sorted(out, key=lambda x: -x['at'])[:most]
+
+
+def view_people(params):
+    if not PEOPLE_POOL or not TOKEN_STORE:
+        return {'configured': False, 'people': [], 'tokens': [], 'groups': []}
+    now_ = time.time()
+    tokens = [{'id': k[len(TOKEN_KEY):len(TOKEN_KEY) + 12], 'user': v.get('user', '?'), 'name': v.get('name', ''),
+               'groups': v.get('groups', []), 'made': v.get('made', 0), 'until': v.get('until', 0),
+               'expired': v.get('until', 0) <= now_} for k, v in tokens_held()]
+    sessions = [{'id': k[len(SESSION_KEY):len(SESSION_KEY) + 12], 'user': v.get('user', '?'), 'groups': v.get('groups', []),
+                 'made': v.get('made', 0), 'until': v.get('until', 0)} for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) > now_]
+    groups = [g['GroupName'] for g in _pool().list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])]
+    people = people_list()
+    untils = {}
+    try:
+        full = labels(full=True)
+        private, problem = {f: x['groups'] for f, x in full.items() if not x['ended']}, None
+        untils = {f: x['until'] for f, x in full.items() if x.get('until') and not x['ended']}
+    except Exception as e:
+        private, problem = {}, f'The private tables could not be listed:  {e!r}'[:200]
+    out = {'configured': True, 'people': people, 'tokens': sorted(tokens, key=lambda t: (t['user'], -t['made'])),
+           'sessions': sorted(sessions, key=lambda x: (x['user'], -x['until'])),
+           'groups': sorted(groups), 'pool': PEOPLE_POOL, 'access': access_picture(people, tokens, sessions, groups, private)}
+    for t in out['access']['tables']:
+        t['until'] = untils.get(t['table'])
+    if problem:
+        out['access']['problem'] = problem
+    try:
+        out['backup'] = backup_seen()
+    except Exception as e:
+        out['backup'], out['backupProblem'] = None, f'The backup could not be read:  {e!r}'[:200]
+    try:
+        out['activity'] = account_activity()
+    except Exception as e:
+        out['activity'], out['activityProblem'] = [], f'The account page\'s record could not be read:  {e!r}'[:200]
+    return out
+
+
+def _groups_asked(body):
+    groups = body.get('groups') or []
+    if isinstance(groups, str):
+        groups = groups.replace(',', ' ').split()
+    groups = sorted({str(g).strip() for g in groups if str(g).strip()})
+    for g in groups:
+        if not GROUP_NAME.fullmatch(g):
+            raise Refused(f'Not a group name (letters, digits, _ and -, at most 40):  {g!r}')
+    if len(groups) > MOST_GROUPS:
+        raise Refused(f'At most {MOST_GROUPS} groups for one person.')
+    return groups
+
+
+def _find(email):
+    """The pool's user for this email address, or None."""
+    # Case aside (security review of 12 December 2026, item 6):  the pool's usernames tell case
+    # apart, and a person is their address in lower case everywhere else.
+    for p in people_list():
+        if str(p['email']).lower() == email.lower():
+            return p
+    return None
+
+
+def _set_groups(username, email, groups):
+    """Put the person in exactly these groups, and write them into the person's tokens."""
+    pool = _pool()
+    have = {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}
+    now_in = {g['GroupName'] for g in pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=username).get('Groups', [])}
+    for g in groups:
+        if g not in have:
+            pool.create_group(UserPoolId=PEOPLE_POOL, GroupName=g, Description='Made in the control panel')
+        if g not in now_in:
+            pool.admin_add_user_to_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
+    for g in now_in - set(groups):
+        pool.admin_remove_user_from_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
+    if now_in - set(groups):
+        # Their sign-in on the account page still names the old groups for up to 8 hours, and a
+        # token made with it would carry them for a year:  end it (security review of 12 December 2026).
+        pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=username)
+    puts, codes = [], []
+    for key, kept in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)):
+        if kept.get('user') != email:
+            continue
+        if key.startswith(HANDOFF_KEY):
+            # A code on its way to a session would become one with the groups it was made
+            # with:  it goes, and the person signs in again (found in review, 14 December 2026).
+            codes.append(key)
+        elif sorted(kept.get('groups', [])) != groups:
+            kept['groups'] = groups
+            puts.append((key, json.dumps(kept, separators=(',', ':'))))
+    tokens_change(puts=puts, deletes=codes)
+    return len(puts)
+
+
+def people_control(body, who):
+    """{"action": "people", "do": invite | resend | groups | remove | revoke | endsession | delgroup, ...}"""
+    if not PEOPLE_POOL or not TOKEN_STORE:
+        raise Refused('This panel is not told of the people\'s pool or the store of tokens (PeoplePool, TokenStore).')
+    do = body.get('do')
+    if do == 'revoke':
+        ident = str(body.get('id') or '').lower()
+        if not re.fullmatch(r'[0-9a-f]{8,64}', ident):
+            raise Refused('Give the start of the token\'s hash, at least eight characters.')
+        gone = [(k, v) for k, v in tokens_held() if k.startswith(TOKEN_KEY + ident)]
+        if len(gone) != 1:
+            raise Refused('No one token starts so.' if not gone else 'More than one token starts so;  give more of it.')
+        tokens_change(deletes=[gone[0][0]])
+        record(who, 'people', {'revoked': ident, 'of': gone[0][1].get('user'), 'name': gone[0][1].get('name')})
+        return {'revoked': ident, 'of': gone[0][1].get('user')}
+
+    if do == 'restoretokens':
+        return restore_store(body, who)
+    if do == 'endsession':
+        ident = str(body.get('id') or '').lower()
+        if not re.fullmatch(r'[0-9a-f]{8,64}', ident):
+            raise Refused('Give the start of the session\'s hash, at least eight characters.')
+        gone = [(k, v) for k, v in tokens_held((SESSION_KEY,)) if k.startswith(SESSION_KEY + ident)]
+        if len(gone) != 1:
+            raise Refused('No one session starts so.' if not gone else 'More than one session starts so;  give more of it.')
+        tokens_change(deletes=[gone[0][0]])
+        record(who, 'people', {'session ended': ident, 'of': gone[0][1].get('user')})
+        return {'ended': ident, 'of': gone[0][1].get('user')}
+    if do == 'delgroup':
+        name = str(body.get('group') or '').strip()
+        if not GROUP_NAME.fullmatch(name):
+            raise Refused('Give the group\'s name.')
+        pool = _pool()
+        if name not in {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}:
+            raise Refused(f'The pool has no group named {name}.')
+        members = sorted(p['email'] for p in people_list() if name in p['groups'])
+        if members:
+            raise Refused(f'{name} has {len(members)} member{"" if len(members) == 1 else "s"} ({", ".join(members[:3])}{", ..." if len(members) > 3 else ""}).  Take them out of it first.')
+        opened = sorted(t for t, label in labels().items() if name in label)
+        if opened:
+            raise Refused(f'{", ".join(opened)} {"is" if len(opened) == 1 else "are"} open to {name}.  Change the access of {"that table" if len(opened) == 1 else "those tables"} first (Datasets, Access).')
+        pool.delete_group(UserPoolId=PEOPLE_POOL, GroupName=name)
+        record(who, 'people', {'group deleted': name})
+        return {'deleted': name}
+
+    email = str(body.get('email') or '').strip().lower()
+    if not PERSON.fullmatch(email) or len(email) > 64:
+        raise Refused('Give an email address, at most 64 characters.')
+    pool = _pool()
+    if do == 'invite':
+        groups = _groups_asked(body)
+        if _find(email):
+            raise Refused(f'{email} has an account already.')
+        pool.admin_create_user(UserPoolId=PEOPLE_POOL, Username=email, DesiredDeliveryMediums=['EMAIL'],
+                               UserAttributes=[{'Name': 'email', 'Value': email}, {'Name': 'email_verified', 'Value': 'true'}])
+        person = _find(email)
+        if groups:
+            _set_groups(person['username'], email, groups)
+        record(who, 'people', {'invited': email, 'groups': groups})
+        return {'invited': email, 'groups': groups}
+    person = _find(email)
+    if not person:
+        raise Refused(f'{email} has no account.')
+    if do == 'resend':
+        if person['status'] != 'FORCE_CHANGE_PASSWORD':
+            raise Refused(f'{email} has signed in already;  there is no invitation to send again.')
+        pool.admin_create_user(UserPoolId=PEOPLE_POOL, Username=person['username'], MessageAction='RESEND',
+                               DesiredDeliveryMediums=['EMAIL'])
+        record(who, 'people', {'reinvited': email})
+        return {'reinvited': email}
+    if do == 'groups':
+        groups = _groups_asked(body)
+        changed = _set_groups(person['username'], email, groups)
+        record(who, 'people', {'groups of': email, 'before': person['groups'], 'after': groups, 'tokens': changed})
+        return {'email': email, 'groups': groups, 'tokens': changed}
+    if do == 'remove':
+        if body.get('confirm') != email:
+            raise Refused('To remove a person, confirm with their email address.')
+        mine = [k for k, v in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)) if v.get('user') == email]
+        tokens_change(deletes=mine)
+        pool.admin_delete_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        tokens = sum(k.startswith(TOKEN_KEY) for k in mine)
+        record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': sum(k.startswith(SESSION_KEY) for k in mine)})
+        return {'removed': email, 'tokens': tokens}
+    raise Refused('Not something the People tab does.')
+
+
+# ---- a backup of the door's store ---------------------------------------------
+#
+# The access tokens live only in the key-value store the door reads, and that store belongs to
+# the service's stack:  deleting or replacing the stack would lose every token, and each person
+# would have to make theirs again.  So the timer keeps a copy of the tokens in the panel's own
+# bucket:  the latest, and one for each of the last 35 days.  What is copied is what the store
+# holds (a token's hash, owner, groups, name and dates), never a token itself, which nothing has.
+# Sessions (eight hours), sign-in codes (a minute) and the tasks' addresses are not copied.
+
+BACKUP_LATEST, BACKUP_DAY, BACKUP_DAYS = 'store-backup/latest', 'store-backup/days/', 35
+
+
+def backup_store():
+    """
+    Called by the timer.  Writes the tokens to the panel's bucket when they have changed, and
+    once a day in any case.  A store that holds no token while the last copy held some is NOT
+    copied over it:  that is what a lost store looks like, and the copy is what would bring it
+    back (it also follows every token being revoked, which the People tab says).  How many were
+    written, 0 for nothing to do, or 'kept' for that case.
+    """
+    if not TOKEN_STORE:
+        return None
+    held = {k: v for k, v in tokens_held()}
+    digest = hashlib.sha256(json.dumps(held, sort_keys=True).encode()).hexdigest()
+    last = load_state(BACKUP_LATEST, {}) or {}
+    day = today()
+    if last.get('digest') == digest and last.get('day') == day:
+        return 0
+    if not held and last.get('tokens'):
+        return 'kept'
+    days = sorted(set((last.get('days') or []) + [day]))[-BACKUP_DAYS:]
+    snap = {'at': time.time(), 'day': day, 'digest': digest, 'days': days, 'tokens': held}
+    save_state(BACKUP_DAY + day, snap)
+    save_state(BACKUP_LATEST, snap)
+    return len(held)
+
+
+def backup_seen():
+    """For the People tab:  when the last copy was made, how many tokens it holds, the days there are copies of, and how many of its tokens the store lacks."""
+    last = load_state(BACKUP_LATEST, None)
+    if not last:
+        return None
+    now_, have = time.time(), {k for k, _ in tokens_held()}
+    missing = [k for k, v in (last.get('tokens') or {}).items() if k not in have and v.get('until', 0) > now_]
+    return {'at': last.get('at'), 'tokens': len(last.get('tokens') or {}), 'days': last.get('days') or [], 'missing': len(missing)}
+
+
+def restore_store(body, who):
+    """
+    Put back the tokens of a copy that the store does not hold:  the latest copy, or a day's.
+    Nothing in the store is changed or removed, and a token past its end is not put back.  A
+    token revoked after the copy was made comes back with it, so the caller confirms.
+    """
+    if body.get('confirm') != 'restore':
+        raise Refused('To put tokens back from the backup, confirm with the word restore.')
+    day = str(body.get('day') or '').strip()
+    if day and not UNTIL.fullmatch(day):
+        raise Refused('Give the day as YYYY-MM-DD, or none for the latest copy.')
+    snap = load_state(BACKUP_DAY + day if day else BACKUP_LATEST, None)
+    if not snap or not isinstance(snap.get('tokens'), dict):
+        raise Refused(f'There is no backup{" of " + day if day else ""}.')
+    now_, have = time.time(), {k for k, _ in tokens_held()}
+    puts = [(k, json.dumps(v, separators=(',', ':'))) for k, v in sorted(snap['tokens'].items())
+            if k.startswith(TOKEN_KEY) and re.fullmatch(r'[0-9a-f]{64}', k[len(TOKEN_KEY):]) and k not in have
+            and isinstance(v, dict) and v.get('until', 0) > now_ and PERSON.fullmatch(str(v.get('user') or ''))]
+    for i in range(0, len(puts), 40):
+        tokens_change(puts=puts[i:i + 40])
+    record(who, 'people', {'tokens restored': len(puts), 'from the backup of': snap.get('day'), 'made': int(snap.get('at') or 0)})
+    return {'restored': len(puts), 'of': len(snap['tokens']), 'day': snap.get('day')}
+
+
+def sweep_sessions():
+    """Remove browser sessions that have expired (the timer, every five minutes).  How many went."""
+    if not TOKEN_STORE:
+        return 0
+    now = time.time()
+    gone = [k for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) <= now]
+    # And tokens a week past their end, which the account page has stopped showing (security
+    # review of 12 December 2026, item 5:  until then nothing removed them).
+    gone += [k for k, v in tokens_held((TOKEN_KEY,)) if v.get('until', 0) <= now - 7 * 86400]
+    tokens_change(deletes=gone[:50])
+    return len(gone[:50])
+
+
+
+# ---- private tables (AUTH-DESIGN.md, phase 2) ------------------------------
+#
+# A table is private when its folder holds ACCESS_FILE, {"groups": [...]}:
+# the service then shows it, and its rows, only to people in one of those
+# groups (tools/make_duckdb_catalog.py).  The label goes with the files:  a
+# publish keeps it unless told otherwise, and hiding, removing and restoring
+# carry it.  The panel itself sees every table.
+
+ACCESS_FILE = '_access.json'
+
+
+def label_asked(groups):
+    """None (public) or the sorted groups asked for;  Refused if they are not plain names."""
+    if isinstance(groups, str):
+        groups = groups.replace(',', ' ').split()
+    groups = sorted({str(g).strip() for g in (groups or []) if str(g).strip()})
+    for g in groups:
+        if not GROUP_NAME.fullmatch(g):
+            raise Refused(f'Not a group name (letters, digits, _ and -, at most 40):  {g!r}')
+    if len(groups) > MOST_GROUPS:
+        raise Refused(f'At most {MOST_GROUPS} groups for one table.')
+    return groups or None
+
+
+UNTIL = re.compile(r'\d{4}-\d{2}-\d{2}')
+MOST_YEARS_PRIVATE = 10
+
+
+def today():
+    return time.strftime('%Y-%m-%d', time.gmtime())
+
+
+def until_asked(text):
+    """
+    None (no end) or the date a table's private period ends, 'YYYY-MM-DD':  from 00:00 UTC that
+    day the table is public (tools/make_duckdb_catalog.py).  Refused if it is not a date to come.
+    """
+    text = str(text or '').strip()
+    if not text:
+        return None
+    try:
+        if not UNTIL.fullmatch(text):
+            raise ValueError
+        time.strptime(text, '%Y-%m-%d')
+    except ValueError:
+        raise Refused(f'Give the date as YYYY-MM-DD:  {text!r} is not one.')
+    if text <= today():
+        raise Refused(f'{text} is not a date to come (dates are UTC, and today is {today()}).  To make the table public now, give no groups.')
+    if int(text[:4]) > int(today()[:4]) + MOST_YEARS_PRIVATE:
+        raise Refused(f'At most {MOST_YEARS_PRIVATE} years ahead.')
+    return text
+
+
+def read_label_raw(folder):
+    """A served table's label as it is written, {'groups': [...], 'until': date or None}, or None if it has none."""
+    try:
+        body = aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=f'{CATALOG_PREFIX}/{folder}/{ACCESS_FILE}')['Body'].read()
+    except Exception as e:
+        if 'NoSuchKey' in type(e).__name__ or 'NoSuchKey' in str(e) or '404' in str(e):
+            return None
+        raise
+    held = json.loads(body)
+    return {'groups': sorted(held.get('groups') or []), 'until': held.get('until')}
+
+
+def ended(raw):
+    """Is this label's proprietary period over?  (The service takes up to five minutes more to say so.)"""
+    return bool(raw and raw.get('until') and str(raw['until']) <= today())
+
+
+def read_label(folder):
+    """The groups a served table is open to, or None if it is public (it has no label, or its label has ended)."""
+    raw = read_label_raw(folder)
+    return None if raw is None or ended(raw) else raw['groups']
+
+
+def write_label(folder, groups, until=None):
+    key = f'{CATALOG_PREFIX}/{folder}/{ACCESS_FILE}'
+    if groups is None:
+        aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=key)
+    else:
+        aws('s3').put_object(Bucket=CATALOG_BUCKET, Key=key, ContentType='application/json',
+                             Body=json.dumps(dict({'groups': list(groups)}, **({'until': until} if until else {}))).encode())
+
+
+def labels(full=False):
+    """
+    {folder: groups} of every private table served.  A table whose private period has ended is
+    public and is not among them.  full:  {folder: {'groups', 'until', 'ended'}} of every label
+    there is, ended ones too.
+    """
+    out, prefix = {}, CATALOG_PREFIX + '/'
+    for page in aws('s3').get_paginator('list_objects_v2').paginate(Bucket=CATALOG_BUCKET, Prefix=prefix):
+        for o in page.get('Contents', []):
+            rest = o['Key'][len(prefix):]
+            if rest.count('/') == 1 and rest.endswith('/' + ACCESS_FILE):
+                folder = rest.split('/')[0]
+                try:
+                    raw = read_label_raw(folder)
+                except Exception:
+                    raw = {'groups': ['(cannot be read)'], 'until': None}
+                if raw is None:
+                    continue
+                if full:
+                    out[folder] = dict(raw, ended=ended(raw))
+                elif not ended(raw):
+                    out[folder] = raw['groups']
+    return out
+
+
+def set_access(folder, groups, who, until=None):
+    """Open a served table to these groups only, until a date if one is given, or (no groups) to everyone."""
+    folder = folder_name(folder)
+    if not any(o['Key'].endswith('.parquet') for o in keys_under(f'{CATALOG_PREFIX}/{folder}/')):
+        raise Refused(f'There is no served folder named {folder}.')
+    before = read_label_raw(folder)
+    after = label_asked(groups)
+    date = until_asked(until)
+    if after is None and date:
+        raise Refused('A date needs groups:  it is when the table stops being private to them.')
+    write_label(folder, after, date)
+    said = lambda raw: 'public' if raw is None or ended(raw) else raw['groups'] if not raw.get('until') else {'groups': raw['groups'], 'until': raw['until']}
+    record(who, 'access', {'table': folder, 'before': said(before), 'after': said(None if after is None else {'groups': after, 'until': date})})
+    return {'folder': folder, 'groups': after, 'until': date, 'note': 'The service sees the change within about five minutes.'}
+
+
+PRIVATE_TABLES_TRIED = 3                # private tables whose every way in the canary tries as nobody, on every run
+
+
+def hidden_check(private):
+    """
+    The canary's question:  is every private table out of sight of someone
+    with no groups?  None may be listed.  And for the first few, every way
+    in is tried as nobody in particular (hidden_ways):  a query on the
+    table, and for an image collection its links, file, cutout, preview and
+    the image search.  (Until 13 December 2026 only the listing was asked.)
+    """
+    rows, took = tap("SELECT table_name FROM TAP_SCHEMA.tables WHERE schema_name = 'main'", timeout=40, anonymous=True)
+    seen = {r['table_name'] for r in rows}
+    leaked = sorted(t for t in private if t in seen)
+    began, open_ways, tried = time.time(), [], 0
+    for table in sorted(private)[:PRIVATE_TABLES_TRIED]:
+        try:
+            ways = hidden_ways(table)
+        except ServiceError as e:
+            open_ways.append(f'{table} could not be tried ({e})')
+            continue
+        tried += len(ways)
+        open_ways += [f'{table}:  {name}' for name, shut in ways if not shut]
+    out = {'ms': int(took * 1000) + int((time.time() - began) * 1000), 'got': len(leaked) + len(open_ways), 'expected': 0,
+           'ok': not leaked and not open_ways, 'tried': tried}
+    said = []
+    if leaked:
+        said.append('listed to nobody in particular:  ' + ', '.join(leaked))
+    if open_ways:
+        said.append('answered to nobody in particular:  ' + ';  '.join(open_ways))
+    if said:
+        out['error'] = '.  '.join(said)[:400]
+    return out
+
+
+def hidden_ways(table):
+    """
+    [(a way in, whether it is shut to nobody in particular)] for one private
+    table.  The panel, which sees everything, first reads one image of it
+    to have something to ask for;  a table that is no image collection is
+    asked only as a table.
+    """
+    if not re.fullmatch(r'\w+', table or ''):
+        raise ServiceError('not a table name')
+    ways = []
+    # The service answers a table the asker may not see as one it does not have:  403 and its own words
+    # (seen live, 13 December 2026;  tap() takes a 403 for the door refusing the panel, so it is not used here).
+    status, body = service_get('/TAP/sync', {'QUERY': f'SELECT TOP 1 * FROM {table}', 'FORMAT': 'csv'}, timeout=30, anonymous=True)
+    if status in (400, 403) and b'is not available for querying' in body:
+        ways.append(('a query on it', True))
+    elif status == 200 and not body.lstrip().startswith(b'<'):
+        ways.append(('a query on it', False))
+    else:
+        raise ServiceError(f'a query on it as nobody was answered {status}, neither with rows nor as an unknown table')
+    try:
+        rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, access_url, s_ra, s_dec FROM {table} ORDER BY access_estsize, obs_publisher_did', timeout=30)
+    except ServiceError:
+        return ways                                         # not an image collection
+    if not rows or not rows[0].get('obs_publisher_did'):
+        return ways
+    ident, address = rows[0]['obs_publisher_did'], rows[0].get('access_url') or ''
+    lon, lat = rows[0].get('s_ra') or '0', rows[0].get('s_dec') or '0'
+    name = ident.encode()
+
+    def ask(path, params):
+        return service_get(path, params, anonymous=True)
+    status, body = ask('/datalink/links', {'ID': ident})
+    ways.append(('its links', b'NotFoundFault' in body and b'/preview/image' not in body and b'#cutout' not in body))
+    status, body = ask('/soda/sync', {'ID': ident, 'CIRCLE': f'{lon} {lat} 0.001'})
+    ways.append(('a cutout', status == 404))
+    status, body = ask('/preview/image', {'ID': ident, 'SIZE': '64'})
+    ways.append(('a preview', status == 404))
+    status, body = ask('/sia/query', {'ID': ident, 'MAXREC': '5'})
+    ways.append(('the image search', b'<TR>' not in body))
+    rows, _ = tap(f"SELECT count(*) AS n FROM ivoa.obscore WHERE obs_publisher_did = '{ident.replace(chr(39), chr(39) * 2)}'", timeout=30, anonymous=True)
+    ways.append(('its rows in ivoa.obscore', int(rows[0]['n']) == 0))
+    own = urllib.parse.urlsplit(address)
+    if own.netloc == urllib.parse.urlsplit(SERVICE_URL).netloc and own.path.startswith('/data/'):
+        status, body = ask(own.path, {})
+        ways.append(('its file', status == 404))
+    return ways
+
+
+VIEWS['people'] = view_people
+
+
+VERIFY_WAIT = 20 * 60        # the service takes up to five minutes to see a change; allow several looks
+
+
+def verify_published():
+    """
+    Called by the timer.  After a publish, ask the service itself for the
+    table: the row count the ingest reported, and one cone search whose
+    answer the ingest worked out from the files.  Until the service's own
+    list catches up it may not know the table, or may still serve the one
+    replaced, so a wrong answer is final only after VERIFY_WAIT.
+    """
+    held = load_state('verify', {})
+    checks = held.get('list', [])
+    waiting = [c for c in checks if c['status'] == 'WAITING']
+    if not waiting:
+        return None
+    out = {}
+    for c in waiting:
+        table, expect, seen = table_of(c['folder']), c['expect'], {}
+        try:
+            rows, _ = tap(f'SELECT count(*) AS n FROM {table}')
+            seen['rows'] = int(rows[0]['n'])
+            cone = expect.get('cone')
+            if cone and seen['rows'] == expect['rows']:
+                got, _ = tap(f"SELECT count(*) AS n FROM {table} WHERE CONTAINS(POINT('ICRS', ra, dec), "
+                             f"CIRCLE('ICRS', {cone['ra']!r}, {cone['dec']!r}, {cone['radius']!r})) = 1")
+                seen['cone'] = int(got[0]['n'])
+        except ServiceError as e:
+            seen['problem'] = str(e)[:200]
+        c['seen'] = seen
+        good = seen.get('rows') == expect['rows'] and (not expect.get('cone') or seen.get('cone') == expect['cone']['count'])
+        if good and expect.get('file'):
+            # An image collection:  one of its files, by the address the table gives for it.
+            seen['file'] = file_seen(expect['file'])
+            good = seen['file']['ok']
+        if good:
+            c.update(status='VERIFIED', ended=time.time())
+            cone = expect.get('cone')
+            canary_table(table, on=True, notBefore=0, why='', fileCheck=file_canary(table, expect.get('file')), check=(
+                {'name': f'cone, {table}', 'expected': cone['count'],
+                 'query': f"SELECT count(*) AS n FROM {table} WHERE CONTAINS(POINT('ICRS',ra,dec),"
+                          f"CIRCLE('ICRS',{cone['ra']!r},{cone['dec']!r},{cone['radius']!r}))=1"} if cone else
+                {'name': f'row count, {table}', 'expected': expect['rows'], 'query': f'SELECT count(*) AS n FROM {table}'}))
+            record('panel', 'publish-check', {'table': c['folder'], 'result': 'the service serves it as staged',
+                                              **{k: v for k, v in seen.items() if k != 'file'},
+                                              **({'file': file_said(expect['file'], seen['file'])} if seen.get('file') else {})})
+        elif time.time() - c['since'] > VERIFY_WAIT:
+            c.update(status='FAILED', ended=time.time())
+            record('panel', 'publish-check', {'table': c['folder'], 'result': 'FAILED', 'expected': expect, **seen})
+            try:
+                announce(f"published table {c['folder']} is not served as staged",
+                         f"{c['folder']} was published {int((time.time() - c['since']) / 60)} minutes ago.  The ingest reported "
+                         f"{expect['rows']:,} rows" + (f" and {expect['cone']['count']:,} in a test cone" if expect.get('cone') else '')
+                         + f".  The service says:  {json.dumps({k: v for k, v in seen.items() if k != 'file'})}"
+                         + (f"\n\n{file_said(expect['file'], seen['file'])}" if seen.get('file') else ''))
+            except Exception as e:
+                print(f'verify: could not announce: {e!r}')
+        out[c['folder']] = c['status']
+    # Asking the service took seconds; put what was learned into the list as it stands now.
+    learned = {(c['folder'], c['since']): c for c in waiting}
+    change_state('verify', lambda d: {'list': [learned.get((c['folder'], c['since']), c) for c in d.get('list', [])][-30:]}, {})
+    return out
+
+
+_known = {}         # token -> (who, checked at), for the few minutes a function instance lives
+
+
+def token_claims(token):
+    """What an access token says of itself (its middle part), unverified; {} if it is not one."""
+    import base64
+    try:
+        part = token.split('.')[1]
+        d = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def ours(claims):
+    """
+    Is this a token of the panel's own user pool, made for the panel's page?
+    Cognito's GetUser vouches that a token is genuine, but answers for a
+    token of ANY user pool, in anybody's account: without this check a
+    person could make a pool of their own, sign in to it, and be let in
+    here.  (Found in review, 23 November 2026.)
+    """
+    if not SIGN_IN_POOL or not SIGN_IN_CLIENT:
+        return False
+    region = SIGN_IN_POOL.split('_')[0]
+    return (claims.get('iss') == f'https://cognito-idp.{region}.amazonaws.com/{SIGN_IN_POOL}'
+            and claims.get('client_id') == SIGN_IN_CLIENT and claims.get('token_use') == 'access')
+
+
+def signed_in(headers):
+    """The email address of whoever holds the request's token, or None."""
+    token = headers.get('x-panel-token', '')
+    if not token or len(token) > 4096:
+        return None
+    held = _known.get(token)
+    if held and time.time() - held[1] < 120:
+        return held[0]
+    # The claims are read from the token unverified, and count only because
+    # GetUser then confirms that Cognito signed this very token.
+    if not ours(token_claims(token)):
+        return None
+    try:
+        user = aws('cognito-idp').get_user(AccessToken=token)
+    except ClientError:
+        _known.pop(token, None)
+        return None
+    attrs = {a['Name']: a['Value'] for a in user.get('UserAttributes', [])}
+    who = attrs.get('email') or user.get('Username') or 'someone'
+    if len(_known) > 200:
+        _known.clear()
+    _known[token] = (who, time.time())
+    return who
+
+
+def tick():
+    """The timer: keep the schedule, give the service back once it answers, run the canary."""
+    out = {}
+    for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch),
+                       ('sessions', sweep_sessions), ('backup', backup_store)):
+        try:
+            out[name] = step()
+        except Exception as e:
+            print(f'tick: {name} failed: {e!r}')
+            out[name] = f'failed: {e}'[:200]
+    out['canary'] = run_canary()
+    try:
+        query_records(168, budget=60)      # keeps the hours of the request log, so the views need not read them
+    except Exception as e:
+        print(f'tick: request log not kept: {e!r}')
+    return out
+
+
+def handler(event, context):
+    if event.get('canary'):
+        return tick()
+    if event.get('move'):
+        return do_move(event['move'])
+
+    http = event.get('requestContext', {}).get('http', {})
+    headers = {k.lower(): v for k, v in (event.get('headers') or {}).items()}
+    name = event.get('rawPath', '').rstrip('/').split('/')[-1]
+
+    if name == 'config':
+        return respond(200, {'signIn': SIGN_IN, 'host': SIGN_IN_HOST, 'client': SIGN_IN_CLIENT,
+                             'returnTo': SIGN_IN_RETURN})
+
+    user = None
+    if SIGN_IN:
+        user = signed_in(headers)
+        if not user:
+            return respond(401, {'error': 'Sign in to use the panel.'})
+
+    if http.get('method', 'GET') == 'POST' and name == 'control':
+        # A page elsewhere cannot add this header to a request it makes the
+        # administrator's browser send here.
+        if headers.get('x-panel') != '1':
+            return respond(403, {'error': 'Not from the panel page.'})
+        address = (headers.get('x-forwarded-for') or '?').split(',')[0].strip()
+        who = f'{user} ({address})' if user else address
+        try:
+            raw = event.get('body') or '{}'
+            if event.get('isBase64Encoded'):
+                import base64
+                raw = base64.b64decode(raw).decode()
+            out = control(json.loads(raw), who)
+            out['asOf'] = time.time()
+            return respond(200, out)
+        except Refused as e:
+            return respond(409, {'error': str(e)})
+        except ServiceError as e:
+            return respond(502, {'error': str(e)})
+        except Exception as e:
+            print(f'control failed: {e!r}')
+            return respond(500, {'error': f'{type(e).__name__}: {e}'[:500]})
+
+    if http.get('method', 'GET') != 'GET':
+        return respond(405, {'error': 'Only the controls take a POST.'})
+
+    view = VIEWS.get(name)
+    if not view:
+        return respond(404, {'error': f'No view named {name!r}', 'views': sorted(VIEWS)})
+
+    try:
+        out = view(event.get('queryStringParameters') or {})
+        out['asOf'] = time.time()
+        if user:
+            out['user'] = user
+        return respond(200, out)
+    except Exception as e:
+        print(f'view {name} failed: {e!r}')
+        return respond(500, {'error': f'{type(e).__name__}: {e}'[:500]})
