@@ -184,6 +184,66 @@ def test_files_being_fetched_have_a_total_too(fixture_root: Path):
         proc.wait(timeout=10)
 
 
+def test_files_have_a_total_when_a_client_has_no_limit_of_its_own(fixture_root: Path):
+    """With no limit for a client, a download was let in without a look at any count, the total among them."""
+    proc, base, workdir = _serve(fixture_root, 'dlnoclient', 'CLIENT_HEADER=X-Client\nCLIENT_LIMIT=0\nTOTAL_LIMIT=4\nTOTAL_EXEMPT=health')
+    try:
+        with open(workdir / 'TAP' / 'huge.txt', 'wb') as f:
+            f.write(b'x' * (64 << 20))
+        (workdir / 'TAP' / 'small.txt').write_text('hello')
+        held = [_stalled_download(base, 'ann', '/workspace/TAP/huge.txt') for _ in range(2)]        # one client, half of TOTAL_LIMIT
+        try:
+            time.sleep(1)
+            for who in ('ann', 'ben'):
+                r = requests.get(base + '/workspace/TAP/small.txt', headers={'X-Client': who})
+                assert r.status_code == 429 and 'the most it sends at once' in r.text, (who, r.text[:200])
+            assert requests.get(base + '/TAP/availability', headers={'X-Client': 'health'}).status_code == 200
+        finally:
+            for s in held:
+                s.close()
+        time.sleep(1)
+        assert requests.get(base + '/workspace/TAP/small.txt', headers={'X-Client': 'ben'}).status_code == 200
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def _stalled_download_for(base, client, user, path):
+    """A file asked for through a portal for one of its users, and never read."""
+    import socket
+    host, port = base.replace('http://', '').split(':')
+    s = socket.create_connection((host, int(port)))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\nX-Client: {client}\r\nAuthorization: Bearer {user}\r\n\r\n'.encode())
+    return s
+
+
+def test_a_portal_user_has_a_share_of_the_files_being_fetched(fixture_root: Path):
+    """Downloads were counted for the portal alone, so one of its users could hold every place it has."""
+    proc, base, workdir = _serve(fixture_root, 'dlusershare',
+                                 'CLIENT_HEADER=X-Client\nSHARED_CLIENTS=firefly\nSHARED_CLIENT_LIMIT=4\nSHARED_USER_LIMIT=2')
+    try:
+        with open(workdir / 'TAP' / 'huge.txt', 'wb') as f:
+            f.write(b'x' * (64 << 20))
+        (workdir / 'TAP' / 'small.txt').write_text('hello')
+        held = [_stalled_download_for(base, 'firefly', 'ann@example.edu', '/workspace/TAP/huge.txt') for _ in range(2)]
+        try:
+            time.sleep(1)
+            get = lambda who: requests.get(base + '/workspace/TAP/small.txt',
+                                           headers={'X-Client': 'firefly', 'Authorization': f'Bearer {who}'})
+            r = get('ann@example.edu')
+            assert r.status_code == 429 and 'ann@example.edu' in r.text and 'files' in r.text, r.text[:200]
+            assert get('ben@example.edu').status_code == 200            # the portal has places left, and they are ben's to use
+        finally:
+            for s in held:
+                s.close()
+        time.sleep(1)
+        assert get('ann@example.edu').status_code == 200
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
 def test_a_portal_users_share_holds_when_the_portal_has_no_limit_of_its_own(fixture_root: Path):
     """With no limit for the portal and none in all, the check returned before it looked at the user's own."""
     proc, base, _ = _serve(fixture_root, 'usershare', 'CLIENT_HEADER=X-Client\nSHARED_CLIENTS=firefly\nSHARED_USER_LIMIT=1')
