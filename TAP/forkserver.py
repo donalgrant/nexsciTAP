@@ -730,3 +730,713 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return answer(503, {'error': 'The sign-in could not be finished.  Try again shortly.'}, note={'act': 'redeem', 'err': 'store'})
         answer(out['status'], out['body'], out.get('user') or '', out.get('note'), out.get('cookie'))
 
+    def _sia(self, what, query):
+        """
+        The image protocol (TAP/sia.py):  a request for images is turned
+        into a query on ivoa.obscore and answered as a synchronous TAP
+        query is, so every limit and the record apply to it unchanged.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+
+        # The address itself is the query's too:  a portal given "<service>/sia" asks there (Firefly, seen 11 December 2026).
+        if what not in ('/query', '') or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import sia as _sia
+
+        started = time.time()
+        try:
+            asked = _sia.request(pairs)
+        except (_sia.SiaError, ValueError, OverflowError) as e:
+            message = str(e) if isinstance(e, _sia.SiaError) else 'A parameter of this request is not as the image protocol writes it.'
+            self._refuse(message, None, status=400)
+            return log_query(self.command, '/sia/query', self._client(), started, 0, None, False, sent=0,
+                             note={'q': ' '.join(f'{k}={v}' for k, v in pairs)[:500], 'err': message})
+
+        # Asked for no rows, the service says what may be asked of it, with the collections,
+        # telescopes and instruments it has, and a portal builds its search form from that.
+        if asked.get('MAXREC') == '0':
+            # Who is asking first:  the choices are read as that person (their private
+            # collections among them), which _client() sets up (seen 13 December 2026:
+            # read before it, a member was offered public collections only).
+            self._client()
+            try:
+                os.environ['SIA_SELF'] = json.dumps(self._choices(_sia.CHOICE_COLUMNS, _sia.MOST_CHOICES))
+            except Exception as e:                  # the description then has no lists to choose from
+                sys.stderr.write(f'image search: the choices were not looked up: {e!r}\n')
+                os.environ['SIA_SELF'] = '{}'
+
+        self.command = 'GET'
+        return self._tap('/sync', urlencode(asked), length=0)
+
+    def _pairs(self, query):
+        """The parameters of a small request, from its query string and its form.  None if it was answered here."""
+        pairs = parse_qsl(query, keep_blank_values=True)
+        if self.command == 'POST':
+            try:
+                length = int(self.headers.get('Content-Length', '0') or '0')
+            except ValueError:
+                self.send_error(400)
+                return None
+            if not 0 <= length <= SIA_MOST:
+                self.close_connection = True
+                self.send_error(413, 'Such a request may be at most %d bytes' % SIA_MOST)
+                return None
+            sent = self.rfile.read(length) if length else b''
+            if 'application/x-www-form-urlencoded' not in (self.headers.get('Content-Type') or '').lower():
+                self._refuse('The request is sent as a query string or as a form (application/x-www-form-urlencoded).',
+                             None, status=400)
+                return None
+            pairs += parse_qsl(sent.decode('utf-8', 'replace'), keep_blank_values=True)
+        return pairs
+
+    def _soda(self, what, query):
+        """
+        A cutout of an image (TAP/cutout.py).  The limits on requests in
+        progress and on volume apply as to a query, and what is sent is
+        counted and recorded.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+        if what != '/sync' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import cutout
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        try:
+            ident, region = cutout.request(pairs)
+        except cutout.CutoutError as e:
+            return refuse(str(e), e.status)
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if PROCESS_MEMORY > 0:
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_DATA, (PROCESS_MEMORY, PROCESS_MEMORY))
+            except (ImportError, ValueError, OSError) as e:
+                sys.stderr.write(f'no memory limit set for the request: {e!r}\n')
+
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+
+            try:
+                row = self._image(ident)
+            except Exception as e:
+                sys.stderr.write(f'cutout: the image was not looked up: {e!r}\n')
+                return refuse('The image could not be looked up.  Try again shortly.', 503)
+            if row is None:
+                return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
+            address, s_region, hdu = row
+
+            if cutout._BAD_IN_URL.search(address or ''):
+                return refuse('The image has no address this service can give.', 404)
+            if region is None:                      # the whole image:  it has an address already
+                self.send_response(303)
+                self.send_header('Location', address)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked})
+
+            from TAP import footprint
+            corners = footprint.corners_of(s_region)
+            read = None
+            try:
+                if corners and not cutout.meets(region, corners):
+                    raise cutout.Nothing()
+                if not self._admit_image():
+                    raise cutout.CutoutError('This service is making as many cutouts and previews as it makes at once.  Try again shortly.', 503)
+                if not self._own_file_named(address):
+                    raise cutout.CutoutError('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
+                read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
+                self._out_of_time('/soda/sync', client, started, asked, read)
+                body, about = cutout.cut(read, int(hdu or 0), region, address)
+            except cutout.Nothing:
+                self.send_response(204)             # SODA:  the region and the image have nothing in common
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked})
+            except cutout.CutoutError as e:
+                return refuse(str(e), e.status)
+            except MemoryError:
+                return refuse('This cutout needs more memory than a request may have.  Ask for a smaller region.', 413)
+            finally:
+                # What the service read to answer counts as volume too, sent or not:  a strip one pixel
+                # wide reads its rows whole, and without this a client could have the service read
+                # without end from the archive that holds the images.
+                self._sent(client, getattr(read, 'count', 0))
+
+            name = re.sub(r'[^A-Za-z0-9._-]', '_', address.rsplit('/', 1)[-1])[:80] or 'image.fits'
+            name = re.sub(r'\.(fits|fit|fts)$', '', name, flags=re.I) + '_cutout.fits'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/fits')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            # In pieces, so that the time allowed is for each piece and not for the whole:  a large cutout
+            # to a slow reader takes minutes (seen 10 December 2026:  207 MB cut off after two).
+            self.connection.settimeout(120)
+            sent, view = 0, memoryview(body)
+            try:
+                for i in range(0, len(body), 1 << 20):
+                    self.wfile.write(view[i:i + (1 << 20)])
+                    sent = min(i + (1 << 20), len(body))
+            except OSError:
+                self.close_connection = True        # the reader went away, or stopped reading
+            finally:
+                # What went out is counted, whether or not all of it did.
+                self._sent(client, sent)
+                note = {'q': asked, 'read': about['read']}
+                if sent < len(body):
+                    note['err'] = f'The reader took {sent} of {len(body)} bytes.'
+                log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=sent, note=note)
+        finally:
+            self._release()
+
+    def _datalink(self, what, query):
+        """
+        The links of images (TAP/datalink.py):  for each ID, the file and
+        the service that cuts a part of it.  A small answer made from the
+        rows of ivoa.obscore;  it takes a place among the requests in
+        progress and is recorded like the others.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+        if what != '/links' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import datalink
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        idents = []
+        for name, value in pairs:
+            name = name.upper()
+            if name == 'ID':
+                if re.search(r'[\x00-\x1f\x7f]', value.strip()) or len(value) > 500:
+                    return refuse('ID:  that is not an ID of this service.', 400)     # (and XML has no way to write those characters)
+                if value.strip() and value.strip() not in idents:
+                    idents.append(value.strip())
+            elif name == 'RESPONSEFORMAT':
+                kind = value.split(';')[0].strip().lower()
+                if kind not in ('', 'votable', 'application/x-votable+xml', 'text/xml'):
+                    return refuse('RESPONSEFORMAT:  links are given as a VOTable (%s).' % datalink.CONTENT_TYPE, 400)
+        overflow = len(idents) > datalink.MOST
+        idents = idents[:datalink.MOST]
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 120))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                found = self._images(idents, datalink.NEEDS) if idents else {}
+                from TAP.configparam import configParam
+                os.environ.pop('HTTP_HOST', None)
+                public = configParam(self.conf).httpurl         # the address the world uses
+                os.environ['HTTP_HOST'] = self.headers.get('Host', '')
+                base = configParam(self.conf).httpurl           # the one this request came by (a portal's may differ)
+            except Exception as e:
+                sys.stderr.write(f'datalink: the images were not looked up: {e!r}\n')
+                return refuse('The images could not be looked up.  Try again shortly.', 503)
+
+            body = datalink.links(base, idents, found, overflow, public=public, sign=self._sign_or_not())
+            self.send_response(200)
+            self.send_header('Content-Type', datalink.CONTENT_TYPE)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent)
+                log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=sent, note={'q': asked, 'n': len(found)})
+        finally:
+            self._release()
+
+    def _signing_key(self, earlier=False):
+        """
+        The key that signs pictures' addresses:  made once, in the shared work area, so every
+        task and every restart knows it.  A hidden file, which _static never serves.  It is
+        written whole beside its place and linked in, so no task ever reads a part of it, and a
+        file that is not a key (empty, cut short) is replaced (review of 13 December 2026:  made
+        in two steps, an empty one stopped every links document).
+
+        After PREVIEW_KEY_DAYS a new one is made, and the one before is kept beside it
+        (.preview-key.old) and still read for an hour, for the addresses it signed;  earlier=True
+        gives that one, or None.
+        """
+        path = os.path.join(self.workdir, '.preview-key')
+        if earlier:
+            try:
+                if time.time() - os.stat(path + '.old').st_ctime > 3600:
+                    return None
+                with open(path + '.old') as f:
+                    key = f.read().strip()
+                return key.encode() if re.fullmatch(r'[0-9a-f]{64}', key) else None
+            except OSError:
+                return None
+        for _ in range(3):
+            try:
+                with open(path) as f:
+                    key = f.read().strip()
+                if re.fullmatch(r'[0-9a-f]{64}', key):
+                    if time.time() - os.stat(path).st_mtime < PREVIEW_KEY_DAYS * 86400:
+                        return key.encode()
+                    os.replace(path, path + '.old')     # its time is up:  kept for the addresses it signed
+                else:
+                    os.unlink(path)                     # not a key:  make another
+            except FileNotFoundError:
+                pass
+            new = f'{path}.{os.getpid()}.{os.urandom(4).hex()}'
+            fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    f.write(os.urandom(32).hex())
+                try:
+                    os.link(new, path)                  # fails if another task's is there first:  then theirs is read
+                except FileExistsError:
+                    pass
+            finally:
+                os.unlink(new)
+        raise OSError('no key for pictures could be made or read')
+
+    def _sign_or_not(self):
+        """The signer the links are given:  _preview_sig, or None (unsigned addresses) if there is no key to sign with."""
+        try:
+            self._signing_key()
+            return self._preview_sig
+        except OSError as e:
+            sys.stderr.write(f'links: the pictures\' addresses are not signed: {e!r}\n')
+            return None
+
+    def _preview_sig(self, ident, size=None, now=None):
+        """A signature for the picture of this image at this size, good for PREVIEW_SIG_SECONDS:  "<until>.<hex>"."""
+        from TAP import preview
+        until = int((now or time.time()) + PREVIEW_SIG_SECONDS)
+        mac = hmac.new(self._signing_key(), f'{ident}|{int(size or preview.DEFAULT_SIZE)}|{until}'.encode(), 'sha256').hexdigest()[:32]
+        return f'{until}.{mac}'
+
+    def _preview_signed(self, ident, pairs, size=None, now=None):
+        """Whether the request carries a signature, still good, for the picture of this image at this size."""
+        from TAP import preview
+        said = [v for k, v in pairs if k.upper() == 'SIG']
+        if len(said) != 1 or not re.fullmatch(r'[0-9]{1,12}\.[0-9a-f]{32}', said[0]):
+            return False
+        until, mac = said[0].split('.')
+        if int(until) < (now or time.time()) or int(until) > (now or time.time()) + PREVIEW_SIG_SECONDS + 60:
+            return False
+        try:
+            keys = [self._signing_key(), self._signing_key(earlier=True)]
+        except OSError as e:
+            sys.stderr.write(f'preview: no key for pictures: {e!r}\n')
+            return False
+        signed = f'{ident}|{int(size or preview.DEFAULT_SIZE)}|{until}'.encode()
+        return any(hmac.compare_digest(hmac.new(key, signed, 'sha256').hexdigest()[:32], mac) for key in keys if key)
+
+    def _preview(self, what, query):
+        """
+        A picture of an image (TAP/preview.py):  made on the first asking
+        and kept in the work area.  The limits apply as to a cutout, and
+        what is sent is counted and recorded.
+        """
+        if what != '/image' or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+
+        from TAP import cutout, preview
+        started = time.time()
+        client = self._client()
+        # Not the signature:  whoever reads the record within its time would hold a working address.
+        asked = ' '.join(f'{k}={v}' for k, v in pairs if k.upper() != 'SIG')[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/preview/image', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        try:
+            ident, size = preview.request(pairs)
+        except cutout.CutoutError as e:
+            return refuse(str(e), e.status)
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if PROCESS_MEMORY > 0:
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_DATA, (PROCESS_MEMORY, PROCESS_MEMORY))
+            except (ImportError, ValueError, OSError) as e:
+                sys.stderr.write(f'no memory limit set for the request: {e!r}\n')
+
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                row = self._images([ident], ('obs_publisher_did', 'access_url', 'hdu')).get(ident)
+            except Exception as e:
+                sys.stderr.write(f'preview: the image was not looked up: {e!r}\n')
+                return refuse('The image could not be looked up.  Try again shortly.', 503)
+            if row is None and self._preview_signed(ident, pairs, size):
+                # An image this asker may not see, named by an address this service signed
+                # for someone who may (its links;  Handler._preview_sig).
+                os.environ['TAP_SEE_ALL'] = '1'
+                try:
+                    row = self._images([ident], ('obs_publisher_did', 'access_url', 'hdu')).get(ident)
+                except Exception as e:
+                    sys.stderr.write(f'preview: the image was not looked up: {e!r}\n')
+                    return refuse('The image could not be looked up.  Try again shortly.', 503)
+                finally:
+                    os.environ.pop('TAP_SEE_ALL', None)
+                note_signed = True
+            else:
+                note_signed = False
+            if row is None or not self._own_file_named(row[1], see_all=note_signed):
+                return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
+            _, address, hdu = row
+
+            path = preview.kept_path(self.workdir, ident, address, int(hdu or 0), size)
+            body, note = preview.kept(path), {'q': asked}
+            if note_signed:
+                note['signed'] = True
+            if body is None:
+                read = None
+                try:
+                    if not self._admit_image():
+                        raise cutout.CutoutError('This service is making as many cutouts and previews as it makes at once.  Try again shortly.', 503)
+                    read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
+                    self._out_of_time('/preview/image', client, started, asked, read)
+                    body, about = preview.render(read, int(hdu or 0), size)
+                except cutout.CutoutError as e:
+                    return refuse(str(e), e.status)
+                except MemoryError:
+                    return refuse('This preview needs more memory than a request may have.', 413)
+                finally:
+                    self._sent(client, getattr(read, 'count', 0))      # what was read counts as volume, as for a cutout
+                preview.keep(path, body)
+                note['read'] = about['read']
+                if about.get('sampled'):
+                    note['sampled'] = True
+
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(body)))
+            # Inline, so a browser still shows it;  the name, so a download keeps it as a PNG.
+            self.send_header('Content-Disposition', f'inline; filename="{preview.file_name(address, hdu, size)}"')
+            self.send_header('Cache-Control', 'private, max-age=3600')
+            self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent)
+                log_query(self.command, '/preview/image', client, started, 0, None, False, sent=sent, note=note)
+        finally:
+            self._release()
+
+    def _table_served(self, table):
+        from TAP import datafiles
+        return datafiles.is_served(table, self.workdir)
+
+    def _out_of_time(self, path, client, started, asked, read):
+        """
+        From here on, the alarm that ends this request says so in the record
+        and counts what was read.  (Unhandled, it ended the process with no
+        line at all.)  The reader's own deadline comes first for an archive
+        that is slow;  this is for whatever else holds a request.
+        """
+        def ended(signum, frame):
+            try:
+                self._sent(client, getattr(read, 'count', 0))
+                log_query(self.command, path, client, started, 0, None, False, sent=0,
+                          note={'q': asked, 'err': 'The request ran out of time and was ended.'})
+            finally:
+                os._exit(1)
+        try:
+            signal.signal(signal.SIGALRM, ended)
+        except (ValueError, OSError):
+            pass
+
+    def _is_listed(self, rel):
+        """Is /data/<rel> on this service the access_url of an image of ivoa.obscore?"""
+        return self._listing(rel)[0]
+
+    def _listing(self, rel):
+        """
+        (listed, private):  is /data/<rel> the access_url of an image that this request may see
+        IN THE TABLE WHOSE FOLDER HOLDS IT, and is that table a private one (a label in the
+        catalog's aiab.access)?  The table is the folder's own, not any table of ivoa.obscore:
+        a row of a public table that named a file under a private table's folder would otherwise
+        hand that file to everyone (review of 13 December 2026;  no ingest makes such a row, and
+        nothing refused one).
+        """
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        table = rel.split('/', 1)[0]
+        if str(info.get('dbms', '')).lower() != 'duckdb' or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', table):
+            return False, False
+        addresses = [f'{scheme}://{host}/data/{rel}' for host in self.own_hosts for scheme in ('https', 'http')]
+        if not addresses:
+            return False, False
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ? "
+                           "AND column_name = 'access_url'", [table])
+            if not cursor.fetchone()[0]:
+                return False, False
+            marks = ', '.join('?' for _ in addresses)
+            cursor.execute(f'SELECT count(*) FROM main."{table}" WHERE access_url IN ({marks})', addresses)
+            if not cursor.fetchone()[0]:
+                return False, False
+            cursor.execute("SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'aiab' AND table_name = 'access'")
+            if not cursor.fetchone()[0]:
+                return True, False
+            cursor.execute('SELECT count(*) FROM aiab.access WHERE table_name = ?', [table])
+            return True, bool(cursor.fetchone()[0])
+        finally:
+            conn.close()
+
+    def _own_file_named(self, address, see_all=False):
+        """
+        For a cutout or a picture:  if the image's address is a file of this service (/data/... on
+        one of its names), is it named by the table whose folder holds it, as this request sees
+        that table (see_all:  as the signed address of a picture is looked up)?  Any other address
+        is another archive's, and is as the row gives it.
+        """
+        parts = urlsplit(address or '')
+        if not (parts.path.startswith('/data/') and parts.hostname in self.own_hosts):
+            return True
+        if see_all:
+            os.environ['TAP_SEE_ALL'] = '1'
+        try:
+            return self._listing(unquote(parts.path[len('/data/'):]))[0]
+        except Exception as e:
+            sys.stderr.write(f'an image file was not looked up in its own table: {e!r}\n')
+            return False
+        finally:
+            if see_all:
+                os.environ.pop('TAP_SEE_ALL', None)
+
+    def _choices(self, columns, most):
+        """{column: its distinct values in ivoa.obscore, at most `most`}, for the image search's description of itself."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return {}
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore'")
+            has = {r[0] for r in cursor.fetchall()}
+            out = {}
+            for column in columns:
+                if column in has:
+                    cursor.execute(f'SELECT DISTINCT "{column}" FROM ivoa.obscore WHERE "{column}" IS NOT NULL ORDER BY 1 LIMIT {int(most)}')
+                    out[column] = [str(r[0]) for r in cursor.fetchall()]
+            return out
+        finally:
+            conn.close()
+
+    def _images(self, idents, columns):
+        """{obs_publisher_did: row} of the images of ivoa.obscore with these IDs, each row these columns."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return {}
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore'")
+            has = {r[0] for r in cursor.fetchall()}
+            if 'obs_publisher_did' not in has:
+                return {}
+            cols = ', '.join(c if c in has else 'NULL' for c in columns)
+            marks = ', '.join('?' for _ in idents)
+            cursor.execute(f'SELECT {cols} FROM ivoa.obscore WHERE obs_publisher_did IN ({marks})', list(idents))
+            out = {}
+            for row in cursor.fetchall():
+                out.setdefault(row[0], row)
+            return out
+        finally:
+            conn.close()
+
+    def _image(self, ident):
+        """(access_url, s_region, hdu) of the image with this obs_publisher_did in ivoa.obscore, or None."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return None
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM duckdb_views() WHERE schema_name = 'ivoa' AND view_name = 'obscore'")
+            if not cursor.fetchone()[0]:
+                return None
+            cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore' AND column_name = 'hdu'")
+            hdu = 'hdu' if cursor.fetchone()[0] else '0'
+            cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident])
+            row = cursor.fetchone()
+            # An ID that has lost its "#<hdu>":  Firefly's "Prepare Download" writes the ID
+            # into the cutout's address without encoding its "#", so what follows it never
+            # reaches a server (seen 13 December 2026).  It is then the file's first image.
+            if row is None and '#' not in ident:
+                cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident + '#0'])
+                row = cursor.fetchone()
+            return row
+        finally:
+            conn.close()
+
+    def _data(self, rel, body=True):
+        """
+        A file of a served table (TAP/datafiles.py):  answered with a redirect
+        to a signed address in the bucket, after the limits have had their
+        say and the file's size has been counted against the client's volume.
+        A file of a private collection is sent by this server itself, as the
+        portal's are (PRIVATE_FILES=stream, the default;  "redirect" goes back to
+        the bucket's address):  no address that anyone holding it could use
+        again leaves the service, and what is counted is what went out.
+        """
+        from TAP import datafiles
+        started = time.time()
+        if not datafiles.configured():
+            return self.send_error(404)
+        client = self._client()
+        try:
+            table, key = datafiles.key_of(rel)
+            # Only a file that a served image table names:  not an earlier ingest's, not one staged and
+            # unpublished, not one a removed table left behind (all of which lie under the same folder).
+            listed, private = self._listing(rel) if datafiles.is_served(table, self.workdir) else (False, False)
+            size = datafiles.size_of(key) if listed else None
+        except ValueError:
+            size = None
+        except Exception as e:
+            sys.stderr.write(f'data file not looked up: {e!r}\n')
+            return self.send_error(503, 'The file store did not answer.  Try again shortly.')
+        if size is None:
+            return self.send_error(404)
+        if body and self._over_volume(client):
+            return
+        byte_range, count = datafiles.asked(self.headers.get('Range'), size) if body else (None, 0)
+        streamed = private and os.environ.get('PRIVATE_FILES', 'stream').strip().lower() != 'redirect'
+        if client in self.shared_clients or streamed:
+            if body and datafiles.impossible(self.headers.get('Range'), size):
+                # (It used to be answered with the whole file;  the bucket itself says 416 to the others.)
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{size}')
+                self.send_header('Content-Length', '0')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
+            return self._data_sent(rel, key, size, byte_range, count, client, started, body, private)
+        try:
+            where = datafiles.signed(key, 'GET' if body else 'HEAD', byte_range)
+        except Exception as e:
+            sys.stderr.write(f'data file not signed: {e!r}\n')
+            return self.send_error(503, 'The file store did not answer.  Try again shortly.')
+        self.send_response(302)
+        self.send_header('Location', where)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+        if body:
+            # Counted when the address is given out:  the bytes themselves go from the bucket.
+            # A small range counts as the least the count writes down, or a file could be had in pieces for nothing.
+            self._sent(client, max(count, _volume.SMALL))
+            log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=count)
+
+    def _data_sent(self, rel, key, size, byte_range, count, client, started, body, private=False):
+        """
+        A file of the service's own, sent to the portal by this server, where anyone else is sent
+        to the bucket:  Firefly carries its bearer header to the bucket's signed address after the
+        redirect, and the bucket refuses a request with two kinds of authorization (seen live,
+        12 December 2026:  400 for every file).  Counted by what went out, as a work-area file is.
+        """
+        from TAP import datafiles
+        if body and not self._admit_download(client):
+            through = ' through this portal' if client in self.shared_clients else ''
+            return self._refuse(f'Too many files being fetched{through} at once (this service sends '
+                                f'{self._limit(client)} at a time).  Try again shortly.\n', 5)
+        sent = 0
+        try:
+            try:
+                got = datafiles.opened(key, byte_range) if body else None
+            except Exception as e:
+                sys.stderr.write(f'data file not read: {e!r}\n')
+                return self.send_error(503, 'The file store did not answer.  Try again shortly.')
+            ctype = mimetypes.guess_type(rel)[0] or 'application/octet-stream'
+            if body and got.get('ContentRange'):
+                self.send_response(206)
+                self.send_header('Content-Range', got['ContentRange'])
+            else:
+                self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(got['ContentLength'] if body else size))
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if body:
+                stream = got['Body']
+                try:
+                    while True:
+                        chunk = stream.read(1 << 20)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        sent += len(chunk)
+                except OSError:
+                    self.close_connection = True
+                finally:
+                    stream.close()
+        finally:
+            if body:
+                self._sent(client, sent)
+                log_query('GET', '/data/' + rel, client, started, 0, None, False, sent=sent,
+                          note=dict({'via': 'server'}, **({'private': True} if private else {})))
+            self._release()
+
