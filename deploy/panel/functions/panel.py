@@ -719,3 +719,726 @@ def sampled_refusals(name, rules=FIREWALL_RULES, minutes=SAMPLE_WINDOW):
     return sorted(rows.values(), key=lambda x: -x['count'])[:40]
 
 
+def blocked_addresses(text):
+    return [a for a in (text or '').split(',') if a]
+
+
+def firewall_rules(name, hours, end):
+    """
+    What AWS's rule sets on the web ACL matched in the period, one entry for
+    each rule that matched anything: [{'set', 'rule', 'refused', 'counted'}],
+    the busiest first.  CloudWatch has a metric only for a rule that has
+    matched, so the rules are found by a search and not from a list.
+    """
+    period = max(300, int(hours * 3600))
+    def search(i, what):
+        return {'Id': i, 'ReturnData': True, 'Expression':
+                "SEARCH('{AWS/WAFV2,ManagedRuleGroup,ManagedRuleGroupRule,WebACL} "
+                f'WebACL="{name}" MetricName="{what}"\', \'Sum\', {period})'}
+    r = aws('cloudwatch', FIREWALL_REGION).get_metric_data(
+        MetricDataQueries=[search('refused', 'BlockedRequests'), search('counted', 'CountedRequests')],
+        StartTime=end - timedelta(hours=hours), EndTime=end)
+    return rule_totals(r['MetricDataResults'])
+
+
+def rule_totals(results):
+    """The search's results as rows.  A result's label is 'set rule metric' (CloudWatch's default for a search)."""
+    rows = {}
+    for res in results:
+        words = (res.get('Label') or '').split()
+        if len(words) < 2 or res.get('Id') not in ('refused', 'counted'):
+            continue
+        total = int(round(sum(res.get('Values') or [])))
+        if total:
+            row = rows.setdefault((words[0], words[1]), {'set': words[0].replace('AWSManagedRules', ''), 'rule': words[1],
+                                                         'refused': 0, 'counted': 0})
+            row[res['Id']] += total
+    return sorted(rows.values(), key=lambda x: -(x['refused'] + x['counted']))
+
+
+def stack_parameters():
+    def make():
+        st = aws('cloudformation').describe_stacks(StackName=STACK)['Stacks'][0]
+        return {'params': {p['ParameterKey']: p.get('ParameterValue', '') for p in st.get('Parameters', [])},
+                'status': st['StackStatus'], 'undone': undone(aws('cloudformation'), STACK, st['StackStatus']),
+                'updated': (st.get('LastUpdatedTime') or st['CreationTime']).timestamp()}
+    return stack_state(make)['params']
+
+
+def undone(cf, stack, status):
+    """Why a stack's last change was undone, if it was: CloudFormation's first complaint."""
+    if 'ROLLBACK' not in status:
+        return None
+    try:
+        events = cf.describe_stack_events(StackName=stack)['StackEvents'][:40]
+        last = next((i for i, e in enumerate(events) if e['ResourceStatus'] == 'UPDATE_IN_PROGRESS'
+                     and e.get('ResourceType') == 'AWS::CloudFormation::Stack'), len(events))
+        why = [e.get('ResourceStatusReason') for e in events[:last] if e.get('ResourceStatusReason')
+               and ('FAILED' in e['ResourceStatus'] or e['ResourceStatus'] == 'UPDATE_ROLLBACK_IN_PROGRESS')]
+        return {'at': events[0]['Timestamp'].timestamp(), 'why': (why[-1] if why else '')[:400]}
+    except Exception as e:
+        print(f'undone: {e!r}')
+        return {'at': time.time(), 'why': ''}
+
+
+def stack_state(make=None, name='stack'):
+    """A stack's settings and status, kept five minutes; looked at again every 15 s while it is being changed."""
+    held = cached(name, 300, make)
+    if not str(held.get('status', '')).endswith('_COMPLETE'):
+        held = cached(name, 15, make)
+    return held
+
+
+QUERY_WORD = 'TAPQ'
+VERSION_WORD = 'TAPV'
+
+
+def log_events(pattern, since, limit=20000, stream_prefix=None):
+    kw = {'logGroupName': LOG_GROUP, 'startTime': int(since * 1000), 'filterPattern': pattern}
+    if stream_prefix:
+        kw['logStreamNamePrefix'] = stream_prefix
+    out, deadline = [], time.time() + 20
+    for page in aws('logs').get_paginator('filter_log_events').paginate(**kw):
+        out.extend(page['events'])
+        if len(out) >= limit or time.time() > deadline:
+            break
+    return out
+
+
+def _record(message):
+    i = message.find(QUERY_WORD + ' {')
+    if i < 0:
+        return None
+    try:
+        return json.loads(message[i + len(QUERY_WORD) + 1:])
+    except ValueError:
+        return None
+
+
+def _read_requests(start, end, deadline):
+    """
+    The request records logged from start up to end (seconds), each with the
+    hour it was logged in, and whether the whole span was read before the
+    deadline.
+    """
+    kw = {'logGroupName': LOG_GROUP, 'startTime': int(start * 1000), 'endTime': int(end * 1000) - 1,
+          'filterPattern': f'"{QUERY_WORD}"'}
+    out = []
+    for page in aws('logs').get_paginator('filter_log_events').paginate(**kw):
+        for e in page['events']:
+            r = _record(e['message'])
+            if r is not None:
+                out.append((e['timestamp'] // 3600000, r, e.get('eventId') or f"{e['timestamp']}:{e['message']}"))
+        if time.time() > deadline:
+            return out, False
+    return out, True
+
+
+# The request log by the hour.  Reading a day of it from CloudWatch took 10 to
+# 12 s on every look at Activity or Datasets (21 November 2026).  An hour that
+# is over does not change, so it is read once, kept in the panel's bucket
+# (state/tapq/<hour>.json) and held in memory while this copy of the function
+# lives.  Only the hour in progress is read from CloudWatch each time.
+_hours = {}
+_live = {}
+LIVE_OVERLAP = 180      # seconds read again each time, for lines that arrive late
+HOUR_SETTLED = 600      # an hour is kept once it has been over this long: log lines arrive a little late
+HOUR_BLOCK = 24         # hours read from CloudWatch in one go when several are missing
+HOURS_HELD = 24 * 8
+
+
+def query_records(hours, budget=20):
+    """The service's request records of the last hours, oldest first."""
+    from concurrent.futures import ThreadPoolExecutor
+    at = time.time()
+    since, deadline = at - hours * 3600, at + budget
+    first, closed = int(since // 3600), int((at - HOUR_SETTLED) // 3600) - 1     # closed: the last hour that is kept
+
+    need = [h for h in range(first, closed + 1) if h not in _hours]
+    if need:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for h, held in zip(need, pool.map(lambda h: load_state(f'tapq/{h}'), need)):
+                if isinstance(held, list):
+                    _hours[h] = held
+    missing = [h for h in need if h not in _hours]
+    while missing and time.time() < deadline:               # the newest first: they are the ones looked at
+        block = [missing.pop()]
+        while missing and len(block) < HOUR_BLOCK and missing[-1] == block[-1] - 1:
+            block.append(missing.pop())
+        got, whole = _read_requests(block[-1] * 3600, (block[0] + 1) * 3600, deadline)
+        if not whole:
+            break                                           # not kept: the next look reads it again
+        for h in block:
+            _hours[h] = [r for hour, r, _ in got if hour == h]
+            try:
+                save_state(f'tapq/{h}', _hours[h])
+            except ClientError as e:
+                print(f'query_records: hour {h} could not be kept: {e!r}')
+    for h in [h for h in _hours if h < at // 3600 - HOURS_HELD]:
+        del _hours[h]
+
+    recs = []
+    for h in range(first, closed + 1):
+        recs.extend(_hours.get(h, ()))
+    # The hours not yet kept: read whole the first time, and after that only
+    # the last few minutes, added to what this copy of the function holds.
+    start = (closed + 1) * 3600
+    if _live.get('start') != start:
+        _live.clear()
+        _live.update(start=start, until=start, seen={})
+    live, whole = _read_requests(max(start, _live['until'] - LIVE_OVERLAP), at + 60, max(deadline, time.time() + 8))
+    for _, r, key in live:
+        _live['seen'][key] = r
+    if whole:
+        _live['until'] = at
+    recs.extend(sorted(_live['seen'].values(), key=lambda r: r.get('t', 0)))
+    return [r for r in recs if r.get('t', since) >= since]
+
+
+def is_query(r):
+    """A record of a query being answered: a sync request, or an async job ending."""
+    return 'q' in r and (r.get('job') or r.get('path') == '/sync')
+
+
+# Requests for images, which are not queries:  where the path starts, and what the page calls them.
+IMAGE_REQUESTS = (('/data/', 'Files'), ('/soda/sync', 'Cutouts'), ('/preview/image', 'Previews'),
+                  ('/datalink/links', 'Links'))
+
+
+def image_requests(recs):
+    """
+    What was asked of the image endpoints:  for each kind, how many, how many
+    failed, the bytes sent, the bytes the service read to answer (from the
+    bucket or from another archive), and the median time;  and the latest
+    failures.  A search for images is a query and is counted with the queries.
+    """
+    kinds = {name: {'what': name, 'n': 0, 'failed': 0, 'bytes': 0, 'read': 0, 'ms': []} for _, name in IMAGE_REQUESTS}
+    failed = []
+    for r in recs:
+        path = r.get('path') or ''
+        name = next((n for start, n in IMAGE_REQUESTS if path.startswith(start)), None)
+        if not name:
+            continue
+        k = kinds[name]
+        k['n'] += 1
+        k['bytes'] += r.get('bytes') or 0
+        k['read'] += r.get('read') or 0
+        k['ms'].append(r.get('ms', 0))
+        if r.get('err'):
+            k['failed'] += 1
+            failed.append({'t': r.get('t'), 'ms': r.get('ms'), 'client': r.get('client'), 'path': path,
+                           'q': r.get('q'), 'err': r.get('err')})
+    for k in kinds.values():
+        times = sorted(k.pop('ms'))
+        k['medianMs'] = times[len(times) // 2] if times else None
+    return {'kinds': [kinds[name] for _, name in IMAGE_REQUESTS],
+            'failed': sorted(failed, key=lambda r: -(r['t'] or 0))[:15]}
+
+
+def view_activity(params):
+    hours = max(1, min(int(params.get('hours', '24')), 168))
+    recs = query_records(hours)
+    queries = [r for r in recs if is_query(r)]
+
+    end = int(time.time() // 3600 + 1) * 3600
+    buckets = {end - 3600 * (i + 1): {'ok': 0, 'failed': 0} for i in range(hours)}
+    for r in queries:
+        b = int(r['t'] // 3600) * 3600
+        if b in buckets:
+            buckets[b]['failed' if r.get('phase') == 'ERROR' else 'ok'] += 1
+
+    clients = {}
+    for r in recs:
+        c = clients.setdefault(r.get('client', '?'), {'requests': 0, 'queries': 0, 'failed': 0, 'ms': 0, 'rows': 0})
+        c['requests'] += 1
+        if is_query(r):
+            c['queries'] += 1
+            c['ms'] += r.get('ms', 0)
+            c['rows'] += r.get('rows', 0)
+            c['failed'] += r.get('phase') == 'ERROR'
+
+    def brief(r):
+        return {k: r.get(k) for k in ('t', 'ms', 'client', 'path', 'job', 'phase', 'rows', 'fmt', 'q', 'err')}
+
+    done = [r for r in queries if r.get('phase') == 'COMPLETED']
+    times = sorted(r['ms'] for r in done)
+
+    return {
+        'hours': hours, 'recorded': bool(recs),
+        'perHour': [[t, v['ok'], v['failed']] for t, v in sorted(buckets.items())],
+        'totals': {'requests': len(recs), 'queries': len(queries),
+                   'failed': sum(1 for r in queries if r.get('phase') == 'ERROR'),
+                   'async': sum(1 for r in queries if r.get('job')),
+                   'medianMs': times[len(times) // 2] if times else None,
+                   'p95Ms': times[int(len(times) * 0.95)] if times else None},
+        'clients': sorted(({'client': k, **v} for k, v in clients.items()),
+                          key=lambda c: -c['requests'])[:15],
+        'slow': [brief(r) for r in sorted(done, key=lambda r: -r['ms'])[:10]],
+        'failed': [brief(r) for r in sorted((r for r in queries if r.get('phase') == 'ERROR'),
+                                            key=lambda r: -r['t'])[:15]],
+        'recent': [brief(r) for r in sorted(queries, key=lambda r: -r['t'])[:25]],
+        'images': image_requests(recs),
+    }
+
+
+def catalog_folders():
+    """What is in the catalog area of the bucket, by folder."""
+    folders = {}
+    prefix = CATALOG_PREFIX + '/'
+    for page in aws('s3').get_paginator('list_objects_v2').paginate(Bucket=CATALOG_BUCKET, Prefix=prefix):
+        for o in page.get('Contents', []):
+            rest = o['Key'][len(prefix):]
+            if '/' not in rest or not rest.endswith('.parquet'):
+                continue
+            f = folders.setdefault(rest.split('/')[0], {'files': 0, 'bytes': 0, 'modified': 0})
+            f['files'] += 1
+            f['bytes'] += o['Size']
+            f['modified'] = max(f['modified'], o['LastModified'].timestamp())
+    return folders
+
+
+def table_folders(folders):
+    """The stack's TABLES setting renames folders: 'allwise=allwise_k0_8/*.parquet'."""
+    names = {}
+    for item in (stack_parameters().get('Tables') or '').split(','):
+        if '=' in item:
+            name, path = item.split('=', 1)
+            names[path.strip().split('/')[0]] = name.strip()
+    return {names.get(folder, folder): folder for folder in folders}
+
+
+STATUS_WORD = 'TAPC'
+
+
+def discovery():
+    """What the service last said of each folder it found: served or not and why, and warnings (its TAPC lines)."""
+    held = load_state('discovery', {'tables': {}, 'cursor': 0})
+    since = max(held.get('cursor', 0), time.time() - 14 * 86400)
+    latest = since
+    try:
+        for e in log_events(f'"{STATUS_WORD}"', since, limit=5000):
+            m, t = e['message'], e['timestamp'] / 1000
+            i = m.find(STATUS_WORD + ' {')
+            if i < 0 or t <= since:
+                continue
+            try:
+                said = json.loads(m[i + len(STATUS_WORD) + 1:])
+            except ValueError:
+                continue
+            said['at'] = t
+            held['tables'][said.get('table', '?')] = said
+            latest = max(latest, t)
+    except ClientError as e:
+        print(f'discovery: {e!r}')
+        return held['tables']
+    if latest > since:
+        held['cursor'] = latest
+        save_state('discovery', held)
+    return held['tables']
+
+
+def view_datasets(params):
+    folders = catalog_folders()
+    by_table = table_folders(folders)
+    signature = json.dumps(sorted((k, v['files'], v['bytes'], v['modified']) for k, v in folders.items()))
+
+    def describe():
+        tables, _ = tap('SELECT table_name, description FROM TAP_SCHEMA.tables')
+        columns, _ = tap('SELECT table_name, column_name, unit, description FROM TAP_SCHEMA.columns')
+        out = {}
+        for t in tables:
+            name = t['table_name']
+            if name.lower().startswith('tap_schema.'):
+                continue
+            cols = [c for c in columns if c['table_name'] == name]
+            rows, _ = tap(f'SELECT count(*) AS n FROM {name}')
+            out[name] = {
+                'description': t.get('description', ''), 'columns': len(cols),
+                'noUnit': sum(1 for c in cols if not (c.get('unit') or '').strip()),
+                'noDescription': sum(1 for c in cols if not (c.get('description') or '').strip()),
+                'rows': int(rows[0]['n']),
+            }
+        return {'signature': signature, 'tables': out}
+
+    served, problem = {}, None
+    held = load_state('datasets')
+    # Kept for a day while the files are the same, unless a table in the bucket is missing from it:  then
+    # it was asked before the service had taken the table up (up to five minutes after a publish or a
+    # restore), and kept, it went on saying "not served yet" for a day (seen 13 December 2026).  Such a
+    # description is good for five minutes only.
+    whole = held and all(t in held.get('tables', {}) for t in by_table)
+    if held and held.get('signature') == signature and time.time() - held.get('at', 0) < (86400 if whole else 300):
+        served = held['tables']
+    else:
+        try:
+            fresh = describe()
+            fresh['at'] = time.time()
+            save_state('datasets', fresh)
+            served = fresh['tables']
+        except ServiceError as e:
+            problem = str(e)
+            served = (held or {}).get('tables', {})
+
+    # The rest are separate reads from the bucket and the log: made together, not one after another.
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=12)
+    later = {name: pool.submit(make) for name, make in (
+        ('records', lambda: query_records(24)), ('found', discovery), ('canary', canary_state),
+        ('verified', lambda: load_state('verify', {}).get('list', [])), ('staged', staged), ('ingests', ingests),
+        ('hidden', lambda: area_folders('hidden/')), ('incoming', incoming), ('versions', versions), ('moves', moves))}
+
+    use = {}
+    try:
+        names = sorted(set(by_table) | set(served), key=len, reverse=True)
+        for r in later['records'].result():
+            if not is_query(r):
+                continue
+            q = r['q'].lower()
+            for name in names:
+                if re.search(r'(?<![\w.])' + re.escape(name.lower()) + r'(?![\w])', q):
+                    use[name] = use.get(name, 0) + 1
+                    break
+    except ClientError:
+        pass
+
+    found = later['found'].result()
+    canary = later['canary'].result()
+    verified = later['verified'].result()
+    out, checks = [], []
+    for name in sorted(set(by_table) | set(served)):
+        folder = by_table.get(name)
+        f = folders.get(folder, {})
+        s = served.get(name, {})
+        said = found.get(name) or {}
+        fresh = said.get('at', 0) >= (f.get('modified') or 0)          # said of the files that are there now
+        out.append({'table': name, 'folder': folder, 'files': f.get('files'), 'bytes': f.get('bytes'),
+                    'modified': f.get('modified'), 'served': name in served if served else None,
+                    'queries24h': use.get(name, 0),
+                    'notServedWhy': said.get('why') if fresh and said.get('served') is False else None,
+                    'warnings': said.get('warnings') if fresh and said.get('served') else None, **s})
+        if folder:
+            checks.append((out[-1], (name, folder, f, said if fresh else None, canary, verified)))
+    for (row, _), found_checks in zip(checks, pool.map(lambda c: table_checks(*c[1]), checks)):
+        row.update(found_checks)               # each table's checks are a few reads from the bucket
+    return {'tables': out, 'problem': problem, 'bucket': CATALOG_BUCKET, 'prefix': CATALOG_PREFIX,
+            'totalBytes': sum(f['bytes'] for f in folders.values()),
+            'staged': later['staged'].result(), 'ingests': later['ingests'].result(),
+            'hidden': later['hidden'].result(),
+            'incoming': later['incoming'].result(), 'uploadArea': f's3://{STATE_BUCKET}/{INCOMING}',
+            'versions': later['versions'].result(), 'moves': later['moves'].result(), 'access': _labels_or_none(), **_label_dates()}
+
+
+def _label_dates():
+    """{'accessUntil': {folder: date} of private tables with an end, 'accessEnded': {folder: date} of those whose period is over}."""
+    try:
+        full = labels(full=True)
+    except Exception as e:
+        print(f'label dates not read: {e!r}')
+        return {}
+    return {'accessUntil': {f: x['until'] for f, x in full.items() if x.get('until') and not x['ended']},
+            'accessEnded': {f: x['until'] for f, x in full.items() if x['ended']}}
+
+
+def _labels_or_none():
+    try:
+        return labels()
+    except Exception as e:
+        print(f'labels not read: {e!r}')
+        return None
+
+
+def view_cost(params):
+    def make():
+        ce = aws('ce', 'us-east-1')
+        today = now().date()
+        start = today - timedelta(days=14)
+        r = ce.get_cost_and_usage(
+            TimePeriod={'Start': start.isoformat(), 'End': (today + timedelta(days=1)).isoformat()},
+            Granularity='DAILY', Metrics=['UnblendedCost'],
+            GroupBy=[{'Type': 'DIMENSION', 'Key': 'SERVICE'}])
+        days = []
+        for d in r['ResultsByTime']:
+            parts = {g['Keys'][0]: float(g['Metrics']['UnblendedCost']['Amount']) for g in d['Groups']}
+            parts = {k: round(v, 4) for k, v in parts.items() if v >= 0.005}
+            days.append({'day': d['TimePeriod']['Start'], 'total': round(sum(parts.values()), 2),
+                         'parts': parts, 'estimated': d.get('Estimated', False)})
+
+        month_start = today.replace(day=1)
+        m = ce.get_cost_and_usage(
+            TimePeriod={'Start': month_start.isoformat(), 'End': (today + timedelta(days=1)).isoformat()},
+            Granularity='MONTHLY', Metrics=['UnblendedCost'])
+        month = sum(float(x['Total']['UnblendedCost']['Amount']) for x in m['ResultsByTime'])
+
+        forecast = None
+        try:
+            nxt = (month_start + timedelta(days=32)).replace(day=1)
+            if today + timedelta(days=1) < nxt:
+                f = ce.get_cost_forecast(
+                    TimePeriod={'Start': (today + timedelta(days=1)).isoformat(), 'End': nxt.isoformat()},
+                    Metric='UNBLENDED_COST', Granularity='MONTHLY')
+                forecast = round(month + float(f['Total']['Amount']), 2)
+        except ClientError:
+            pass
+
+        budgets = []
+        try:
+            account = aws('sts').get_caller_identity()['Account']
+            for b in aws('budgets', 'us-east-1').describe_budgets(AccountId=account).get('Budgets', []):
+                budgets.append({'name': b['BudgetName'], 'limit': float(b['BudgetLimit']['Amount']),
+                                'unit': b['TimeUnit'],
+                                'actual': float(b.get('CalculatedSpend', {}).get('ActualSpend', {}).get('Amount', 0))})
+        except ClientError:
+            pass
+
+        return {'days': days, 'month': round(month, 2), 'forecast': forecast, 'budgets': budgets}
+
+    # Each look at Cost Explorer is charged for, so a few a day.
+    out = dict(cached('cost', 6 * 3600, make))
+    out['scope'] = 'whole account'
+    return out
+
+
+def image_tags(repo):
+    """The tags on the image now tagged 'live', and when it was pushed."""
+    try:
+        d = aws('ecr').describe_images(repositoryName=repo, imageIds=[{'imageTag': 'live'}])['imageDetails'][0]
+        tags = [t for t in d.get('imageTags', []) if t != 'live']
+        return {'repo': repo, 'tags': tags, 'pushed': d['imagePushedAt'].timestamp(), 'digest': d['imageDigest'][7:19]}
+    except (ClientError, IndexError, KeyError):
+        return {'repo': repo}
+
+
+def earlier_images():
+    """The service images that can be run again, newest first."""
+    try:
+        out = []
+        for page in aws('ecr').get_paginator('describe_images').paginate(repositoryName=f'{ECR_PREFIX}-tap'):
+            for d in page['imageDetails']:
+                tags = d.get('imageTags', [])
+                commit = [t for t in tags if t != 'live']
+                if commit:
+                    out.append({'tag': commit[0], 'pushed': d['imagePushedAt'].timestamp(), 'live': 'live' in tags})
+        return sorted(out, key=lambda i: -i['pushed'])[:12]
+    except ClientError:
+        return []
+
+
+def latest_release(repo):
+    req = urllib.request.Request(f'https://api.github.com/repos/{repo}/releases/latest',
+                                 headers={'User-Agent': 'aiab-panel', 'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        d = json.loads(r.read())
+    return {'repo': repo, 'tag': d.get('tag_name'), 'published': d.get('published_at')}
+
+
+def view_components(params):
+    svc = ecs_service()
+    td = aws('ecs').describe_task_definition(taskDefinition=svc['taskDefinition'])['taskDefinition']
+    containers = [{'name': c['name'], 'image': c['image'].split('/')[-1]} for c in td['containerDefinitions']]
+
+    # The service names its versions once, when a task starts; no task now
+    # running started before the oldest deployment still in place.
+    oldest = min(d['createdAt'].timestamp() for d in svc['deployments']) - 600
+
+    def reported():
+        found = None
+        for e in reversed(log_events(f'"{VERSION_WORD}"', oldest)):
+            i = e['message'].find(VERSION_WORD + ' {')
+            if i >= 0:
+                found = json.loads(e['message'][i + len(VERSION_WORD) + 1:])
+                found['reported'] = e['timestamp'] / 1000
+                break
+        return {'versions': found, 'task': svc['taskDefinition']}
+
+    versions = None
+    try:
+        held = cached('versions', 600, reported)
+        if held.get('task') != svc['taskDefinition']:
+            held = reported()
+            held['at'] = time.time()
+            save_state('versions', held)
+        versions = held['versions']
+    except (ClientError, ValueError):
+        pass
+
+    def upstream():
+        out = []
+        for repo in ('Caltech-IPAC/nexsciTAP', 'Caltech-IPAC/firefly', 'duckdb/duckdb'):
+            try:
+                out.append(latest_release(repo))
+            except Exception as e:
+                out.append({'repo': repo, 'error': str(e)[:120]})
+        return {'releases': out}
+
+    builds = []
+    if BUILD_PROJECT:
+        try:
+            cb = aws('codebuild')
+            ids = cb.list_builds_for_project(projectName=BUILD_PROJECT, sortOrder='DESCENDING')['ids'][:10]
+            if ids:
+                for b in cb.batch_get_builds(ids=ids)['builds']:
+                    builds.append({'number': b.get('buildNumber'), 'status': b['buildStatus'],
+                                   'started': b['startTime'].timestamp(),
+                                   'ended': b['endTime'].timestamp() if b.get('endTime') else None,
+                                   'commit': (b.get('resolvedSourceVersion') or '')[:7],
+                                   'by': b.get('initiator', '')})
+        except ClientError:
+            pass
+
+    stack_parameters()
+    stack = load_state('stack', {})
+    p = stack.get('params', {})
+
+    return {
+        'stack': {'name': STACK, 'status': stack.get('status'), 'updated': stack.get('updated'),
+                  'sourceRepo': p.get('SourceRepo'), 'sourceRef': p.get('SourceRef'),
+                  'allowed': [p.get('AllowedCidr1'), p.get('AllowedCidr2')]},
+        'task': {'definition': td['taskDefinitionArn'].split('/')[-1], 'cpu': td.get('cpu'),
+                 'memory': td.get('memory'), 'containers': containers},
+        'images': [image_tags(f'{ECR_PREFIX}-{n}') for n in ('tap', 'proxy', 'firefly')],
+        'earlier': earlier_images(),
+        'versions': versions,
+        'upstream': cached('upstream', 86400, upstream)['releases'],
+        'builds': builds,
+    }
+
+
+def view_logs(params):
+    minutes = max(1, min(int(params.get('minutes', '60')), 1440))
+    container = params.get('container', '')
+    text = params.get('q', '').strip()
+
+    # Stream names are <prefix>/<container>/<task id>.
+    kw = {'logGroupName': LOG_GROUP, 'startTime': int((time.time() - minutes * 60) * 1000)}
+    if text:
+        kw['filterPattern'] = '"' + text.replace('"', '') + '"'
+
+    lines, deadline = [], time.time() + 15
+    for page in aws('logs').get_paginator('filter_log_events').paginate(**kw):
+        for e in page['events']:
+            parts = e['logStreamName'].split('/')
+            name = parts[1] if len(parts) > 2 else e['logStreamName']
+            if container and name != container:
+                continue
+            lines.append({'at': e['timestamp'] / 1000, 'container': name,
+                          'task': parts[-1][:8], 'message': e['message'][:2000]})
+        if len(lines) > 5000 or time.time() > deadline:
+            break
+    return {'minutes': minutes, 'container': container, 'q': text, 'lines': lines[-400:], 'found': len(lines)}
+
+
+# ---- controls -------------------------------------------------------------
+
+class Refused(Exception):
+    """A control that will not be carried out; the message is for the administrator."""
+
+
+PAUSED_HEAD = (
+    '<!doctype html><html lang="en"><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Archive paused</title>'
+    '<style>body{font:16px/1.5 sans-serif;max-width:34em;margin:18vh auto;padding:0 1.5em;color:#222}'
+    'h1{font-size:1.4em}p{color:#555}.n{background:#fdecc8;color:#5c3b00;padding:.6em .9em}</style>'
+    '<h1>This archive is paused</h1>')
+PAUSED_TEXT = (
+    '<p>The service is switched off to save cost, or is just starting.  '
+    'Nothing is lost:  the catalogs and the results of earlier jobs are kept.</p>'
+    '<p>If it is starting, it will answer within a few minutes.  Otherwise, ask its administrator to start it.</p>')
+PAUSED_SHORT = '<p>The service is switched off or just starting.  Nothing is lost.</p>'
+PAUSED_MOST = 1024          # the most a load balancer's fixed response may hold, in bytes
+PAUSED_PAGE = PAUSED_HEAD + PAUSED_TEXT
+
+
+def paused_page(message=''):
+    """The page shown in standby, with the administrator's notice if there is one, within the load balancer's size."""
+    if not message:
+        return PAUSED_PAGE
+    note = '<p class="n">' + html.escape(message, quote=False) + '</p>'
+    for text in (PAUSED_TEXT, PAUSED_SHORT, ''):
+        page = PAUSED_HEAD + note + text
+        if len(page.encode()) <= PAUSED_MOST:
+            return page
+    room = PAUSED_MOST - len((PAUSED_HEAD + '<p class="n"></p>').encode())
+    cut = html.escape(message, quote=False).encode()[:room].decode('utf-8', 'ignore')
+    cut = cut[:cut.rindex('&')] if '&' in cut[-6:] else cut          # not half of an escaped character
+    return PAUSED_HEAD + '<p class="n">' + cut + '</p>'
+
+
+BANNER_KEY = CATALOG_PREFIX + '/_banner.json'       # beside the catalogs, where the service may read
+BANNER_MOST = 300
+BANNER_LEVELS = ('info', 'warn')
+
+
+def banner():
+    """The notice shown to the service's users: {'message', 'level', 'set', 'by'}, or None."""
+    try:
+        d = json.loads(aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=BANNER_KEY)['Body'].read())
+    except ClientError as e:
+        if e.response['Error']['Code'] in ('NoSuchKey', '404'):
+            return None
+        raise
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) and d.get('message') else None
+
+
+def banner_settings(body):
+    """What is to be shown, from what was asked: {'message', 'level'}; an empty message is no notice."""
+    message = ' '.join(str(body.get('message') or '').split())
+    if len(message) > BANNER_MOST:
+        raise Refused(f'A notice is at most {BANNER_MOST} characters;  this one has {len(message)}.')
+    if any(ord(c) < 32 or ord(c) == 127 for c in message):
+        raise Refused('A notice is plain text.')
+    level = body.get('level') or 'info'
+    if level not in BANNER_LEVELS:
+        raise Refused('A notice is "info" or "warn".')
+    return {'message': message, 'level': level}
+
+
+def set_banner(body, who):
+    """
+    Show the service's users a notice, or take it away.  It is written beside
+    the catalogs; the service looks every minute and its pages show what it
+    found.  While the service is in standby the paused page carries it.
+    """
+    want = banner_settings(body)
+    had = banner()
+    if not want['message'] and not had:
+        raise Refused('There is no notice to take away.')
+    # An empty notice is written, not deleted: the service takes either as none.
+    # Not who set it:  the service can read this object, and so, through a
+    # query, could anyone.  The Record has the name.
+    doc = dict(want, set=time.time())
+    aws('s3').put_object(Bucket=CATALOG_BUCKET, Key=BANNER_KEY, Body=json.dumps(doc).encode(),
+                         ContentType='application/json')
+    record(who, 'banner', {'before': (had or {}).get('message', ''), 'after': want['message'], 'level': want['level']})
+    paused = False
+    try:
+        paused = is_paused()
+        if paused:
+            set_paused(True, want['message'])
+    except (ClientError, Refused) as e:
+        print(f'banner: the paused page was not changed: {e!r}')
+    return {'banner': doc if want['message'] else None, 'paused': paused}
+
+
+DEFAULT_SCHEDULE = {'enabled': False, 'days': [0, 1, 2, 3, 4], 'start': '07:00', 'end': '19:00',
+                    'tz': 'America/Los_Angeles', 'count': 1}
+
+
+def record(who, action, detail):
+    """Append to the record of controls used."""
+    entry = {'at': time.time(), 'who': who, 'action': action, 'detail': detail}
+    change_state('record', lambda d: {'entries': (d.get('entries', []) + [entry])[-2000:]}, {})
+
+
+def view_record(params):
+    return {'entries': list(reversed(load_state('record', {}).get('entries', [])))[:300]}
+
+
+def rule_arn(max_age=3600):
+    arn = service_resources(max_age).get('ListenerRule')
+    if not arn:
+        raise Refused("The service's load balancer rule could not be found.")
+    return arn
+
+
