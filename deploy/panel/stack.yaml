@@ -221,10 +221,16 @@ Resources:
       Topics: [!Ref AlertTopic]
       PolicyDocument:
         Statement:
+          # Alarms of this account only.  Without the condition any account's alarm could publish
+          # here, and so write to the administrator in this topic's name (found by a reviewer that
+          # was not Claude, 14 December 2026).
           - Effect: Allow
             Principal: {Service: cloudwatch.amazonaws.com}
             Action: sns:Publish
             Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref AWS::AccountId}
+              ArnLike: {'aws:SourceArn': !Sub 'arn:aws:cloudwatch:*:${AWS::AccountId}:alarm:*'}
 
   # The rules are checked by the function itself, so something else has to
   # notice if the function stops: it reports each run, and silence is the alarm.
@@ -478,8 +484,15 @@ Resources:
                   - !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/aiab-waf*/*
               - Sid: LimitsTaskDefinition
                 Effect: Allow
-                Action: [ecs:RegisterTaskDefinition, ecs:DeregisterTaskDefinition]
-                Resource: '*'               # neither can be held to one family
+                Action: ecs:RegisterTaskDefinition
+                Resource: '*'               # (it cannot be held to one family)
+              # The service's own task definitions only (the family is the service stack's name):  with
+              # '*' the panel could deregister any other service's in this account (found by a reviewer
+              # that was not Claude, 14 December 2026).
+              - Sid: LimitsOldTaskDefinition
+                Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${ServiceStack}:*
               - Sid: LimitsTagsAndRollout
                 Effect: Allow
                 Action:
@@ -770,6 +783,12 @@ Resources:
     Properties:
       GroupDescription: Archive in a Box control panel - conversion task; nothing may connect to it
       VpcId: !Ref VpcId
+      # Out:  web ports only (AWS's own services and the archives a list of images names are all
+      # there).  With no rule of its own the group let the task connect to anything in the VPC
+      # that would have it (found by a reviewer that was not Claude, 14 December 2026).
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP}
 
   IngestTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -835,9 +854,16 @@ Resources:
               - {Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt WatchFunction.Arn}
               - Effect: Allow
                 Action: bedrock:InvokeModel
-                Resource:
-                  - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ReviewModel}
-                  - arn:aws:bedrock:*::foundation-model/anthropic.claude-*
+                Resource: !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ReviewModel}
+              # The models behind that profile, and only when called through it:  alone, this line let
+              # the role call any Claude model in any region directly (found by a reviewer that was not
+              # Claude, 14 December 2026).
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: arn:aws:bedrock:*::foundation-model/anthropic.claude-*
+                Condition:
+                  StringLike:
+                    'bedrock:InferenceProfileArn': !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ReviewModel}
               - Effect: Allow
                 Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-Review*
@@ -899,8 +925,13 @@ Resources:
                 Action: cloudformation:DescribeStackResource
                 Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ServiceStack}/*
               - Effect: Allow
-                Action: [ecs:ListTasks, ecs:DescribeTasks, ec2:DescribeNetworkInterfaces]
+                Action: [ecs:ListTasks, ec2:DescribeNetworkInterfaces]
                 Resource: '*'
+              # The service's own tasks only (its cluster is named for its stack), not every task's
+              # network details in the account (found by a reviewer that was not Claude, 14 December 2026).
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/${ServiceStack}/*
               - Effect: Allow
                 Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-Keeper*

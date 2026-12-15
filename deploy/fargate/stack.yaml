@@ -42,6 +42,10 @@ Parameters:
     Type: String
     NoEcho: true
     MinLength: 20
+    # Letters, digits, _ and - only:  the load balancer matches a header's value as a pattern, in
+    # which * and ? stand for anything (found by a reviewer that was not Claude, 14 December 2026).
+    AllowedPattern: '[A-Za-z0-9_-]{20,}'
+    ConstraintDescription: At least 20 letters, digits, _ or -.
     Description: Random value CloudFront sends to the load balancer, which refuses requests without it.
   PanelSecretHash:
     Type: String
@@ -179,6 +183,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ''
+    AllowedPattern: '([A-Za-z0-9_-]{20,})?'      # (as OriginSecret:  a * here would let any value pass)
+    ConstraintDescription: Empty, or at least 20 letters, digits, _ or -.
     Description: >
       To change OriginSecret without a gap:  give the value in force here
       and the new one as OriginSecret in one update.  The load balancer then
@@ -409,6 +415,8 @@ Rules:
         AssertDescription: OutsideAccess=on needs OriginCertificateArn (HTTPS between CloudFront and the load balancer).
       - Assert: !Not [!Equals [!Ref StoreKeeper, '']]
         AssertDescription: OutsideAccess=on needs StoreKeeper, so that the task cannot write the door's store.
+      - Assert: !Not [!Equals [!Ref KeeperUrl, '']]
+        AssertDescription: OutsideAccess=on needs KeeperUrl, so that a person's sign-in goes to the keeper and never through the task.
 
 Conditions:
   HavePreviousSecret: !Not [!Equals [!Ref OriginSecretPrevious, '']]
@@ -605,6 +613,18 @@ Resources:
       Encrypted: true
       PerformanceMode: generalPurpose
       ThroughputMode: elastic
+      # With no policy a file system takes any client that can reach it, with no word of who it is.
+      # With one, only a role this account lets (the task's, through its access point:  TaskRole)
+      # and only over TLS (found by a reviewer that was not Claude, 14 December 2026).
+      FileSystemPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OnlyOverTls
+            Effect: Deny
+            Principal: {AWS: '*'}
+            Action: '*'
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
       FileSystemTags:
         - {Key: Name, Value: !Sub '${AWS::StackName}-work'}
 
