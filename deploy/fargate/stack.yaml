@@ -1,0 +1,705 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Archive in a Box pilot on ECS Fargate.  One task holds three containers
+  (TAP service, Firefly, nginx front door) behind an Application Load
+  Balancer, with CloudFront in front to provide HTTPS on an Amazon name.  The catalogs are Parquet files in S3, read through the task role.
+  There are no servers to manage; deleting this stack removes everything in it.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two public subnets in different zones.
+  AllowedCidr1:
+    Type: String
+    # Octets to 255 and a prefix to 32:  the door's arithmetic reads "/33" as "/1",
+    # half of all addresses (found in review, 14 December 2026).
+    AllowedPattern: '^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)$'
+    Description: First IPv4 address range allowed to reach the service.
+  AllowedCidr2:
+    Type: String
+    # Octets to 255 and a prefix to 32:  the door's arithmetic reads "/33" as "/1",
+    # half of all addresses (found in review, 14 December 2026).
+    AllowedPattern: '^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)$'
+    Description: Second IPv4 address range allowed to reach the service.
+  OutsideAccess:
+    Type: String
+    Default: 'off'
+    AllowedValues: ['off', 'on']
+    Description: >
+      Whether a person outside the two ranges may come in with a sign-in
+      (AUTH-DESIGN.md, phase 4):  'on' admits a good access token or browser
+      session from any address, and asks anyone else outside to sign in.
+      'off' refuses everything outside, as before.  Switching it on changes who
+      can reach the service, and waits on the conditions in AUTH-DESIGN.md.
+  CloudFrontPrefixListId:
+    Type: String
+    Description: >
+      Id of the managed prefix list com.amazonaws.global.cloudfront.origin-facing
+      in this region (aws ec2 describe-managed-prefix-lists).
+  OriginSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 20
+    Description: Random value CloudFront sends to the load balancer, which refuses requests without it.
+  PanelSecretHash:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([0-9a-f]{64})?$'
+    Description: >-
+      The SHA-256, in hex, of the control panel's secret (the panel stack's PanelSecret),
+      which lets its functions (deploy/panel) reach the service from outside the allowed
+      address ranges by sending the secret in the X-Panel-Secret header.  Only the hash
+      is here, so the door's code, which anyone who may read the function can read, no
+      longer holds the secret (security review of 12 December 2026, item 7;  until then
+      the stack setting PanelSecret).  Empty closes that door.  To make it:
+      printf %s "$SECRET" | shasum -a 256
+  AccessLogBucket:
+    Type: String
+    Default: ''
+    Description: >-
+      Domain name of a bucket for CloudFront's own log (the control panel's
+      LogBucket, as <name>.s3.amazonaws.com).  It is the only record of
+      requests refused at the door.  Empty for no log.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: >-
+      The service's own name, e.g. aiab.ipac.caltech.edu.  Empty to use the
+      Amazon name CloudFront gives.  The name's DNS entry must be a CNAME
+      to the distribution's cloudfront.net name.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      A certificate for DomainName from AWS Certificate Manager, issued in
+      us-east-1 (the only region CloudFront reads).  Needed with DomainName,
+      and it must also name AccountDomainName when that is given.
+  AccountDomainName:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional, with DomainName:  a host name of the account page's own, e.g.
+      aiab-account.ipac.caltech.edu, as a second name of the distribution
+      (security review of 12 December 2026, item 2).  The page and its API
+      are then served there only, so that no script of the service's host
+      shares its origin.  Its DNS entry is a CNAME to the distribution's name,
+      and the people's pool must return to it (deploy/people/stack.yaml).
+  OriginDomainName:
+    Type: String
+    Default: ''
+    Description: >-
+      The load balancer's own name, e.g. aiab-origin.ipac.caltech.edu, a CNAME
+      to its Amazon name.  With OriginCertificateArn, CloudFront reaches the
+      load balancer over HTTPS under this name (item J of the review of 23
+      November;  a condition of AUTH-DESIGN.md's phase 4).  Empty:  plain HTTP,
+      as before.
+  OriginCertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      A certificate for OriginDomainName, issued in this stack's region, for
+      the load balancer's HTTPS listener.
+  PublicOriginCertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional:  a certificate for DomainName, issued in this stack's region,
+      also put on the HTTPS listener.  CloudFront passes the viewer's host
+      name on, and checks the certificate it is shown against that name or
+      the origin's;  with both on the listener it finds a match either way.
+  StoreKeeper:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional:  the ARN of the panel's store keeper (stack aiab-panel, output
+      StoreKeeper), which writes the door's store for the account page and the
+      tasks' addresses.  Given, the task may call it and may not write the
+      store itself (security review of 12 December 2026, item 3).  Empty:  the
+      task writes the store, as before.
+  PrivateFiles:
+    Type: String
+    Default: stream
+    AllowedValues: [stream, redirect]
+    Description: >-
+      How a file of a private image collection is handed out at /data/.
+      stream:  the TAP server sends it itself, so no signed bucket address
+      that its holder could use again leaves the service, and the client's
+      volume counts what went out.  redirect:  a signed address good for 15
+      seconds, as public files have (until 12 December 2026, for all files).
+  KeeperUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws)?$'
+    Description: >-
+      Optional:  the host of the store keeper's function URL (stack aiab-panel,
+      output KeeperUrl).  Given, the account page's two requests, /account/api
+      and /account/session, go from CloudFront to the keeper and never reach
+      the TAP task, which so never sees a person's Cognito sign-in or a handoff
+      code (security review of 12 December 2026, item 3's remainder).  The
+      door's check runs on them as on everything else.  Empty:  through the
+      task, as before.
+  WebAclArn:
+    Type: String
+    Default: ''
+    Description: >-
+      A web ACL for the distribution, from deploy/fargate/waf.yaml (a stack
+      in us-east-1): the rate limit per address.  Empty for none.
+  TapImage:
+    Type: String
+  ProxyImage:
+    Type: String
+  FireflyImage:
+    Type: String
+  CatalogBucket:
+    Type: String
+  CatalogPrefix:
+    Type: String
+    Default: catalogs/
+  Tables:
+    Type: String
+    Default: ''
+    Description: >
+      Space-separated name=relative/glob pairs under the prefix.  Optional when
+      DiscoverTables is true; use it to give a folder a different table name.
+  DiscoverTables:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Serve every folder of Parquet files under the prefix, and keep looking for new ones.
+  DiscoverInterval:
+    Type: Number
+    Default: 300
+    Description: Seconds between looks for new or removed folders.
+  HipsUrl:
+    Type: String
+    Default: https://irsa.ipac.caltech.edu/data/hips/CDS/DSS2/color
+  OriginSecretPrevious:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: >
+      To change OriginSecret without a gap:  give the value in force here
+      and the new one as OriginSecret in one update.  The load balancer then
+      accepts both while CloudFront changes over.  Empty it afterward.
+  QueryTimeout:
+    Type: Number
+    Default: 300
+  MaxRecLimit:
+    Type: Number
+    Default: 2000000
+  DesiredCount:
+    Type: Number
+    Default: 1
+    Description: >
+      Number of copies of the task.  0 stops the service (and its hourly cost)
+      without deleting it; more than 1 share the work area and the load.
+  QueryMemory:
+    Type: String
+    Default: 1GB
+    Description: >
+      Memory one query may use before it works from disk.  The TAP container
+      has TapMemory (11 GB; 3.5 GB until 24 November 2026); several heavy queries at once each take this much.  It was
+      600MB until 20 November 2026.  At 1GB six heavy queries at once left the
+      task standing, and whole-column scans run about twice as fast.  A SELECT *
+      that scans all of a very wide table (hundreds of columns) needs about
+      1.5GB and still fails; smaller row groups for wide tables are the cure.
+  QueryThreads:
+    Type: Number
+    Default: 8
+    MinValue: 1
+    MaxValue: 16
+    Description: >
+      Threads DuckDB uses for one query.  More threads read S3 faster.  Fewer
+      threads use somewhat less memory on a scan of a wide table, but 4 did
+      not cure the out-of-memory failures that QueryMemory describes.
+  ClientLimit:
+    Type: Number
+    Default: 6
+    Description: Requests one client address may have in progress at once, per task (0 = no limit).
+  AsyncLimit:
+    Type: Number
+    Default: 8
+    Description: Async jobs running at once, over all tasks (0 = no limit).
+  AsyncClientLimit:
+    Type: Number
+    Default: 3
+    Description: Async jobs one client address may have running at once (0 = no limit).
+  TotalLimit:
+    Type: Number
+    Default: 12
+    MinValue: 0
+    MaxValue: 14
+    Description: >
+      Requests in progress from all clients together, per task (0 = no
+      limit).  One more is refused with 429, where it used to wait
+      unanswered.  The task handles 16 at once, and the places above this
+      limit are kept for health checks and for questions about a job's
+      progress, which take no place in any limit.
+  FireflyLimit:
+    Type: Number
+    Default: 8
+    Description: >
+      Requests all of Firefly's users together may have in progress at once,
+      per task (0 = no limit).  Firefly's server asks on their behalf from
+      inside the task and does not say which user it asks for.
+  FireflyAsyncLimit:
+    Type: Number
+    Default: 5
+    Description: >
+      Async jobs all of Firefly's users together may have running at once
+      (0 = no limit).  Keep it below AsyncLimit, so that Firefly cannot take
+      every place.
+  FireflyUserLimit:
+    Type: Number
+    Default: 4
+    Description: >
+      Requests one of Firefly's users may have in progress at once, per task
+      (0 = no limit of their own).  The proxy tells Firefly each viewer's
+      address and Firefly passes it on, so one user cannot take every place
+      Firefly has.
+  FireflyUserAsyncLimit:
+    Type: Number
+    Default: 3
+    Description: >
+      Async jobs one of Firefly's users may have running at once (0 = no
+      limit of their own).  Keep it below FireflyAsyncLimit.
+  UploadUrls:
+    Type: String
+    Default: none
+    Description: >
+      Hosts an upload given as a URL may name, which the service then
+      fetches:  none, any (any public address), or a comma-separated list,
+      where an entry starting with a dot allows every host under it.
+      Uploads sent with the request, which is what Firefly and pyvo do, are
+      not affected.
+  TaskMemory:
+    Type: String
+    Default: '16384'
+    AllowedValues: ['8192', '12288', '16384']
+    Description: >
+      Memory of the whole task, in MB (2 vCPU allows 4 to 16 GB).  Firefly's
+      container takes 3584 of it and the proxy 256;  TapMemory must fit in
+      the rest.  It was 8192 until 24 November 2026.
+  TapMemory:
+    Type: Number
+    Default: 11264
+    MinValue: 3584
+    MaxValue: 12288
+    Description: >
+      Memory of the TAP container, in MB.  Every request in progress shares
+      it, and one may hold ProcessMemory:  at 3584 two requests at their
+      limit were more than the container had, and the kernel then killed
+      whichever it chose (security review of 23 November 2026, item D).  At
+      11264 five fit.  With TaskMemory 8192 this must be 3584.
+  ProcessMemory:
+    Type: String
+    Default: '2GB'
+    AllowedPattern: '^(0|[0-9]+(\.[0-9]+)?(MB|GB))$'
+    Description: >
+      Memory one request's process may hold, whatever it is doing (a limit of
+      the operating system's, RLIMIT_DATA).  QueryMemory bounds the engine's
+      own working memory only:  a single huge value, a wide result on its way
+      out, or an upload being read are outside it.  Over this the request
+      fails alone, where it used to have the kernel kill others in the
+      container.  0 is no limit.
+  DownloadLimit:
+    Type: String
+    Default: '20GB'
+    AllowedPattern: '^(0|[0-9]+(\.[0-9]+)?(MB|GB|TB))$'
+    Description: >
+      What one client address may be sent in a day, results of queries and
+      of async jobs together, written like 20GB (0 = no limit).  A client
+      that has had it is answered 429 until the day has passed.  The count
+      is kept in the work area, so it holds across tasks and restarts.
+  TotalDownloadLimit:
+    Type: String
+    Default: '200GB'
+    AllowedPattern: '^(0|[0-9]+(\.[0-9]+)?(MB|GB|TB))$'
+    Description: >
+      What all clients together may be sent in a day (0 = no limit).  The
+      caps by client bound one address, and any number of addresses is any
+      volume;  this bounds the bill.  Over it every request is answered 503
+      with Retry-After until the oldest hour of the day drops out.
+  ResultSize:
+    Type: String
+    Default: '4GB'
+    AllowedPattern: '^(0|[0-9]+(\.[0-9]+)?(MB|GB))$'
+    Description: >
+      The most one query's result may be (0 = no limit).  MaxRecLimit bounds
+      its rows, not its width, and results are written to the work area,
+      which bills by the gigabyte.  A query over it fails with a message.
+  CutoutSize:
+    Type: String
+    Default: '256MB'
+    AllowedPattern: '^[0-9]+(\.[0-9]+)?(MB|GB)$'
+    Description: >
+      The most of an image the service reads to make one cutout:  the rows
+      the region spans, at the image's full width.  What is read is read from
+      the bucket or from the archive that holds the image, and counts toward
+      the client's volume for the day.
+  PreviewSize:
+    Type: String
+    Default: '2GB'
+    AllowedPattern: '^[0-9]+(\.[0-9]+)?(MB|GB)$'
+    Description: >
+      The most of an image the service reads to make one preview.  An image
+      over 64 MB is pictured from one row in each block, so this bounds very
+      large images only.
+  WorkAreaAlarmGB:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: >
+      Gigabytes in the work area (results, uploads, counts) above which an
+      alarm is raised, if AlertTopicArn is set.  The file system bills by
+      the gigabyte and has no size of its own.
+  AlertTopicArn:
+    Type: String
+    Default: ''
+    Description: >
+      An SNS topic the work area's alarm notifies (the control panel's alert
+      topic).  Empty: no alarm is made.
+  FireflyDownloadLimit:
+    Type: String
+    Default: '50GB'
+    AllowedPattern: '^(0|[0-9]+(\.[0-9]+)?(MB|GB|TB))$'
+    Description: >
+      The same for all of Firefly's users together (0 = no limit).  This is
+      what Firefly's server fetches from the service on their behalf.
+  WorkRetentionDays:
+    Type: Number
+    Default: 7
+    Description: Days a query's results and uploads are kept in the work area.
+  ImagePrefix:
+    Type: String
+    Default: aiab
+    Description: ECR repositories <prefix>-tap, <prefix>-proxy and <prefix>-firefly must exist.
+  SourceRepo:
+    Type: String
+    Default: https://github.com/donalgrant/nexsciTAP.git
+    Description: Public git repository the build project clones.
+  SourceRef:
+    Type: String
+    Default: duckdb-backend
+    Description: Branch, tag or commit built when a build names none.
+  SpatialIndexRepo:
+    Type: String
+    Default: https://github.com/Caltech-IPAC/SpatialIndex.git
+  SpatialIndexRef:
+    Type: String
+    Default: 6b073ae6d7dd0c30dd24eb51a9353c089ab350fd
+  FireflySource:
+    Type: String
+    Default: ipac/firefly:2026.4.0
+    Description: Public Firefly image the build copies into ECR.
+
+Rules:
+  # Outside access rests on two things this stack can check (found in review,
+  # 14 December 2026):  HTTPS on the hop from CloudFront to the load balancer,
+  # which carries who a request is for;  and the store keeper, without which the
+  # task itself may write the store the door believes.
+  OutsideAccessHasItsConditions:
+    RuleCondition: !Equals [!Ref OutsideAccess, 'on']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref OriginDomainName, '']]
+        AssertDescription: OutsideAccess=on needs OriginDomainName (HTTPS between CloudFront and the load balancer).
+      - Assert: !Not [!Equals [!Ref OriginCertificateArn, '']]
+        AssertDescription: OutsideAccess=on needs OriginCertificateArn (HTTPS between CloudFront and the load balancer).
+      - Assert: !Not [!Equals [!Ref StoreKeeper, '']]
+        AssertDescription: OutsideAccess=on needs StoreKeeper, so that the task cannot write the door's store.
+
+Conditions:
+  HavePreviousSecret: !Not [!Equals [!Ref OriginSecretPrevious, '']]
+  HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, '']]
+  HaveAccessLog: !Not [!Equals [!Ref AccessLogBucket, '']]
+  HaveDomain: !Not [!Equals [!Ref DomainName, '']]
+  HaveAccountName: !And [!Condition HaveDomain, !Not [!Equals [!Ref AccountDomainName, '']]]
+  HaveWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
+  HaveKeeper: !Not [!Equals [!Ref StoreKeeper, '']]
+  HaveKeeperUrl: !Not [!Equals [!Ref KeeperUrl, '']]
+  HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]
+  HavePublicOriginCert: !And [!Condition HaveOriginTls, !Not [!Equals [!Ref PublicOriginCertificateArn, '']]]
+
+Resources:
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}
+      RetentionInDays: 30
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+
+  # Lets ECS pull the images and write the logs.
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-the-portal-password
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref FireflyAdminSecret
+
+  # Firefly's administration password.  It was a setting of this stack,
+  # written in plain text into every task definition (security review of 23
+  # November 2026, item I).  Made here, known to nobody, and handed to the
+  # container when it starts.  The administration pages are not served
+  # through the proxy;  to use them, read the secret and reach port 8080
+  # from inside the task.
+  FireflyAdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub Firefly's administration password for ${AWS::StackName}
+      GenerateSecretString: {PasswordLength: 32, ExcludePunctuation: true}
+
+  # What the containers themselves may do: read the catalogs, nothing else.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-catalogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}
+                Condition:
+                  StringLike: {'s3:prefix': [!Sub '${CatalogPrefix}*']}
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}/${CatalogPrefix}*
+              # The files of image collections, which the service hands out by a signed
+              # address (TAP/datafiles.py).  The query engine cannot name them:  it is
+              # held to the catalogs' folder.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
+              # The door's store holds the access tokens beside the tasks' addresses, and an
+              # IAM policy cannot name keys.  With a store keeper the task only asks it to
+              # write (its own address, the account page's tokens and sessions);  without
+              # one, the task writes the store itself (deploy/ec2/register_address.py).
+              - !If
+                - HaveKeeper
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Ref StoreKeeper
+                - Effect: Allow
+                  Action:
+                    - cloudfront-keyvaluestore:DescribeKeyValueStore
+                    - cloudfront-keyvaluestore:ListKeys
+                    - cloudfront-keyvaluestore:UpdateKeys
+                  Resource: !GetAtt TaskAddresses.Arn
+        - PolicyName: use-work-area
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+                Resource: !GetAtt WorkFileSystem.Arn
+                Condition:
+                  StringEquals: {'elasticfilesystem:AccessPointArn': !GetAtt WorkAccessPoint.Arn}
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Archive in a Box pilot - load balancer accepts only CloudFront
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # Who may use the service is decided at CloudFront (AccessFunction).
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourcePrefixListId: !Ref CloudFrontPrefixListId}
+
+  # HTTPS from CloudFront, in a group of its own:  a rule naming CloudFront's prefix
+  # list counts as the list's every entry, and two in one group would pass its quota.
+  LoadBalancerTlsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HaveOriginTls
+    Properties:
+      GroupDescription: Archive in a Box pilot - load balancer accepts HTTPS only from CloudFront
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourcePrefixListId: !Ref CloudFrontPrefixListId}
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Archive in a Box pilot - task accepts only the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+      # What the task may reach:  the web (S3, the image registry, the logs,
+      # and whatever Firefly fetches for its users), and the work area
+      # (TaskToWorkArea, below).  It could reach any port of any host
+      # (security review of 23 November 2026, items H and K).  The VPC's own
+      # name server and the task's metadata are not subject to these rules.
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP}
+
+  TaskToWorkArea:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref TaskSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      DestinationSecurityGroupId: !Ref WorkSecurityGroup
+      Description: the work area (NFS)
+
+  # ---- Work area -------------------------------------------------------
+  # Async results and uploaded tables live on a network file system rather
+  # than inside the task, so they outlast a restart and every copy of the
+  # task sees the same jobs.  Old jobs are removed by the service itself
+  # (WorkRetentionDays).
+
+  WorkAreaAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlertTopic
+    Properties:
+      AlarmDescription: !Sub >-
+        The work area of ${AWS::StackName} (results and uploads of the last
+        days) holds more than ${WorkAreaAlarmGB} GB.  It bills by the
+        gigabyte and nothing bounds it but the removal of old jobs.
+      Namespace: AWS/EFS
+      MetricName: StorageBytes
+      Dimensions:
+        - {Name: FileSystemId, Value: !Ref WorkFileSystem}
+        - {Name: StorageClass, Value: Total}
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: !Sub '${WorkAreaAlarmGB}000000000'
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopicArn]
+      OKActions: [!Ref AlertTopicArn]
+
+  WorkFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      FileSystemTags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-work'}
+
+  WorkSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Archive in a Box pilot - work area accepts only the task
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref TaskSecurityGroup
+
+  WorkMountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WorkFileSystem
+      SubnetId: !Select [0, !Ref SubnetIds]
+      SecurityGroups: [!Ref WorkSecurityGroup]
+
+  WorkMountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WorkFileSystem
+      SubnetId: !Select [1, !Ref SubnetIds]
+      SecurityGroups: [!Ref WorkSecurityGroup]
+
+  # Everything is done as the service's own user (www-data, 33), in one
+  # directory of the file system.
+  WorkAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref WorkFileSystem
+      PosixUser: {Uid: '33', Gid: '33'}
+      RootDirectory:
+        Path: /work
+        CreationInfo: {OwnerUid: '33', OwnerGid: '33', Permissions: '0755'}
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Ref AWS::StackName
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref SubnetIds
+      SecurityGroups: !If [HaveOriginTls, [!Ref LoadBalancerSecurityGroup, !Ref LoadBalancerTlsSecurityGroup], [!Ref LoadBalancerSecurityGroup]]
+      LoadBalancerAttributes:
+        # Long synchronous queries and Firefly's WebSocket.
+        - {Key: idle_timeout.timeout_seconds, Value: '900'}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+        # With more than one task, a browser stays with the task holding
+        # its Firefly session.  TAP needs no such thing: its state is in
+        # the shared work area.
+        - {Key: stickiness.enabled, Value: 'true'}
+        - {Key: stickiness.type, Value: lb_cookie}
+        - {Key: stickiness.lb_cookie.duration_seconds, Value: '86400'}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      # The prefix list admits every CloudFront distribution, anyone's.  Only
+      # requests carrying this stack's secret header are passed on.
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
+
+  ListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Secret
+            Values: !If [HavePreviousSecret, [!Ref OriginSecret, !Ref OriginSecretPrevious], [!Ref OriginSecret]]
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # The same, over HTTPS (OriginDomainName, OriginCertificateArn), so that nothing
+  # between CloudFront and the service travels in the clear.  The panel's standby
+  # changes this rule with the one above.
