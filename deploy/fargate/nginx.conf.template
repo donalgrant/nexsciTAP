@@ -245,7 +245,11 @@ server {
         proxy_set_header X-Portal-Groups $inside_portal_groups;
         proxy_set_header Host $http_host;
         proxy_buffering off;
-        proxy_request_buffering off;
+        # A request's body is taken whole here before the request is passed on (nginx's default).
+        # Until 15 December 2026 this location passed it on as it came, so a client could trickle
+        # a body and hold one of the TAP server's few processes, before the server had counted the
+        # request against any limit (Copilot's second review).  A slow body now waits here, where
+        # a connection costs almost nothing.
         proxy_read_timeout 900s;
     }
 
