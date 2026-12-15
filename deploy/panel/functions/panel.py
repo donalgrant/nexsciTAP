@@ -2069,6 +2069,13 @@ def ingests():
     """The conversion tasks the panel has started, newest first, with how each stands now."""
     held = load_state('ingests', {}).get('list', [])
     live = [i for i in held if i.get('status') in ('PROVISIONING', 'PENDING', 'RUNNING', 'STARTING')]
+    # A place taken for a task that was never named (run_ingest was cut off between the two) is given up after a while.
+    unnamed = [i for i in live if not i.get('task')]
+    live = [i for i in live if i.get('task')]
+    stale = {i.get('id') for i in unnamed if time.time() - i.get('started', 0) > PLACE_WITHOUT_TASK}
+    if stale:
+        held = change_state('ingests', lambda d: {'list': [i for i in d.get('list', []) if i.get('id') not in stale or i.get('task')]},
+                            {})['list']
     if live:
         try:
             got = aws('ecs').describe_tasks(cluster=INGEST_CLUSTER, tasks=[i['task'] for i in live])
@@ -2099,6 +2106,7 @@ def ingests():
 
 
 INCOMING = 'upload/incoming/'
+PLACE_WITHOUT_TASK = 180        # seconds a conversion's place is held with no task named for it
 
 
 def incoming():
@@ -2138,25 +2146,50 @@ def upload_slot(body):
 
 
 def run_ingest(folder, env, who, what):
-    held = load_state('ingests', {}).get('list', [])
     ingests()
-    held = load_state('ingests', {}).get('list', [])
-    if any(i['folder'] == folder and i.get('status') in ('STARTING', 'RUNNING') for i in held):
-        raise Refused(f'A conversion or a test of {folder} is already running.')
+    # A conversion writes the folder's staging, which a publish under way is reading.
+    if what != 'check' and being_moved(folder, load_state('moves', {}).get('list', [])):
+        raise Refused(f'{folder} is being published or moved.  Start the conversion once that has finished.')
+
+    # The place is taken before the task is started, and in the same step as the look for another's:
+    # until 14 December 2026 it was noted only afterward, so two requests at once both started a task,
+    # each emptying and writing the same staging folder (found by a reviewer that was not Claude).
+    started = {'id': f'{time.time():.6f}-{os.getpid()}', 'folder': folder, 'task': None, 'started': time.time(),
+               'status': 'STARTING', 'what': what}
+
+    def take(d):
+        held = d.get('list', [])
+        if any(i['folder'] == folder and i.get('status') in ('STARTING', 'RUNNING') for i in held):
+            raise Refused(f'A conversion or a test of {folder} is already running.')
+        return {'list': (held + [started])[-50:]}
+    change_state('ingests', take, {})
+
+    def give_back(d):
+        return {'list': [i for i in d.get('list', []) if i.get('id') != started['id']]}
 
     env = dict({'DEST_BUCKET': CATALOG_BUCKET, 'DEST_PREFIX': f'staging/{folder}/'}, **env, NAME=folder)
-    r = aws('ecs').run_task(
-        cluster=INGEST_CLUSTER, taskDefinition=INGEST_TASKDEF, launchType='FARGATE', count=1,
-        networkConfiguration={'awsvpcConfiguration': {
-            'subnets': INGEST_SUBNETS, 'securityGroups': [INGEST_SG], 'assignPublicIp': 'ENABLED'}},
-        overrides={'containerOverrides': [{'name': 'ingest', 'environment': [
-            {'name': k, 'value': str(v)} for k, v in env.items() if v not in (None, '')]}]},
-        propagateTags='TASK_DEFINITION')
+    try:
+        r = aws('ecs').run_task(
+            cluster=INGEST_CLUSTER, taskDefinition=INGEST_TASKDEF, launchType='FARGATE', count=1,
+            networkConfiguration={'awsvpcConfiguration': {
+                'subnets': INGEST_SUBNETS, 'securityGroups': [INGEST_SG], 'assignPublicIp': 'ENABLED'}},
+            overrides={'containerOverrides': [{'name': 'ingest', 'environment': [
+                {'name': k, 'value': str(v)} for k, v in env.items() if v not in (None, '')]}]},
+            propagateTags='TASK_DEFINITION')
+    except Exception:
+        change_state('ingests', give_back, {})
+        raise
     if not r.get('tasks'):
+        change_state('ingests', give_back, {})
         raise Refused('The conversion task could not be started: ' + json.dumps(r.get('failures', []))[:300])
     task = r['tasks'][0]['taskArn']
-    started = {'folder': folder, 'task': task, 'started': time.time(), 'status': 'STARTING', 'what': what}
-    change_state('ingests', lambda d: {'list': (d.get('list', []) + [started])[-50:]}, {})
+
+    def name_it(d):
+        for i in d.get('list', []):
+            if i.get('id') == started['id']:
+                i['task'] = task
+        return d
+    change_state('ingests', name_it, {})
     record(who, what, {'table': folder, 'task': task.split('/')[-1], 'source': env.get('SRC_KEY') or env.get('SRC_PREFIX'),
                        **{k: env[k] for k in ('RENAME', 'ROW_GROUP') if env.get(k)}})
     return {'folder': folder, 'task': task.split('/')[-1]}
@@ -2353,7 +2386,7 @@ def moves():
     """
     out = []
     for m in load_state('moves', {}).get('list', []):
-        if time.time() - m.get('started', 0) >= 86400:
+        if time.time() - m.get('started', 0) >= 86400 or m.get('brief'):
             continue
         if m.get('status') == 'RUNNING' and time.time() - m.get('started', 0) > MOVE_LIMIT:
             m = dict(m, status='UNKNOWN', error='The record of how this ended was lost.  The checks of the table say what is served.')
@@ -2361,10 +2394,55 @@ def moves():
     return out[-10:]
 
 
+def being_moved(folder, held):
+    return any(m['folder'] == folder and m['status'] == 'RUNNING' and time.time() - m['started'] < MOVE_LIMIT for m in held)
+
+
+def take_folder(move):
+    """
+    One change to a served folder at a time:  note this one in the list of moves, in the same step
+    as the look for another (change_state), or refuse.  A publish, a hide, a removal and a change of
+    who may see the table all take the folder this way, so none of them works on what another is
+    in the middle of changing.
+    """
+    folder = move['folder']
+
+    def add(d):
+        held = d.get('list', [])
+        # Looked at here, in the same step as the write: two starts at once cannot both pass.
+        if being_moved(folder, held):
+            raise Refused(f'{folder} is already being moved or changed.  Wait for that to finish.')
+        # (A brief hold that is over is of no use to anyone, and would crowd the moves out of the list.)
+        return {'list': ([m for m in held if not (m.get('brief') and m.get('status') != 'RUNNING')] + [move])[-40:]}
+    change_state('moves', add, {})
+
+
+def let_go(move, status='DONE', error=None):
+    def end(d):
+        for m in d.get('list', []):
+            if m.get('id') == move['id']:
+                m.update(status=status, ended=time.time(), error=error)
+        return {'list': d.get('list', [])[-40:]}
+    change_state('moves', end, {})
+
+
+def converting(folder):
+    """Is a conversion writing this folder's staging now?  (A full test only reads the served files.)"""
+    ingests()
+    return any(i['folder'] == folder and i.get('status') in ('STARTING', 'RUNNING') and i.get('what') != 'check'
+               for i in load_state('ingests', {}).get('list', []))
+
+
+def report_mark(report):
+    """What tells one staged report from another:  a publish is of the report it was started for."""
+    own = {k: v for k, v in (report or {}).items() if k not in ('folder', 'replaces', 'compare', 'checks')}
+    return hashlib.sha256(json.dumps(own, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
 def start_move(action, folder, who, **more):
     folder = folder_name(folder)
     held = load_state('moves', {}).get('list', [])
-    if any(m['folder'] == folder and m['status'] == 'RUNNING' and time.time() - m['started'] < MOVE_LIMIT for m in held):
+    if being_moved(folder, held):
         raise Refused(f'{folder} is already being moved.  Wait for that to finish.')
 
     here = f'{CATALOG_PREFIX}/{folder}/'
@@ -2372,6 +2450,11 @@ def start_move(action, folder, who, **more):
         report = next((r for r in staged() if r['folder'] == folder), None)
         if not report or not report.get('ok'):
             raise Refused(f'There is no staged table named {folder} that passed its conversion.')
+        # A conversion empties staging and writes it again.  One running now would have its half-written
+        # files published in place of the ones the report speaks for (found by a reviewer that was not
+        # Claude, 14 December 2026).
+        if converting(folder):
+            raise Refused(f'A conversion of {folder} is running.  Publish once it has finished and its report is in.')
     elif action in ('hide', 'remove'):
         if not keys_under(here)[:1]:
             raise Refused(f'There is no served folder named {folder}.')
@@ -2399,18 +2482,13 @@ def start_move(action, folder, who, **more):
         if move['access'] is None and move['until']:
             raise Refused('A date needs groups:  it is when the table stops being private to them.')
     if action == 'publish':
+        move['report'] = report_mark(staged_report(folder))
         move['expect'] = {'rows': report.get('rows'), 'cone': report.get('checkCone')}
         if check_file_of(with_images(folder, report)):
             move['expect']['file'] = check_file_of(report)
         move['compare'] = report.get('compare')
 
-    def add(d):
-        held = d.get('list', [])
-        # Looked at again here, in the same step as the write: two starts at once cannot both pass.
-        if any(m['folder'] == folder and m['status'] == 'RUNNING' and time.time() - m['started'] < MOVE_LIMIT for m in held):
-            raise Refused(f'{folder} is already being moved.  Wait for that to finish.')
-        return {'list': (held + [move])[-40:]}
-    change_state('moves', add, {})
+    take_folder(move)
 
     # The canary must not ask a table for an answer that is about to change.
     table = table_of(folder)
@@ -2502,6 +2580,11 @@ def do_move(move):
             # this folder throughout; for the seconds the copy takes it may
             # see a mixture of old and new files.
             report = staged_report(folder)
+            # Only the staging that was checked when the publish was asked for is published:  one made
+            # again since then, by a conversion started meanwhile, waits for a publish of its own.
+            if move.get('report') and (report_mark(report) != move['report'] or converting(folder)):
+                raise RuntimeError('The staged table was made again after this publish was asked for, so nothing was published.  '
+                                   'Look at its new report, and publish again.')
             report = with_images(folder, report)
             if keys_under(here)[:1]:
                 detail['kept'] = f'versions/{folder}/{stamp()}/'
@@ -2517,6 +2600,9 @@ def do_move(move):
             names = copy_folder(f'staging/{folder}/', here)
             if not names:
                 raise RuntimeError('Staging held no files.')
+            if move.get('report') and report_mark(staged_report(folder)) != move['report']:
+                raise RuntimeError('The staged table changed while it was being published, so the files now served may be of '
+                                   'two conversions.  Restore the version kept, or publish the new staging once its report is in.')
             if 'access' in move:
                 label, until = move['access'], move.get('until')        # asked for with the publish
             elif ACCESS_FILE in names:
@@ -2573,12 +2659,7 @@ def do_move(move):
         status, error = 'FAILED', str(e)[:300]
         detail['error'] = error
 
-    def end(d):
-        for m in d.get('list', []):
-            if m.get('id') == move['id']:
-                m.update(status=status, ended=time.time(), error=error)
-        return {'list': d.get('list', [])[-40:]}
-    change_state('moves', end, {})
+    let_go(move, status, error)
     record(move.get('who', '?'), action, detail)
     return {'status': status}
 
@@ -2960,11 +3041,13 @@ def canary_checks():
     # And the image endpoints, on one image of each of the first few collections (image_canary).
     images = [{'name': f'images, {table}', 'images': table}
               for table, entry in sorted(held.items()) if usable(entry) and entry.get('fileCheck')][:IMAGE_TABLES_ASKED]
+    # Labels that cannot be read are a check that fails, not one left out:  until 14 December 2026 the
+    # canary then passed on its public checks alone (found by a reviewer that was not Claude).
     try:
-        private = sorted(labels())
-    except Exception:
-        private = []
-    hidden = [{'name': 'private tables hidden', 'private': private}] if private else []
+        private, problem = sorted(labels()), None
+    except Exception as e:
+        private, problem = [], f'{type(e).__name__}: {e}'[:200]
+    hidden = [{'name': 'private tables hidden', 'private': private, 'problem': problem}] if private or problem else []
     return out[:12] + files[:4] + images + hidden
 
 
@@ -2999,8 +3082,8 @@ def run_canary():
                     result['ms'] += one['ms']
                     result['ok'] = result['ok'] and one['ok']
                     continue
-                if c.get('private'):
-                    one.update(hidden_check(c['private']))
+                if c.get('private') or c.get('problem'):
+                    one.update(hidden_problem(c['problem']) if c.get('problem') else hidden_check(c['private']))
                     result['checks'].append(one)
                     result['ms'] += one['ms']
                     result['ok'] = result['ok'] and one['ok']
@@ -4054,18 +4137,34 @@ def set_access(folder, groups, who, until=None):
     folder = folder_name(folder)
     if not any(o['Key'].endswith('.parquet') for o in keys_under(f'{CATALOG_PREFIX}/{folder}/')):
         raise Refused(f'There is no served folder named {folder}.')
-    before = read_label_raw(folder)
     after = label_asked(groups)
     date = until_asked(until)
     if after is None and date:
         raise Refused('A date needs groups:  it is when the table stops being private to them.')
-    write_label(folder, after, date)
+    # A publish reads the label, puts the new files in and writes the label back.  A change made between
+    # the two was undone by the publish and still reported here as made:  a table asked to be private
+    # left public (found by a reviewer that was not Claude, 14 December 2026).  So the change takes the
+    # folder as a move does, and neither is made in the middle of the other.
+    hold = {'id': f'{int(time.time() * 1000)}a', 'action': 'access', 'folder': folder, 'who': who, 'started': time.time(),
+            'status': 'RUNNING', 'brief': True}
+    take_folder(hold)
+    try:
+        before = read_label_raw(folder)
+        write_label(folder, after, date)
+    finally:
+        let_go(hold)
     said = lambda raw: 'public' if raw is None or ended(raw) else raw['groups'] if not raw.get('until') else {'groups': raw['groups'], 'until': raw['until']}
     record(who, 'access', {'table': folder, 'before': said(before), 'after': said(None if after is None else {'groups': after, 'until': date})})
     return {'folder': folder, 'groups': after, 'until': date, 'note': 'The service sees the change within about five minutes.'}
 
 
 PRIVATE_TABLES_TRIED = 3                # private tables whose every way in the canary tries as nobody, on every run
+
+
+def hidden_problem(problem):
+    """The canary's answer when the labels themselves could not be read:  the check was not made, which is a failure."""
+    return {'ms': 0, 'got': 0, 'expected': 0, 'ok': False, 'tried': 0,
+            'error': f'the labels of private tables could not be read ({problem}), so nothing was tried'[:400]}
 
 
 def hidden_check(private):
@@ -4078,9 +4177,12 @@ def hidden_check(private):
     """
     rows, took = tap("SELECT table_name FROM TAP_SCHEMA.tables WHERE schema_name = 'main'", timeout=40, anonymous=True)
     seen = {r['table_name'] for r in rows}
+    # Labels are by folder;  the service may give a folder's table another name (its Tables setting), and
+    # that name is the one to look for and to ask (found by a reviewer that was not Claude, 14 December 2026).
+    private = sorted(table_folders(private))
     leaked = sorted(t for t in private if t in seen)
     began, open_ways, tried = time.time(), [], 0
-    for table in sorted(private)[:PRIVATE_TABLES_TRIED]:
+    for table in private[:PRIVATE_TABLES_TRIED]:
         try:
             ways = hidden_ways(table)
         except ServiceError as e:
@@ -4119,10 +4221,12 @@ def hidden_ways(table):
         ways.append(('a query on it', False))
     else:
         raise ServiceError(f'a query on it as nobody was answered {status}, neither with rows nor as an unknown table')
-    try:
-        rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, access_url, s_ra, s_dec FROM {table} ORDER BY access_estsize, obs_publisher_did', timeout=30)
-    except ServiceError:
-        return ways                                         # not an image collection
+    # Whether it is an image collection is read from its columns.  A failed question is a failure of
+    # the check;  it used to pass for "not an image collection", and the image ways went untried.
+    cols, _ = tap(f"SELECT column_name FROM TAP_SCHEMA.columns WHERE table_name = '{table}'", timeout=30)
+    if not {'obs_publisher_did', 'access_url'} <= {c.get('column_name') for c in cols}:
+        return ways                                         # not an image collection (or not served to anyone)
+    rows, _ = tap(f'SELECT TOP 1 obs_publisher_did, access_url, s_ra, s_dec FROM {table} ORDER BY access_estsize, obs_publisher_did', timeout=30)
     if not rows or not rows[0].get('obs_publisher_did'):
         return ways
     ident, address = rows[0]['obs_publisher_did'], rows[0].get('access_url') or ''

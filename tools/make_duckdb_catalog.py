@@ -133,6 +133,10 @@ ENDED = 'ended'             # what parse_access gives for a label whose propriet
 UNTIL = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
+class UnreadableLabel(ValueError):
+    """A table whose label is there and cannot be read:  it is not served, and that never stops a run."""
+
+
 def explicit_label(path, files_of, read):
     """
     (whether a table named with --table has a label, what it says) from the
@@ -674,8 +678,12 @@ def main():
     # And a table named with --table, from a label in its files' folder (until 12 December 2026 such
     # a label was ignored and the table served to everyone:  security review, item 5).
     for name, path, discovered in tables:
-        if discovered or name in access:
+        if discovered:
             continue
+        # Its label is the one in its own files' folder, whatever a folder of the table's name may say:
+        # 'alias=.../secret/*.parquet' took the label of a folder called alias, if there was one, and
+        # opened secret's files to alias's groups (found by a reviewer that was not Claude, 14 December 2026).
+        access.pop(name, None)
         # (A pattern, not the name itself:  on S3 a glob of a plain name answers the name whether or
         # not the file is there, which on 12 December stopped every table being served.)
         found, groups = explicit_label(path, files_of, lambda f: con.execute('SELECT content FROM read_text(?)', [f]).fetchone()[0])
@@ -760,6 +768,8 @@ def main():
     for name, path, discovered in tables:
 
         try:
+            if name in access and access[name] is None:
+                raise UnreadableLabel('its access label cannot be read, so it is not served')
             have = {c[0] for c in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{path}')").fetchall()}
 
             missing = [c for c in [ra, dec] + args.require_column if c not in have]
@@ -770,8 +780,6 @@ def main():
             if clash:
                 raise ValueError('columns named ' + ', '.join(clash) + ' clash with the ones the service adds')
 
-            if name in access and access[name] is None:
-                raise ValueError('its access label cannot be read, so it is not served')
             # A private table's rows are only for a connection that may see them.
             guard = f'\n                WHERE {sees(groups_sql(access[name]))}' if access.get(name) is not None else ''
             # And its files are not named in the view, but in a variable only its people's connections have
@@ -825,8 +833,11 @@ def main():
 
         except Exception as e:
             # A folder someone uploaded must not be able to stop the service;
-            # a table the operator named must not go missing silently.
-            if not discovered:
+            # a table the operator named must not go missing silently.  But one whose label cannot be read
+            # is left out and the run goes on:  stopping left the catalog in force as it was, with the table
+            # in it as it stood before its label, which may be public (found by a reviewer that was not
+            # Claude, 14 December 2026).
+            if not discovered and not isinstance(e, UnreadableLabel):
                 raise
             con.execute(f'DROP VIEW IF EXISTS {name}')
             print(f'skipped {path}: {e}', file=sys.stderr)

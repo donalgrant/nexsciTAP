@@ -43,6 +43,14 @@ def bucket(panel, monkeypatch):
     monkeypatch.setattr(panel, 'aws', lambda name, region=None: b)
     monkeypatch.setattr(panel, 'keys_under', lambda prefix, bucket=None: [{'Key': k} for k in sorted(b.objects) if k.startswith(prefix)])
     monkeypatch.setattr(panel, 'record', lambda who, action, detail: rec.append((action, detail)))
+    state = {}          # the panel's own lists:  a change of access takes its folder as a move does
+
+    def change_state(name, change, default=None, tries=12):
+        new = change(state.get(name, default))
+        if new is not None:
+            state[name] = new
+        return state.get(name, default)
+    monkeypatch.setattr(panel, 'change_state', change_state)
     return panel, b, rec
 
 
@@ -138,6 +146,8 @@ def _service(panel, monkeypatch, open_ways=()):
             return [{'table_name': 'open'}] + ([{'table_name': 'hops'}] if 'listing' in open_ways else []), 0.1
         if anonymous and 'ivoa.obscore' in query:
             return [{'n': '1' if 'obscore' in open_ways else '0'}], 0.1
+        if 'TAP_SCHEMA.columns' in query:           # what tells an image collection from a catalog
+            return [{'column_name': c} for c in (('obs_publisher_did', 'access_url') if "'hops'" in query else ('ra', 'dec'))], 0.1
         if 'FROM hops' in query:
             return [{'obs_publisher_did': 'ivo://aiab/H?a.fits#0', 'access_url': panel.SERVICE_URL + '/data/hops/t/a.fits', 's_ra': '1', 's_dec': '2'}], 0.1
         raise panel.ServiceError('The service returned an error document instead of a table.')      # cat has no such columns
@@ -152,6 +162,7 @@ def _service(panel, monkeypatch, open_ways=()):
         return (200, b'NotFoundFault') if key == 'links' else (200, b'<TABLE/>') if key == 'search' else (404, b'')
     monkeypatch.setattr(panel, 'tap', tap)
     monkeypatch.setattr(panel, 'service_get', service_get)
+    monkeypatch.setattr(panel, 'table_folders', lambda folders: {f: f for f in folders})
     return asked
 
 
@@ -172,6 +183,7 @@ def test_the_canary_tries_every_way_into_a_private_table_as_nobody(panel, monkey
 def test_the_canary_fails_when_a_private_table_cannot_be_tried(panel, monkeypatch):
     monkeypatch.setattr(panel, 'tap', lambda query, timeout=50, anonymous=False: ([{'table_name': 'open'}], 0.1))
     monkeypatch.setattr(panel, 'service_get', lambda path, params, n=65536, timeout=40, anonymous=False: (503, b'busy'))
+    monkeypatch.setattr(panel, 'table_folders', lambda folders: {f: f for f in folders})
     out = panel.hidden_check(['hops'])
     assert out['ok'] is False and 'could not be tried' in out['error']
 

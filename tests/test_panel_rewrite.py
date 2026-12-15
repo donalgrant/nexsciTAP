@@ -569,6 +569,7 @@ def test_the_canary_asks_about_files_after_its_queries(panel, monkeypatch):
                           'fileCheck': {'name': 'file, my_images', 'expected': 5, 'file': {}}},
             'hidden_images': {'on': False, 'check': None, 'fileCheck': {'name': 'file, hidden_images', 'expected': 5, 'file': {}}}}
     monkeypatch.setattr(panel, 'load_state', lambda name, default=None: held)
+    monkeypatch.setattr(panel, 'labels', lambda full=False: {})        # (labels that cannot be read are a check of their own)
     names = [c['name'] for c in panel.canary_checks()]
     assert names[-3:] == ['cone, my_images', 'file, my_images', 'images, my_images'] and 'file, hidden_images' not in names
     assert 'images, hidden_images' not in names
