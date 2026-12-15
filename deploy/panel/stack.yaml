@@ -482,17 +482,16 @@ Resources:
                 Resource:
                   - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ServiceStack}/*
                   - !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/aiab-waf*/*
+              # Neither can be held to one family.  For deregistering, a reviewer that was not Claude said
+              # it could be (14 December 2026), and it was tried that night with the service's own family
+              # as the resource:  AWS refused the stack's own clean-up of the old definition ("not
+              # authorized to perform ecs:DeregisterTaskDefinition on resource: *"), at each try.  So the
+              # panel can deregister any task definition in this account, which stops new tasks of it
+              # and can be undone by registering it again.
               - Sid: LimitsTaskDefinition
                 Effect: Allow
-                Action: ecs:RegisterTaskDefinition
-                Resource: '*'               # (it cannot be held to one family)
-              # The service's own task definitions only (the family is the service stack's name):  with
-              # '*' the panel could deregister any other service's in this account (found by a reviewer
-              # that was not Claude, 14 December 2026).
-              - Sid: LimitsOldTaskDefinition
-                Effect: Allow
-                Action: ecs:DeregisterTaskDefinition
-                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${ServiceStack}:*
+                Action: [ecs:RegisterTaskDefinition, ecs:DeregisterTaskDefinition]
+                Resource: '*'
               - Sid: LimitsTagsAndRollout
                 Effect: Allow
                 Action:

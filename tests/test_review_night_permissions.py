@@ -21,10 +21,9 @@ def test_only_this_accounts_alarms_may_write_to_the_administrator():
     assert "'aws:SourceAccount': !Ref AWS::AccountId" in policy and 'aws:SourceArn' in policy
 
 
-def test_the_panel_deregisters_only_the_services_task_definitions():
-    old = _block(PANEL, '- Sid: LimitsOldTaskDefinition', 4)
-    assert 'ecs:DeregisterTaskDefinition' in old and 'task-definition/${ServiceStack}:*' in old
-    assert not re.search(r"DeregisterTaskDefinition\]?\s*\n\s*Resource: '\*'", PANEL)
+def test_deregistering_is_left_as_aws_takes_it():
+    """Held to the service's family, AWS refused the stack's clean-up (tried live, 14 December 2026):  it stays on '*'."""
+    assert re.search(r"Action: \[ecs:RegisterTaskDefinition, ecs:DeregisterTaskDefinition\]\s*\n\s*Resource: '\*'", PANEL)
 
 
 def test_the_keeper_describes_only_the_services_tasks():
