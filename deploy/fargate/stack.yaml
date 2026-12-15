@@ -703,3 +703,680 @@ Resources:
   # The same, over HTTPS (OriginDomainName, OriginCertificateArn), so that nothing
   # between CloudFront and the service travels in the clear.  The panel's standby
   # changes this rule with the one above.
+  TlsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HaveOriginTls
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates: [{CertificateArn: !Ref OriginCertificateArn}]
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '403', ContentType: text/plain, MessageBody: Forbidden}
+
+  TlsListenerPublicCertificate:
+    Type: AWS::ElasticLoadBalancingV2::ListenerCertificate
+    Condition: HavePublicOriginCert
+    Properties:
+      ListenerArn: !Ref TlsListener
+      Certificates: [{CertificateArn: !Ref PublicOriginCertificateArn}]
+
+  TlsListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HaveOriginTls
+    Properties:
+      ListenerArn: !Ref TlsListener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Secret
+            Values: !If [HavePreviousSecret, [!Ref OriginSecret, !Ref OriginSecretPrevious], [!Ref OriginSecret]]
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # The control panel (deploy/panel) puts the service in standby by changing
+  # the rule above to answer with a "paused" page.  A target group that no
+  # rule forwards to is not health-checked, so the panel could never tell
+  # when a task is ready again.  This rule matches no real request; it only
+  # keeps the target group in use.
+  StandbyHealthRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 2
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig: {HttpHeaderName: X-Origin-Secret, Values: [!Ref OriginSecret]}
+        - Field: path-pattern
+          PathPatternConfig: {Values: [/__standby-health-only__]}
+      Actions:
+        - {Type: forward, TargetGroupArn: !Ref TargetGroup}
+
+  # ---- HTTPS front ----------------------------------------------------
+  # CloudFront serves the site at https://<id>.cloudfront.net with Amazon's
+  # certificate, so no domain has to be registered.  With DomainName and
+  # CertificateArn it serves the site under that name instead, and a request
+  # that still arrives under the Amazon name is sent on to it by the proxy.
+  # Nothing is cached.
+
+  # The public addresses of the service's own tasks, each with the time it was
+  # last written (deploy/ec2/register_address.py).  Read by AccessFunction.
+  TaskAddresses:
+    Type: AWS::CloudFront::KeyValueStore
+    Properties:
+      Name: !Sub ${AWS::StackName}-task-addresses
+      Comment: Public addresses of the service's tasks, for the portal's fetches of image files
+
+  AccessFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${AWS::StackName}-access
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Admit only the allowed IPv4 address ranges, and say who holds a token
+        Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !GetAtt TaskAddresses.Arn
+      FunctionCode: !Sub |
+        import cf from 'cloudfront';
+        import crypto from 'crypto';
+        // The credential a request carries:  null for none, '' for one that cannot be read.
+        // A personal access token as a bearer, or as the password of HTTP Basic with any
+        // user name (which is what TOPCAT can send).
+        function tokenOf(request) {
+            var a = request.headers.authorization ? request.headers.authorization.value : null;
+            if (a === null) { return null; }
+            if (/^Bearer /i.test(a)) { return a.substring(7).trim(); }
+            if (/^Basic /i.test(a)) {
+                try {
+                    var pair = Buffer.from(a.substring(6).trim(), 'base64').toString('utf8');
+                    var i = pair.indexOf(':');
+                    return i < 0 ? '' : pair.substring(i + 1);
+                } catch (e) { return ''; }
+            }
+            return '';
+        }
+        // A request from an allowed address:  as it is if it carries no credential;
+        // with the token's owner and groups named, and the token taken off, if its
+        // token is good;  refused if it is not, since a token that is not good is
+        // not "no token".  The store holds a token's SHA-256 under "t-", never the
+        // token (tools/access_token.py).  The two documents a client reads before
+        // it knows anything are answered regardless.
+        // Who holds this token, by its SHA-256 under the given key prefix:  true and the
+        // request's owner and groups named if it is good, false if not.
+        async function named(request, prefix, token) {
+            try {
+                var hash = crypto.createHash('sha256').update(token).digest('hex');
+                var text = await cf.kvs().get(prefix + hash);     // (CloudFront allows no await inside a call's arguments)
+                var held = JSON.parse(text);
+                if (held.until > Date.now() / 1000 && /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(held.user)) {
+                    var g = (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '');
+                    request.headers['x-user'] = { value: held.user };
+                    request.headers['x-groups'] = { value: g };
+                    return true;
+                }
+            } catch (e) { }
+            return false;
+        }
+        async function known(request) {
+            // A browser signed in on the account page carries its session in a cookie
+            // (TAP/account.py;  "s-" in the store).  It never goes past here, whatever it
+            // holds;  one that is not good leaves the request anonymous, so a stale cookie
+            // never stops anyone from browsing.  A token in a header comes first.
+            // Its name begins "__Host-", which a browser takes only from this host itself, so
+            // no other host under caltech.edu can plant its own session in a person's browser
+            // (security review of 12 December 2026).  The old name is taken off and not read.
+            var c = request.cookies ? request.cookies['__Host-aiab_session'] : null;
+            if (request.cookies) { delete request.cookies['__Host-aiab_session']; delete request.cookies.aiab_session; }
+            // A request that changes something, sent by a page of another origin, is nobody's:
+            // any page under caltech.edu could have a person's browser send one (13 Dec 2026).
+            var o = request.headers.origin, m = request.method;
+            if (c && o && m !== 'GET' && m !== 'HEAD' && o.value !== 'https://' + request.headers.host.value
+                && o.value !== 'https://${AccountDomainName}') { c = null; }
+            var token = tokenOf(request);
+            if (token === null) {
+                var s = c ? (c.value || '') : '';
+                if (s.length >= 30 && s.length <= 200 && /^aiabs_[A-Za-z0-9_-]+$/.test(s)) {
+                    await named(request, 's-', s);
+                }
+                return request;
+            }
+            delete request.headers.authorization;
+            if (token.length >= 30 && token.length <= 200 && /^aiab_[A-Za-z0-9_-]+$/.test(token)) {
+                if (await named(request, 't-', token)) { return request; }
+            }
+            if (OPEN.test(request.uri)) { return request; }
+            return { statusCode: 401, statusDescription: 'Unauthorized',
+                     headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
+                                'content-type': { value: 'text/plain' } },
+                     body: 'That access token is not known to this service, or has expired or been revoked.\n' };
+        }
+        // A person outside the two ranges:  in with a good token or session, as a person
+        // inside is;  without one, only to what a client reads before it knows to sign in
+        // (capabilities, availability) and to the account page, where one signs in.  A
+        // script is challenged, so TOPCAT asks for the token;  a browser is sent to sign in.
+        var PROTOCOL = /^\/(TAP|sia|soda|datalink|preview|data|workspace)(\/|$)/;
+        // The two documents a client reads first, at exactly these paths:  "/TAP/sync/capabilities"
+        // is a query to the TAP server (security review of 12 December 2026).
+        var OPEN = /^\/(TAP|sia|soda|datalink)\/(capabilities|availability)$/;
+        async function outside(request) {
+            var r = await known(request);
+            if (r !== request || request.headers['x-user']) { return r; }
+            var u = request.uri;
+            // A path with dot segments, encoded separators or parameters is never let in on the
+            // list below:  "/account/../firefly/" would reach Firefly (security review of 12 December 2026).
+            if (/\.\.|%2e|%2f|%5c|\\|;|\/\//i.test(u)) {
+                return { statusCode: 400, statusDescription: 'Bad Request' };
+            }
+            if (OPEN.test(u) || u === '/account' || /^\/(account|about)\//.test(u)) {
+                return request;
+            }
+            if (PROTOCOL.test(u)) {
+                return { statusCode: 401, statusDescription: 'Unauthorized',
+                         headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
+                                    'content-type': { value: 'text/plain' } },
+                         body: 'Outside Caltech this service needs a sign-in:  a personal access token, as a bearer or as the password.  Make one at /account/.\n' };
+            }
+            var back = /^\/[A-Za-z0-9._~\/-]*$/.test(u) && u.indexOf('//') < 0 ? u : '/';
+            return { statusCode: 302, statusDescription: 'Found',
+                     headers: { 'location': { value: '/account/?return=' + encodeURIComponent(back) },
+                                'cache-control': { value: 'no-store' } } };
+        }
+        function toInt(ip) {
+            var p = ip.split('.');
+            if (p.length !== 4) { return null; }
+            return ((+p[0] << 24) | (+p[1] << 16) | (+p[2] << 8) | +p[3]) >>> 0;
+        }
+        function inRange(ip, cidr) {
+            var parts = cidr.split('/');
+            var bits = +parts[1];
+            var mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+            return ((ip & mask) >>> 0) === ((toInt(parts[0]) & mask) >>> 0);
+        }
+        async function handler(event) {
+            var allowed = ['${AllowedCidr1}', '${AllowedCidr2}'];
+            // The control panel's test queries come from AWS's own addresses.
+            var panel = '${PanelSecretHash}';
+            var sent = event.request.headers['x-panel-secret'];
+            delete event.request.headers['x-panel-secret'];
+            // Who a request is for is said here and nowhere else.
+            delete event.request.headers['x-user'];
+            delete event.request.headers['x-groups'];
+            delete event.request.headers['x-viewer-ip'];
+            if (panel !== '' && sent && crypto.createHash('sha256').update(sent.value).digest('hex') === panel) {
+                event.request.headers['x-viewer-ip'] = { value: 'panel' };
+                delete event.request.headers.authorization;
+                event.request.cookies = {};
+                return event.request;
+            }
+            var ip = toInt(event.viewer.ip);
+            if (ip !== null) {
+                for (var i = 0; i < allowed.length; i++) {
+                    if (inRange(ip, allowed[i])) {
+                        // Tell the service who is asking, for its per-client
+                        // limits.  Set here, so a client cannot choose it.
+                        event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
+                        return await known(event.request);
+                    }
+                }
+                // The service's own tasks, fetching a file of an image collection for
+                // the portal beside them.  A task writes its address to the store when
+                // it starts and every few minutes after;  an address not written lately
+                // is nobody's.  For /data/ and an image's picture only, and counted as the
+                // portal's.  Only for a path of plain file names:  "/data/../firefly/..."
+                // starts with /data/ too, and the proxy would route it by where it ends up.
+                // The picture:  Firefly's "Prepare Download" fetches it from inside the task
+                // by the address the links give, which a browser must also load (13 December
+                // 2026);  of a private image only with the signature those links carry.
+                if (((/^\/data\/[A-Za-z0-9_][A-Za-z0-9_.+\-\/]*$/.test(event.request.uri) && event.request.uri.indexOf('..') < 0)
+                     || event.request.uri === '/preview/image') && (event.request.method === 'GET' || event.request.method === 'HEAD')) {
+                    try {
+                        var seen = await cf.kvs().get(event.viewer.ip.replace(/\./g, '-'));
+                        if (Date.now() / 1000 - (+seen) < 420) {
+                            // As the portal with nobody named:  whoever sends from this address is
+                            // not believed about whom it asks for (security review of 12 December
+                            // 2026).  The portal fetches its people's files inside the task
+                            // (TAP/datalink.py, own_way), so this is only for a file whose public
+                            // address it was handed some other way, and only a public one.
+                            event.request.headers['x-viewer-ip'] = { value: '127.0.0.1' };
+                            delete event.request.headers.authorization;
+                            delete event.request.headers['x-portal-groups'];
+                            if (event.request.cookies) { delete event.request.cookies['__Host-aiab_session']; delete event.request.cookies.aiab_session; }
+                            return event.request;
+                        }
+                    } catch (e) { }
+                }
+                // Outside the ranges, with a sign-in (AUTH-DESIGN.md, phase 4;  stack setting
+                // OutsideAccess).  Off, everything outside is refused, as it always was.
+                if ('${OutsideAccess}' === 'on') {
+                    event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
+                    return await outside(event.request);
+                }
+            }
+            return { statusCode: 403, statusDescription: 'Forbidden' };
+        }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub ${AWS::StackName} - HTTPS front for the load balancer
+        HttpVersion: http2
+        IPV6Enabled: false          # the access check understands IPv4 only
+        PriceClass: PriceClass_100
+        Aliases: !If [HaveAccountName, [!Ref DomainName, !Ref AccountDomainName], !If [HaveDomain, [!Ref DomainName], !Ref AWS::NoValue]]
+        WebACLId: !If [HaveWebAcl, !Ref WebAclArn, !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HaveDomain
+          - {AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021}
+          - !Ref AWS::NoValue
+        Logging: !If
+          - HaveAccessLog
+          - {Bucket: !Ref AccessLogBucket, Prefix: service/, IncludeCookies: false}
+          - !Ref AWS::NoValue
+        Origins:
+          - Id: alb
+            DomainName: !If [HaveOriginTls, !Ref OriginDomainName, !GetAtt LoadBalancer.DNSName]
+            CustomOriginConfig:
+              OriginProtocolPolicy: !If [HaveOriginTls, https-only, http-only]
+              OriginSSLProtocols: [TLSv1.2]
+              HTTPPort: 80
+              HTTPSPort: 443
+              # The longest CloudFront waits for the service to start
+              # answering.  A synchronous query that runs longer is cut off;
+              # async jobs are not affected.
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+            OriginCustomHeaders:
+              - {HeaderName: X-Origin-Secret, HeaderValue: !Ref OriginSecret}
+          - !If
+            - HaveKeeperUrl
+            - Id: keeper
+              DomainName: !Ref KeeperUrl
+              CustomOriginConfig:
+                OriginProtocolPolicy: https-only
+                OriginSSLProtocols: [TLSv1.2]
+                OriginReadTimeout: 30
+              OriginAccessControlId: !Ref KeeperAccess
+              # Which host's page may ask for the session (no viewer can set an origin's header).
+              OriginCustomHeaders: !If
+                - HaveAccountName
+                - [{HeaderName: X-Account-Host, HeaderValue: !Ref AccountDomainName}]
+                - !Ref AWS::NoValue
+            - !Ref AWS::NoValue
+        DefaultCacheBehavior:
+          TargetOriginId: alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          Compress: false
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # managed: AllViewer
+          FunctionAssociations:
+            - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+        # Firefly's own script (4.7 MB) and its fonts.  Through the default
+        # behavior they went out uncompressed and in full on every visit, since
+        # that behavior keeps nothing and passes no Accept-Encoding to nginx:
+        # 9 of the 12 s Firefly's page took to load (21 November 2026).  Here
+        # CloudFront compresses them and keeps them.  The script's name carries
+        # a hash that changes with every Firefly release, so a kept copy cannot
+        # go stale.  The access check still runs:  a viewer-request function
+        # runs before a kept copy is served.  AllViewer stays, because nginx
+        # answers by the Host name;  it is not part of what a copy is kept by.
+        CacheBehaviors:
+          - !If
+            - HaveKeeperUrl
+            - PathPattern: /account/api
+              TargetOriginId: keeper
+              ViewerProtocolPolicy: redirect-to-https
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              Compress: false
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # managed: AllViewerExceptHostHeader
+              FunctionAssociations:
+                - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+            - !Ref AWS::NoValue
+          - !If
+            - HaveKeeperUrl
+            - PathPattern: /account/session
+              TargetOriginId: keeper
+              ViewerProtocolPolicy: redirect-to-https
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              Compress: false
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # managed: AllViewerExceptHostHeader
+              FunctionAssociations:
+                - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+            - !Ref AWS::NoValue
+          - PathPattern: /firefly/firefly-*.js
+            TargetOriginId: alb
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # managed: CachingOptimized
+            OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # managed: AllViewer
+            FunctionAssociations:
+              - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+          - PathPattern: /firefly/*.woff2
+            TargetOriginId: alb
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # managed: CachingOptimized
+            OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3  # managed: AllViewer
+            FunctionAssociations:
+              - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+
+  # The account page's requests to the store keeper are signed by this distribution, which
+  # alone may call its function URL (the panel's stack, KeeperUrlPermission).
+  KeeperAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: HaveKeeperUrl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-keeper
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref AWS::StackName
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '2048'
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        # Async results and uploads, on the shared file system.
+        - Name: work
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref WorkFileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig:
+              AccessPointId: !Ref WorkAccessPoint
+              IAM: ENABLED
+        # The TAP server's secret, which only the proxy sends it (security review of
+        # 12 December 2026, item 4):  a volume of the task's own, mounted in the tap
+        # and proxy containers and not in Firefly's, made new with each task.
+        - Name: handshake
+      ContainerDefinitions:
+        # The load balancer asks only the proxy whether the task is well, and
+        # the proxy answers for itself.  So the proxy starts last, once TAP and
+        # Firefly each say they are ready (the HealthCheck of each, and the
+        # proxy's DependsOn).  Without this a new task took requests while TAP
+        # was still starting, and a restart answered a few of them with 502
+        # (seen 20 November 2026).  It also stops the proxy first.
+        # Capabilities no container here uses are dropped from all three.
+        - Name: tap
+          Image: !Ref TapImage
+          LinuxParameters:
+            Capabilities: {Drop: [NET_RAW, MKNOD, AUDIT_WRITE, SYS_CHROOT, SETFCAP]}
+          Essential: true
+          Memory: !Ref TapMemory
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              # It names itself, so that it is not counted with Firefly's
+              # requests, which come from the same address.
+              - >-
+                python -c "import urllib.request as u;
+                u.urlopen(u.Request('http://127.0.0.1:8081/TAP/availability', headers=dict([('X-Viewer-IP', 'health'),
+                ('X-Proxy-Secret', open('/handshake/proxy-secret').read().strip())])), timeout=4)"
+            Interval: 10
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+          Environment:
+            - Name: PUBLIC_URL
+              Value: !If [HaveDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
+            # Firefly, beside it in the task, reaches it over plain HTTP.
+            - {Name: HTTP_HOSTS, Value: 'http://localhost'}
+            - {Name: TAP_PORT, Value: '8081'}
+            - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
+            - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
+            - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
+            - {Name: PRIVATE_FILES, Value: !Ref PrivateFiles}
+            - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
+            - {Name: STORE_KEEPER, Value: !Ref StoreKeeper}
+            - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
+            - {Name: TABLES, Value: !Ref Tables}
+            - {Name: DISCOVER, Value: !Ref DiscoverTables}
+            - {Name: DISCOVER_INTERVAL, Value: !Ref DiscoverInterval}
+            - {Name: AWS_REGION, Value: !Ref AWS::Region}
+            - {Name: DUCKDB_MEMORY, Value: !Ref QueryMemory}
+            - {Name: DUCKDB_THREADS, Value: !Ref QueryThreads}
+            - {Name: QUERY_TIMEOUT, Value: !Ref QueryTimeout}
+            - {Name: MAXREC_LIMIT, Value: !Ref MaxRecLimit}
+            - {Name: WORK_RETENTION_DAYS, Value: !Ref WorkRetentionDays}
+            # Who a request is from is what CloudFront says (AccessFunction).
+            # Firefly, in this task, sends no such header and nothing else
+            # that says who its user is; all its users come from one
+            # address.  That address has limits of its own, for all of
+            # them together, set below the overall ones so that Firefly
+            # cannot take every place.
+            - {Name: CLIENT_HEADER, Value: X-Viewer-IP}
+            # ...and, for a request with a good access token, whose it is.
+            - {Name: USER_HEADER, Value: X-User}
+            - {Name: TAP_PROCESS_MEMORY, Value: !Ref ProcessMemory}
+            - {Name: SHARED_CLIENTS, Value: '127.0.0.1'}
+            - {Name: SHARED_CLIENT_LIMIT, Value: !Ref FireflyLimit}
+            - {Name: SHARED_ASYNC_LIMIT, Value: !Ref FireflyAsyncLimit}
+            - {Name: SHARED_USER_LIMIT, Value: !Ref FireflyUserLimit}
+            - {Name: SHARED_USER_ASYNC_LIMIT, Value: !Ref FireflyUserAsyncLimit}
+            - {Name: UPLOAD_URLS, Value: !Ref UploadUrls}
+            - {Name: VOLUME_LIMIT, Value: !Ref DownloadLimit}
+            - {Name: SHARED_VOLUME_LIMIT, Value: !Ref FireflyDownloadLimit}
+            - {Name: TOTAL_VOLUME_LIMIT, Value: !Ref TotalDownloadLimit}
+            - {Name: TAP_RESULT_BYTES, Value: !Ref ResultSize}
+            - {Name: CUTOUT_BYTES, Value: !Ref CutoutSize}
+            - {Name: PREVIEW_BYTES, Value: !Ref PreviewSize}
+            - {Name: CLIENT_LIMIT, Value: !Ref ClientLimit}
+            - {Name: TOTAL_LIMIT, Value: !Ref TotalLimit}
+            - {Name: MAX_REQUESTS, Value: '16'}
+            - {Name: STOP_ABANDONED, Value: 'on'}
+            - {Name: ASYNC_LIMIT, Value: !Ref AsyncLimit}
+            - {Name: ASYNC_CLIENT_LIMIT, Value: !Ref AsyncClientLimit}
+          MountPoints:
+            - {SourceVolume: work, ContainerPath: /work}
+            - {SourceVolume: handshake, ContainerPath: /handshake}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: task
+        - Name: firefly
+          Image: !Ref FireflyImage
+          LinuxParameters:
+            Capabilities: {Drop: [NET_RAW, MKNOD, AUDIT_WRITE, SYS_CHROOT, SETFCAP]}
+          Essential: true
+          Memory: 3584
+          HealthCheck:
+            Command: [CMD-SHELL, 'curl -fs -o /dev/null http://127.0.0.1:8080/firefly/healthz']
+            Interval: 10
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 120
+          Secrets:
+            - {Name: ADMIN_PASSWORD, ValueFrom: !Ref FireflyAdminSecret}
+          Environment:
+            # Lists the TAP service and the image search in Firefly's own
+            # menus, by the name Firefly's server can reach them under.
+            # (SIAv2.additional.services:  Firefly's SiaUtil.js, 2026.4.1.)
+            # Firefly passes on to the services beside it, as a bearer
+            # credential, what the proxy writes in X-Forwarded-User (the
+            # viewer's address:  nginx.conf.template), so that each of its
+            # users has limits of their own (TAP/forkserver.py, _user).
+            # The adapter is ours (firefly-adapter/, in the image tagged
+            # <version>-aiab);  with Firefly's untouched image the class is
+            # not found, Firefly logs that, and nothing is passed on.
+            - {Name: PROPS_sso__framework__adapter, Value: aiab.PortalUserAdapter}
+            - {Name: PROPS_sso__req__auth__hosts, Value: localhost}
+            - Name: PROPS_FIREFLY_OPTIONS
+              Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]}},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}}}'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: task
+        - Name: proxy
+          Image: !Ref ProxyImage
+          LinuxParameters:
+            Capabilities: {Drop: [NET_RAW, MKNOD, AUDIT_WRITE, SYS_CHROOT, SETFCAP]}
+          Essential: true
+          Memory: 256
+          DependsOn:
+            - {ContainerName: tap, Condition: HEALTHY}
+            - {ContainerName: firefly, Condition: HEALTHY}
+          PortMappings:
+            - {ContainerPort: 80}
+          Environment:
+            - {Name: PUBLIC_HOST, Value: !If [HaveDomain, !Ref DomainName, !GetAtt Distribution.DomainName]}
+            - {Name: PUBLIC_SCHEME, Value: https}
+            - {Name: PROXY_COOKIE_FLAGS, Value: '# not needed over HTTPS'}
+            - Name: HSTS_HEADER
+              Value: 'add_header Strict-Transport-Security "max-age=31536000" always;'
+            - {Name: HIPS_URL, Value: !Ref HipsUrl}
+            - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
+            - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
+          MountPoints:
+            - {SourceVolume: handshake, ContainerPath: /handshake, ReadOnly: true}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: task
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [ListenerRule, WorkMountTarget1, WorkMountTarget2]
+    Properties:
+      ServiceName: !Ref AWS::StackName
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      TaskDefinition: !Ref TaskDefinition
+      # Tasks carry the service's tags, so their cost can be reported by tag.
+      PropagateTags: SERVICE
+      # A restart starts the new task before stopping the old one, so the
+      # service stays up; the two share the work area meanwhile.
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+      HealthCheckGracePeriodSeconds: 300
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          # A public address, so the task can pull images and read S3
+          # without a NAT gateway; the security group admits only the
+          # load balancer.
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - ContainerName: proxy
+          ContainerPort: 80
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---- Image build ----------------------------------------------------
+  # Start a build with:
+  #   aws codebuild start-build --project-name <stack>-build
+  # optionally adding
+  #   --environment-variables-override name=SOURCE_REF,value=<commit>
+  # It builds the images from source, pushes them, and restarts the service.
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build-and-roll
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${AWS::StackName}-build*
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:DescribeImages
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ImagePrefix}-*
+              # May restart this one service; may not change what it is.
+              - Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource: !Ref Service
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub ${AWS::StackName}-build
+      Description: Builds the Archive in a Box images from source and restarts the service on them.
+      ServiceRole: !GetAtt BuildRole.Arn
+      Artifacts: {Type: NO_ARTIFACTS}
+      TimeoutInMinutes: 30
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true   # needed to run Docker
+        EnvironmentVariables:
+          - {Name: SOURCE_REPO, Value: !Ref SourceRepo}
+          - {Name: SOURCE_REF, Value: !Ref SourceRef}
+          - {Name: SPATIAL_REPO, Value: !Ref SpatialIndexRepo}
+          - {Name: SPATIAL_REF, Value: !Ref SpatialIndexRef}
+          - {Name: FIREFLY_SOURCE, Value: !Ref FireflySource}
+          - {Name: IMAGE_PREFIX, Value: !Ref ImagePrefix}
+          - {Name: REGISTRY, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'}
+          - {Name: ECS_CLUSTER, Value: !Ref Cluster}
+          # The service is named after the stack.  Naming it so here, not by the resource, keeps a
+          # change of the task definition (a new limit, say) from reaching into the build project.
+          - {Name: ECS_SERVICE, Value: !Ref AWS::StackName}
+      Source:
+        Type: NO_SOURCE
+        # The steps themselves live in the repository being built.
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - git clone --quiet "$SOURCE_REPO" nexsciTAP
+                - git -C nexsciTAP checkout --quiet "$SOURCE_REF"
+                - bash nexsciTAP/deploy/fargate/build-images.sh
+
+Outputs:
+  BuildProject:
+    Value: !Ref BuildProject
+  FireflyUrl:
+    Value: !If [HaveDomain, !Sub 'https://${DomainName}/firefly/', !Sub 'https://${Distribution.DomainName}/firefly/']
+  TapUrl:
+    Value: !If [HaveDomain, !Sub 'https://${DomainName}/TAP', !Sub 'https://${Distribution.DomainName}/TAP']
+  CloudFrontName:
+    Description: What the DNS entry for DomainName points to (a CNAME).
+    Value: !GetAtt Distribution.DomainName
+  LogGroup:
+    Value: !Ref LogGroup
+  OriginName:
+    Description: What the DNS entry for OriginDomainName points to (a CNAME).
+    Value: !GetAtt LoadBalancer.DNSName
