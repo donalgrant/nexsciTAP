@@ -52,7 +52,9 @@ def show_size(n):
 
 
 def _folder(workdir, client):
-    return os.path.join(workdir, FOLDER, re.sub(r'[^0-9A-Za-z._-]', '_', client) or '_')
+    # (An account's "@" and "+" are kept:  until 14 December 2026 both became "_", and a+b@x and
+    # a_b@x were one count.  A name is never a way out of the folder, whatever its dots.)
+    return os.path.join(workdir, FOLDER, re.sub(r'[^0-9A-Za-z._@+-]', '_', client).lstrip('.') or '_')
 
 
 def add(workdir, client, sent, now=None):
@@ -75,12 +77,18 @@ def used(workdir, client, now=None):
     """
     (bytes sent to the client in the last day, seconds until the oldest hour
     of it no longer counts).  (0, 0) for a client that has been sent nothing.
+
+    A count that is there and cannot be read raises (OSError).  It used to
+    read as nothing sent, so a client over its volume was let through on
+    any fault of the shared work area (found by a reviewer that was not
+    Claude, 14 December 2026).  Only a folder or an hour that is not there
+    means nothing.
     """
     now = time.time() if now is None else now
     folder = _folder(workdir, client)
     try:
         names = os.listdir(folder)
-    except OSError:
+    except FileNotFoundError:
         return 0, 0
 
     this = int(now // HOUR)
@@ -102,7 +110,7 @@ def used(workdir, client, now=None):
         try:
             with open(path) as f:
                 got = sum(int(line) for line in f if line.strip().isdigit())
-        except OSError:
+        except FileNotFoundError:           # removed just now, by another request's look
             continue
         if got:
             total += got

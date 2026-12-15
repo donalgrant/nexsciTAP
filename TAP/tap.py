@@ -793,6 +793,16 @@ class Tap:
             compat.service_url(self.compat, self.httpurl, self.cgipgm) + \
             '/' + self.tapcontext + '/' + self.workspace
 
+        # A job is run once.  A request to run one that has been asked to run already is
+        # answered as the first was, with the job's address, and starts nothing.
+        if (self.tapcontext == 'async' and self.id and self.request_method == 'POST'
+                and str(self.param['phase']).upper() == 'RUN' and not jobworker.first_run(self.userWorkdir)):
+            print("HTTP/1.1 303 See Other\r")
+            print("Location: %s\r\n\r" % self.statusurl)
+            print("Redirect Location: %s" % self.statusurl)
+            sys.stdout.flush()
+            sys.exit()
+
         # Tables sent with the request (UPLOAD=<name>,param:<part>) are kept
         # with the job, so an async job still has them when it is run.
 

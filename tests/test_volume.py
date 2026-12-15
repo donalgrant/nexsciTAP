@@ -56,7 +56,7 @@ def test_old_hours_are_removed(tmp_path):
 
 def test_a_client_name_cannot_leave_the_folder(tmp_path):
     volume.add(str(tmp_path), '../../x', 10_000)
-    assert [p.name for p in (tmp_path / 'TAP' / '.volume').iterdir()] == ['.._.._x']
+    assert [p.name for p in (tmp_path / 'TAP' / '.volume').iterdir()] == ['_.._x']     # (no leading dots, since 14 December 2026)
     assert not (tmp_path.parent / 'x').exists()
 
 

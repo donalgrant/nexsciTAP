@@ -191,6 +191,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     total_exempt = ('health',)
     total_volume_limit = 0
     dldir = ''
+    download_limit = None       # files sent at once to all clients together (None:  half of total_limit)
     stop_abandoned = False
     rundir = ''
     _place = None
@@ -269,7 +270,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Take a place for this request, unless the client has its share already."""
         limit = self._limit(client)
         total = 0 if (client in self.total_exempt or client in self.unlimited_clients) else self.total_limit
-        if limit <= 0 and total <= 0:
+        # (A portal user's own share is a limit too:  until 14 December 2026 a portal with no
+        # limit of its own, and none in all, returned here before its users' was looked at.)
+        if limit <= 0 and total <= 0 and not (self.shared_user_limit > 0 and self._user(client)):
             return True
 
         # One file per request in progress, named by its process.
@@ -328,38 +331,95 @@ class Handler(http.server.BaseHTTPRequestHandler):
         Handler._place = mine
         return True
 
+    def _download_total(self, client):
+        """
+        Files this server sends at once, to all clients together (0: no limit):
+        TOTAL_DOWNLOADS, or half of TOTAL_LIMIT.  Each client's own count of
+        downloads bounded that client;  nothing bounded them all, and enough
+        clients fetching slowly held every process the server has (found by
+        a reviewer that was not Claude, 14 December 2026).
+        """
+        if client in self.total_exempt or client in self.unlimited_clients:
+            return 0
+        if self.download_limit is not None:
+            return self.download_limit
+        return max(2, self.total_limit // 2) if self.total_limit > 0 else 0
+
     def _admit_download(self, client):
         """
         Take a place for a file fetched from the work area, unless the client
-        has as many downloads in progress as it may have requests.  A
-        download is held for as long as its reader cares to take, so without
-        this one client could hold every process the server has (found in
-        review, 23 November 2026).  Counted apart from the client's requests:
+        has as many downloads in progress as it may have requests, or one of a
+        portal's users has their share, or the server is sending as many as it
+        sends at once.  A download is held for as long as its reader cares to
+        take, so without this one client could hold every process the server
+        has (found in review, 23 November 2026).  Counted apart from requests:
         a client fetching results is not thereby refused its next query.
         """
-        limit = self._limit(client)
-        if limit <= 0 or not self.dldir:
+        limit, total = self._limit(client), self._download_total(client)
+        user = self._user(client)
+        share = self.shared_user_limit if user else 0
+        if not self.dldir or (limit <= 0 and total <= 0 and share <= 0):
             return True
+
+        def held_in(folder):
+            n = 0
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                return 0
+            for name in names:
+                try:
+                    os.kill(int(name), 0)
+                    n += 1
+                except (OSError, ValueError):
+                    try:
+                        os.remove(os.path.join(folder, name))
+                    except OSError:
+                        pass
+            return n
+
         places = os.path.join(self.dldir, client.replace(':', '_'))
         os.makedirs(places, exist_ok=True)
         mine = os.path.join(places, str(os.getpid()))
         with open(mine, 'w'):
             pass
-        held = 0
-        for name in os.listdir(places):
-            try:
-                os.kill(int(name), 0)
-                held += 1
-            except (OSError, ValueError):
-                try:
-                    os.remove(os.path.join(places, name))
-                except OSError:
-                    pass
-        if held > limit:
+        Handler._download_why = ''
+        if limit > 0 and held_in(places) > limit:
             os.remove(mine)
+            Handler._download_why = 'client'
             return False
+        if total > 0 and sum(held_in(os.path.join(self.dldir, d)) for d in os.listdir(self.dldir)
+                             if d.replace('_', ':') not in self.total_exempt and d not in self.total_exempt) > total:
+            os.remove(mine)
+            Handler._download_why = 'total'
+            return False
+        if share > 0:
+            theirs = os.path.join(self.dldir.rstrip(os.sep) + '-users', user.replace(':', '_'))
+            os.makedirs(theirs, exist_ok=True)
+            second = os.path.join(theirs, str(os.getpid()))
+            with open(second, 'w'):
+                pass
+            if held_in(theirs) > share:
+                os.remove(second)
+                os.remove(mine)
+                Handler._download_why = 'user'
+                return False
+            Handler._user_place = second
         Handler._place = mine
         return True
+
+    def _too_many_files(self, client):
+        """The refusal of a download that found no place (_admit_download)."""
+        why = getattr(Handler, '_download_why', '')
+        if why == 'total':
+            said = f'This service is sending {self._download_total(client)} files, the most it sends at once.'
+        elif why == 'user':
+            said = (f'Too many files being fetched through this portal for {self._user(client)} at once '
+                    f'(this service sends {self.shared_user_limit} at a time for one of its users).')
+        else:
+            who = 'through this portal' if client in self.shared_clients else f'by {client}'
+            said = f'Too many files being fetched {who} at once (this service sends {self._limit(client)} at a time).'
+        return self._refuse(said + '  Try again shortly.\n', 5)
 
     def _volume_limit(self, client):
         """Bytes this client may be sent in a day (0: no limit)."""
@@ -368,6 +428,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if client in self.shared_clients:
             return self.shared_volume_limit
         return self.volume_limit
+
+    def _count_not_read(self, e):
+        """
+        True, with the refusal sent:  a count of what has been sent that cannot
+        be read refuses the request, to be tried again.  Until 14 December 2026
+        it refused nobody, and a client over its volume was let through on any
+        fault of the shared work area (found by a reviewer that was not Claude).
+        """
+        sys.stderr.write(f'volume not read: {e!r}\n')
+        self._refuse('This service could not read its count of what it has sent, so it cannot say whether '
+                     'more may be sent.  Try again shortly.\n', 30, status=503)
+        return True
 
     def _over_volume(self, client):
         """True, with the refusal sent, if the client has had its day's volume."""
@@ -378,9 +450,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.total_volume_limit > 0:
             try:
                 had, wait = _volume.used(self.workdir, _volume.EVERYONE)
-            except Exception as e:                  # a count that cannot be read refuses nobody
-                sys.stderr.write(f'volume not read: {e!r}\n')
-                had, wait = 0, 0
+            except Exception as e:
+                return self._count_not_read(e)
             if had >= self.total_volume_limit:
                 soon = f'{wait // 3600 + 1} hours' if wait >= 5400 else f'{max(1, wait // 60)} minutes'
                 body = (f'This service sends at most {_volume.show_size(self.total_volume_limit)} in a day to all '
@@ -396,8 +467,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 had, wait = _volume.used(self.workdir, user)
             except Exception as e:
-                sys.stderr.write(f'volume not read: {e!r}\n')
-                had, wait = 0, 0
+                return self._count_not_read(e)
             if had >= self.volume_limit:
                 soon = f'{wait // 3600 + 1} hours' if wait >= 5400 else f'{max(1, wait // 60)} minutes'
                 self._refuse(f'This service sends one client at most {_volume.show_size(self.volume_limit)} in a day, '
@@ -409,9 +479,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         try:
             had, wait = _volume.used(self.workdir, client)
-        except Exception as e:                      # a count that cannot be read refuses nobody
-            sys.stderr.write(f'volume not read: {e!r}\n')
-            return False
+        except Exception as e:
+            return self._count_not_read(e)
         if had < limit:
             return False
         who = 'this portal, for all its users,' if client in self.shared_clients else client
@@ -553,7 +622,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Not a picture's signature:  whoever reads the log within its time would hold a
         # working address of a private image (found in review, 14 December 2026).
-        line = re.sub(r'(?i)([?&]SIG=)[^&\s"]+', r'\1-', fmt % args)
+        # (The name as written or with any of its letters encoded:  "%53IG" was not seen as "SIG".)
+        line = re.sub(r'(?i)([?&](?:S|%[57]3)(?:I|%[46]9)(?:G|%[46]7)=)[^&\s"]+', r'\1-', fmt % args)
         sys.stderr.write('%s - - [%s] %s\n' % (self.address_string(),
                          self.log_date_time_string(), line))
         sys.stderr.flush()
@@ -1399,9 +1469,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """
         from TAP import datafiles
         if body and not self._admit_download(client):
-            through = ' through this portal' if client in self.shared_clients else ''
-            return self._refuse(f'Too many files being fetched{through} at once (this service sends '
-                                f'{self._limit(client)} at a time).  Try again shortly.\n', 5)
+            return self._too_many_files(client)
         sent = 0
         try:
             try:
@@ -1469,9 +1537,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body and self._over_volume(client):
             return
         if body and not self._admit_download(client):
-            who = ('through this portal' if client in self.shared_clients else f'by {client}')
-            return self._refuse(f'Too many files being fetched {who} at once (this service sends '
-                                f'{self._limit(client)} at a time).  Try again shortly.\n', 5)
+            return self._too_many_files(client)
 
         try:
             with open(full, 'rb') as f:
@@ -1513,7 +1579,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # as a form, a body costs some fifty times its size in memory, so
         # tens of megabytes of "a=1&a=1&..." were gigabytes (found in
         # review, 23 November 2026).
-        if length > FORM_MOST and 'multipart/form-data' not in (self.headers.get('Content-Type') or '').lower():
+        # (The type itself, not anything written after it:  "...urlencoded; note=multipart/form-data"
+        # passed for an upload until 14 December 2026.)
+        if length > FORM_MOST and (self.headers.get('Content-Type') or '').split(';')[0].strip().lower() != 'multipart/form-data':
             # What is nearly sent already is read and dropped, so that the
             # client hears the answer and not a closed connection.
             left = min(length, 4 * FORM_MOST)
@@ -2055,6 +2123,8 @@ def main():
 
     Handler.total_volume_limit = parse_size(web.get('TOTAL_VOLUME_LIMIT', ''))
     Handler.total_limit = int(str(web.get('TOTAL_LIMIT', '') or 0).strip() or 0)
+    if str(web.get('TOTAL_DOWNLOADS', '') or '').strip():
+        Handler.download_limit = int(str(web.get('TOTAL_DOWNLOADS')).strip())
     exempt = web.get('TOTAL_EXEMPT', 'health')
     if isinstance(exempt, str):
         exempt = exempt.split(',')

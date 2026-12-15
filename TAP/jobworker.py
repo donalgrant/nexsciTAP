@@ -69,6 +69,7 @@ BEAT = 3        # seconds between a worker's signs of life
 STALE = 90      # a worker silent this long is taken to be gone
 
 RUNNING = '.running'
+STARTED = '.started'        # in a job's directory:  it has been asked to run (first_run)
 
 _registered = None
 
@@ -80,8 +81,14 @@ def _host():
 
 
 def _beat(path):
-    with open(path, 'w') as f:
+    # Written beside the file and moved into place.  Rewritten in place, as it was until
+    # 14 December 2026, the file was empty for an instant every three seconds;  a job counting
+    # the places at that instant took its worker for gone and removed its place, so more jobs
+    # ran than the limits allow (in a test, 1,723 of 20,000 looks found no worker).
+    beside = f'{path}.{os.getpid()}'
+    with open(beside, 'w') as f:
         f.write(f'{_host()} {os.getpid()} {time.time():.0f}\n')
+    os.replace(beside, path)
 
 
 def start(jobdir, beat=BEAT):
@@ -364,8 +371,15 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
         place = (os.stat(entry).st_mtime_ns, jobid)
         names = os.listdir(register)
     except OSError as e:
+        # A limit that cannot be checked admits nobody.  Until 14 December 2026 it admitted
+        # everybody:  on any fault of the shared work area every job ran, uncounted.
         logging.error(f'Could not use {register}: {e}')
-        return None                 # a limit that cannot be checked does not stop the service
+        try:
+            os.remove(entry)
+        except OSError:
+            pass
+        return ('The service could not check how many jobs are running just now.  '
+                'Submit this one again shortly.')
 
     everyone = mine = theirs = 0
 
@@ -387,7 +401,10 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
             with open(other) as f:
                 whose, _, whom = f.read().partition('\n')
                 whose, whom = whose.strip(), whom.strip()
+        except FileNotFoundError:
+            continue                # finished just now
         except OSError:
+            everyone += 1           # a place that is there and cannot be read is still a place
             continue
         everyone += 1
         mine += whose == client
@@ -421,6 +438,24 @@ def _admit(tapdir, jobid, client, total=0, per_client=0, exempt=(), shared=(), s
     _registered = entry
     atexit.register(finished)
     return None
+
+
+def first_run(jobdir):
+    """
+    True for the first request to run this job, and for no other.
+
+    A second PHASE=RUN started a second worker:  it wrote over the first
+    one's place in the register, so two queries ran under one counted
+    place, and a job that had finished ran again (found by a reviewer that
+    was not Claude, 14 December 2026).  The mark is made in one step, so of
+    two requests arriving together one is first.  If the mark cannot be
+    made the job is not run.
+    """
+    try:
+        os.close(os.open(os.path.join(jobdir, STARTED), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        return True
+    except OSError:
+        return False
 
 
 def finished():
