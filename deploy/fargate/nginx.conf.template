@@ -173,6 +173,12 @@ server {
         try_files $uri $uri/index.html =404;
     }
 
+    # No path here has a semicolon in it, and Tomcat takes ";..." off each part of a path before
+    # it reads it:  /firefly;/admin passed the block below and was Firefly's admin page to Tomcat
+    # (found by a reviewer that was not Claude and seen live, 14 December 2026;  Firefly's own
+    # password still stood behind it).  The path as sent is what is judged, written out or encoded.
+    if ($request_uri ~* "^[^?]*(;|%3b)") { return 404; }
+
     # Firefly's own administration pages are not for the public door.
     location ^~ /firefly/admin { return 404; }
 

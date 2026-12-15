@@ -133,6 +133,31 @@ ENDED = 'ended'             # what parse_access gives for a label whose propriet
 UNTIL = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
+def explicit_label(path, files_of, read):
+    """
+    (whether a table named with --table has a label, what it says) from the
+    folder of its files.  A label that cannot be read says None:  the table
+    is not served.  **So does a folder that cannot be listed.**  Until
+    14 December 2026 a failed listing was taken for "no label" and the
+    table was served to everyone for that run:  a private table public on
+    a passing fault of the store (found by a reviewer that was not Claude).
+    An empty listing is the only thing that means there is no label.
+    """
+    # (A pattern, not the name itself:  on S3 a glob of a plain name answers the name whether or
+    # not the file is there, which on 12 December 2026 stopped every table being served.)
+    pattern = path.rsplit('/', 1)[0] + '/[_]' + ACCESS_FILE[1:]
+    try:
+        there = files_of(pattern)
+    except Exception:
+        return True, None
+    if not there:
+        return False, None
+    try:
+        return True, parse_access(read(there[0]))
+    except Exception:
+        return True, None
+
+
 def parse_access(text, now=None):
     """
     The groups of a label, or ValueError:  {"groups": [...]} of plain names, at most 20.
@@ -653,17 +678,11 @@ def main():
             continue
         # (A pattern, not the name itself:  on S3 a glob of a plain name answers the name whether or
         # not the file is there, which on 12 December stopped every table being served.)
-        label = path.rsplit('/', 1)[0] + '/[_]' + ACCESS_FILE[1:]
-        try:
-            there = files_of(label)
-        except Exception:
-            there = []
-        for f in there[:1]:
-            try:
-                access[name] = parse_access(con.execute('SELECT content FROM read_text(?)', [f]).fetchone()[0])
-            except Exception as e:
-                print(f'{name}: its label {f} cannot be read ({e}), so it is not served', file=sys.stderr)
-                access[name] = None
+        found, groups = explicit_label(path, files_of, lambda f: con.execute('SELECT content FROM read_text(?)', [f]).fetchone()[0])
+        if found:
+            access[name] = groups
+            if groups is None:
+                print(f'{name}: its label cannot be looked for or read, so it is not served', file=sys.stderr)
 
     # A label whose proprietary period is over is no label:  the table is public from here on.  (And the
     # run's signature below changes with it, so the catalog is made again when the date comes.)

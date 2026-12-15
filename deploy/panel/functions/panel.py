@@ -207,6 +207,26 @@ class ServiceError(Exception):
     pass
 
 
+class _OnTheService(urllib.request.HTTPRedirectHandler):
+    """
+    A redirect is followed only within the service.  The panel's requests
+    carry its secret, and urllib sends a request's headers on to wherever
+    a redirect points:  a file's signed address in the bucket, for one
+    (found by a reviewer that was not Claude, 14 December 2026).  One that
+    leaves the service is not followed, and its status is the answer.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        here, there = urllib.parse.urlsplit(SERVICE_URL), urllib.parse.urlsplit(newurl)
+        if (there.scheme, there.netloc) != (here.scheme, here.netloc):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _ask(req, timeout):
+    return urllib.request.build_opener(_OnTheService).open(req, timeout=timeout)
+
+
 def service(path, data=None, timeout=30):
     """A request to the service's TAP through the panel's door; (status, text).  POST when data is given."""
     if not SECRET:
@@ -215,7 +235,7 @@ def service(path, data=None, timeout=30):
     req = urllib.request.Request(SERVICE_URL + '/TAP' + path, data=body,
                                  headers={'X-Panel-Secret': SECRET, 'User-Agent': 'aiab-panel'})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _ask(req, timeout) as r:
             return r.status, r.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode('utf-8', 'replace')
@@ -238,7 +258,7 @@ def tap(query, timeout=50, anonymous=False):
     req = urllib.request.Request(url, headers=headers)
     started = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _ask(req, timeout) as r:
             text = r.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         if e.code == 403:
@@ -263,7 +283,7 @@ def service_get(path, params, n=65536, timeout=40, anonymous=False):
         headers['X-Panel-Anonymous'] = '1'
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _ask(req, timeout) as r:
             return r.status, r.read(n)
     except urllib.error.HTTPError as e:
         return e.code, e.read(n)
@@ -2410,7 +2430,9 @@ def copy_folder(src, dst, src_bucket=None):
     """Copy the Parquet files directly under src to dst, and its access label; returns their names."""
     s3 = boto3.client('s3')
     names = []
-    for o in keys_under(src, src_bucket):
+    # The label goes first, whatever the files are called:  the service may make its catalog at any
+    # moment, and a private table's files without their label are a public table (14 December 2026).
+    for o in sorted(keys_under(src, src_bucket), key=lambda o: o['Key'][len(src):] != ACCESS_FILE):
         name = o['Key'][len(src):]
         if '/' in name or not (name.endswith('.parquet') or name == ACCESS_FILE):
             continue
@@ -2420,7 +2442,10 @@ def copy_folder(src, dst, src_bucket=None):
 
 
 def empty_folder(prefix, keep=()):
-    for o in keys_under(prefix):
+    # A folder's label is the last thing to go, for the same reason that it is the first to come
+    # (copy_folder):  "_access.json" sorts before most file names, and until 14 December 2026 a
+    # private table being removed or hidden was, for a moment, files with no label.
+    for o in sorted(keys_under(prefix), key=lambda o: o['Key'][len(prefix):] == ACCESS_FILE):
         if o['Key'][len(prefix):] not in keep:
             aws('s3').delete_object(Bucket=CATALOG_BUCKET, Key=o['Key'])
 
@@ -2484,6 +2509,11 @@ def do_move(move):
                 keep_checks(detail['kept'].split('/')[2], folder)
             label = read_label(folder)          # (before the new files go in:  a publish keeps who may see the table)
             until = (read_label_raw(folder) or {}).get('until') if label is not None else None      # and until when
+            if move.get('access') is not None:
+                # Who may see the table is said before any of its files is there to be seen.  Until
+                # 14 December 2026 the files went in first, and a catalog made in the seconds or
+                # minutes of the copy served a table asked for as private to everyone.
+                write_label(folder, move['access'], move.get('until'))
             names = copy_folder(f'staging/{folder}/', here)
             if not names:
                 raise RuntimeError('Staging held no files.')
