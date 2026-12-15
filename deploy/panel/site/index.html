@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archive in a Box control panel</title>
+<style>
+:root {
+  --bg: #f6f5f2; --card: #ffffff; --ink: #1c1b19; --quiet: #6b6963; --rule: #e4e2dc; --edge: #cfccc4;
+  --accent: #2f6fd0; --accent-soft: #e4edfb; --good: #1f9d55; --good-soft: #e2f4e8;
+  --warn: #c77700; --warn-soft: #fbf0db; --bad: #c0392b; --bad-soft: #fbe6e3; --idle: #8a8780;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171716; --card: #1f1f1d; --ink: #ecebe7; --quiet: #a09d95; --rule: #2e2d2a; --edge: #3c3b37;
+    --accent: #6ea3f2; --accent-soft: #1d2b42; --good: #4cc27e; --good-soft: #17301f;
+    --warn: #e2a13c; --warn-soft: #382a10; --bad: #ee7b6c; --bad-soft: #3a1b17; --idle: #7d7a73;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+       font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+header { background: var(--card); border-bottom: 1px solid var(--rule); padding: 14px 24px 0; }
+.top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 17px; margin: 0; font-weight: 600; flex: 1; min-width: 220px; }
+.pill { border-radius: 999px; padding: 3px 12px; font-size: 12.5px; font-weight: 600; border: 1px solid; white-space: nowrap; }
+.pill.running { color: var(--good); background: var(--good-soft); border-color: var(--good); }
+.pill.standby, .pill.unknown { color: var(--idle); background: transparent; border-color: var(--edge); }
+.pill.starting { color: var(--warn); background: var(--warn-soft); border-color: var(--warn); }
+.pill.down, .pill.failing { color: var(--bad); background: var(--bad-soft); border-color: var(--bad); }
+.stage { font-size: 12px; color: var(--quiet); }
+button, select, input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--edge);
+       border-radius: 6px; padding: 4px 10px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.go { border-color: var(--accent); background: var(--accent-soft); }
+button.sm { padding: 1px 9px; }
+label.d { margin-right: 10px; white-space: nowrap; }
+.form { display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center; }
+#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 9px 16px; border-radius: 8px; font-size: 13px; max-width: 80vw; display: none; z-index: 5; }
+nav { display: flex; gap: 22px; margin-top: 12px; overflow-x: auto; }
+nav a { padding: 6px 0 9px; color: var(--quiet); text-decoration: none; border-bottom: 2.5px solid transparent; cursor: pointer; white-space: nowrap; }
+nav a.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
+main { padding: 20px 24px 40px; max-width: 1180px; margin: 0 auto; }
+.grid { display: grid; gap: 16px; }
+.g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.g2 { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+.g11 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 820px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g2, .g11 { grid-template-columns: minmax(0, 1fr); } }
+.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+.card h2 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
+.label { font-size: 12.5px; color: var(--quiet); }
+.big { font-size: 24px; font-weight: 600; margin: 2px 0; display: flex; align-items: center; gap: 8px; }
+.dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; background: var(--idle); }
+.dot.ok { background: var(--good); } .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); }
+.note { font-size: 12.5px; color: var(--quiet); }
+.restarts { color: var(--warn); font-weight: 700; }
+.gap { margin-top: 16px; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 400; color: var(--quiet); font-size: 12.5px; padding: 4px 10px 6px 0; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.q { max-width: 520px; overflow-wrap: anywhere; color: var(--ink); }
+.warnText { color: var(--warn); } .badText { color: var(--bad); } .goodText { color: var(--good); }
+.notice { background: var(--warn-soft); border: 1px solid var(--warn); border-radius: 8px; padding: 9px 12px; margin-bottom: 16px; font-size: 13px; }
+.notice.err { background: var(--bad-soft); border-color: var(--bad); }
+.meter { height: 8px; border-radius: 4px; background: var(--rule); overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+.row { display: grid; grid-template-columns: 90px 1fr 70px; align-items: center; gap: 10px; margin: 9px 0; font-size: 13px; }
+.row span:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+svg { display: block; width: 100%; height: auto; }
+.bars rect { fill: var(--accent); opacity: .8; } .bars rect.f { fill: var(--bad); opacity: .9; }
+.axis { stroke: var(--edge); } .gridline { stroke: var(--rule); } .tick { fill: var(--quiet); font-size: 11px; }
+.line { fill: none; stroke: var(--accent); stroke-width: 1.6; } .line.b { stroke: var(--warn); }
+.strip { display: flex; gap: 2px; height: 22px; align-items: stretch; }
+.strip i { flex: 1; border-radius: 2px; background: var(--good); min-width: 2px; }
+.strip i.bad { background: var(--bad); } .strip i.skip { background: var(--edge); }
+.tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+.log { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5;
+       max-height: 62vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log .t { color: var(--quiet); } .log .c { color: var(--accent); }
+footer { color: var(--quiet); font-size: 12px; text-align: center; padding: 0 24px 28px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <h1>Archive in a Box&ensp;control panel</h1>
+    <span id="pill" class="pill unknown">checking</span>
+    <button id="power" hidden></button>
+    <span id="whoami" class="stage"></span><button id="signout" hidden>Sign out</button>
+    <button id="refresh" title="Read everything again">Refresh</button>
+  </div>
+  <nav id="nav"></nav>
+</header>
+<main id="main"></main>
+<footer id="foot"></footer>
+<div id="toast"></div>
+
+<script>
+'use strict';
+const TABS = ['Status', 'Activity', 'Load', 'Datasets', 'People', 'Cost', 'Components', 'Watch', 'Logs', 'Record'];
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const num = (v) => v == null ? '' : Number(v).toLocaleString('en-US');
+const imagesCard = (im) => {
+  if (!im || !im.kinds.some((k) => k.n)) return '';
+  let h = '<div class="card gap"><h2>Images</h2><div class="scroll"><table><tr><th>Asked for</th><th class="num">Requests</th><th class="num">Failed</th><th class="num">Sent</th><th class="num">Read to answer</th><th class="num">Median time</th></tr>' +
+    im.kinds.map((k) => `<tr><td>${esc(k.what)}</td><td class="num">${num(k.n)}</td><td class="num">${num(k.failed)}</td><td class="num">${k.what === 'Files' ? 'by the bucket' : bytes(k.bytes)}</td><td class="num">${k.read ? bytes(k.read) : ''}</td><td class="num">${k.medianMs == null ? '' : ms(k.medianMs)}</td></tr>`).join('') +
+    '</table></div><p class="note">Requests that are not queries.  A file is handed out by a redirect to the bucket, which sends it;  its size counts toward the client\'s volume.  "Read to answer" is what the service itself read, from the bucket or from the archive that holds the image, to make a cutout or a preview;  a preview already made is not read again.  A search for images is a query, counted above.</p>';
+  if (im.failed.length) h += '<h3>Latest that failed</h3><div class="scroll"><table><tr><th>When</th><th>Client</th><th>Asked</th><th>Answer</th></tr>' +
+    im.failed.map((r) => `<tr><td class="note" style="white-space:nowrap">${when(r.t)}</td><td class="mono">${esc(r.client)}</td><td class="mono q">${esc(r.path)} ${esc(r.q || '')}</td><td>${esc(r.err)}</td></tr>`).join('') + '</table></div>';
+  return h + '</div>';
+};
+const bytes = (b) => { if (b == null) return ''; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (b >= 1000 && i < 4) { b /= 1000; i++; } return (b >= 100 || i === 0 ? b.toFixed(0) : b.toFixed(1)) + ' ' + u[i]; };
+const money = (v) => v == null ? '' : '$' + Number(v).toFixed(2);
+const ms = (v) => v == null ? '' : v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + ' s' : v + ' ms';
+const clock = (t) => t ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '';
+const day = (t) => t ? new Date(t * 1000).toLocaleDateString([], {month: 'short', day: 'numeric'}) : '';
+const when = (t) => t ? day(t) + ' ' + clock(t) : '';
+const ago = (t) => { if (!t) return ''; const s = Math.max(0, Date.now() / 1000 - t); return s < 90 ? Math.round(s) + ' s ago' : s < 5400 ? Math.round(s / 60) + ' min ago' : s < 129600 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago'; };
+
+let tab = (location.hash || '#Status').slice(1);
+if (!TABS.includes(tab)) tab = 'Status';
+const store = {};
+
+// ---- sign-in --------------------------------------------------------------
+// The page holds an access token from Cognito for this tab only, and sends it with each request.
+let CONFIG = null;
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const token = () => sessionStorage.getItem('panelToken') || '';
+async function goSignIn() {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  sessionStorage.setItem('pkce', verifier); sessionStorage.setItem('oauthState', state); sessionStorage.setItem('afterSignIn', location.hash);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  location.assign(`https://${CONFIG.host}/oauth2/authorize?` + new URLSearchParams({response_type: 'code', client_id: CONFIG.client, redirect_uri: CONFIG.returnTo,
+    scope: 'openid email aws.cognito.signin.user.admin', state, code_challenge: challenge, code_challenge_method: 'S256'}));
+  return new Promise(() => {});          // the page is leaving
+}
+async function signIn() {
+  CONFIG = await (await fetch('/api/config', {cache: 'no-store'})).json();
+  if (!CONFIG.signIn) return;
+  const q = new URLSearchParams(location.search);
+  if (q.get('code')) {
+    const ok = q.get('state') && q.get('state') === sessionStorage.getItem('oauthState');
+    const r = ok && await fetch(`https://${CONFIG.host}/oauth2/token`, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({grant_type: 'authorization_code', client_id: CONFIG.client, code: q.get('code'), redirect_uri: CONFIG.returnTo, code_verifier: sessionStorage.getItem('pkce') || ''})});
+    const t = r && r.ok ? await r.json() : null;
+    sessionStorage.removeItem('pkce'); sessionStorage.removeItem('oauthState');
+    if (t && t.access_token) sessionStorage.setItem('panelToken', t.access_token);
+    history.replaceState(null, '', location.pathname + (sessionStorage.getItem('afterSignIn') || ''));
+    if (!t) { $('#main').innerHTML = '<div class="notice err">Sign-in did not complete.  <a href="/">Try again</a></div>'; return new Promise(() => {}); }
+  } else if (q.get('error')) {
+    $('#main').innerHTML = `<div class="notice err">Sign-in was refused:  ${esc(q.get('error_description') || q.get('error'))}.  <a href="/">Try again</a></div>`;
+    return new Promise(() => {});
+  }
+  if (!token()) return goSignIn();
+  const out = $('#signout'); out.hidden = false;
+  out.onclick = () => { sessionStorage.removeItem('panelToken'); location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: CONFIG.returnTo})); };
+}
+const withToken = (headers) => (token() ? Object.assign({'X-Panel-Token': token()}, headers || {}) : (headers || {}));
+async function answer(r) {
+  if (r.status === 401 && CONFIG && CONFIG.signIn) { sessionStorage.removeItem('panelToken'); await goSignIn(); }
+  const body = await r.json().catch(() => ({error: 'The panel could not read the answer (' + r.status + ').'}));
+  if (!r.ok) throw new Error(body.error || ('HTTP ' + r.status));
+  if (body.user) $('#whoami').textContent = body.user;
+  return body;
+}
+
+async function api(name, params) {
+  const qs = params ? '?' + new URLSearchParams(params) : '';
+  return answer(await fetch('/api/' + name + qs, {cache: 'no-store', headers: withToken()}));
+}
+async function get(name, params, fresh) {
+  const key = name + JSON.stringify(params || {});
+  if (!fresh && store[key] && Date.now() - store[key].at < 60000) return store[key].v;
+  const v = await api(name, params);
+  store[key] = {v, at: Date.now()};
+  return v;
+}
+
+async function post(body) {
+  const text = JSON.stringify(body);
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))).map((b) => b.toString(16).padStart(2, '0')).join('');
+  // CloudFront signs what it passes to the functions, and for a request with a body it needs the body's hash from us.
+  return answer(await fetch('/api/control', {method: 'POST', cache: 'no-store', body: text,
+    headers: withToken({'Content-Type': 'application/json', 'X-Panel': '1', 'x-amz-content-sha256': hash})}));
+}
+let toastTimer;
+function toast(text) { const t = $('#toast'); t.textContent = text; t.style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = 'none'; }, 6000); }
+async function act(body, done) {
+  try { const out = await post(body); for (const k in store) delete store[k]; toast(done(out)); show(true); }
+  catch (e) { toast('Not done:  ' + e.message); }
+}
+async function setTasks(count, current) {
+  if (count === current) return;
+  if (count === 0) {
+    let jobs = [];
+    try { jobs = (await api('jobs')).jobs; } catch (e) { /* no list; ask anyway */ }
+    const lost = jobs.length ? `\n\n${jobs.length} async job${jobs.length === 1 ? ' is' : 's are'} running and will be lost.` : '';
+    if (!confirm('Put the service in standby?\n\nUsers will see a page saying the archive is paused until it is started again.' + lost)) return;
+  } else if (count > current && !confirm(`Run ${count} task${count === 1 ? '' : 's'}?  Each task costs about $2.80 a day.`)) return;
+  act({action: 'tasks', count}, (o) => count === 0 ? 'Standby:  the task is stopping.' : current === 0 ? 'Starting.  The service answers again in a few minutes.' : `Now asking for ${count} task${count === 1 ? '' : 's'}.`);
+}
+
+function nav() {
+  $('#nav').innerHTML = TABS.map((t) => `<a class="${t === tab ? 'on' : ''}" data-t="${t}">${t}</a>`).join('');
+}
+$('#nav').addEventListener('click', (e) => { const t = e.target.dataset.t; if (t) { tab = t; location.hash = t; nav(); show(); } });
+$('#refresh').addEventListener('click', () => { for (const k in store) delete store[k]; show(true); });
+
+function pill(s) {
+  const words = {running: 'Running', standby: 'Standby', starting: 'Starting', down: 'Down', failing: 'Failing checks'};
+  const p = $('#pill');
+  p.className = 'pill ' + (words[s.state] ? s.state : 'unknown');
+  p.textContent = (words[s.state] || 'Unknown') + (s.state === 'standby' ? '' : ', ' + s.running + (s.running === 1 ? ' task' : ' tasks'));
+  const b = $('#power');
+  b.hidden = false;
+  b.textContent = s.desired === 0 ? 'Start the service' : 'Standby';
+  b.className = s.desired === 0 ? 'go' : '';
+  b.onclick = () => setTasks(s.desired === 0 ? Math.max(1, (s.schedule || {}).count || 1) : 0, s.desired);
+  // While it starts, keep asking whether a task answers yet, so users get the service back promptly.
+  clearTimeout(pill.timer);
+  if (s.state === 'starting') pill.timer = setTimeout(async () => { try { await post({action: 'settle'}); } catch (e) { /* next time */ } for (const k in store) delete store[k]; show(true); }, 15000);
+}
+
+// ---- small charts ---------------------------------------------------------
+function bars(perHour) {
+  const W = 720, H = 150, n = perHour.length, top = Math.max(1, ...perHour.map((p) => p[1] + p[2]));
+  const bw = (W - 40) / n;
+  let s = `<svg viewBox="0 0 ${W} ${H + 22}" class="bars"><line class="axis" x1="34" x2="${W}" y1="${H}" y2="${H}"/>`;
+  s += `<text class="tick" x="28" y="12" text-anchor="end">${top}</text><text class="tick" x="28" y="${H}" text-anchor="end">0</text>`;
+  perHour.forEach((p, i) => {
+    const x = 36 + i * bw, ok = p[1] / top * (H - 8), bad = p[2] / top * (H - 8);
+    s += `<rect x="${x.toFixed(1)}" y="${(H - ok - bad).toFixed(1)}" width="${Math.max(1, bw - 3).toFixed(1)}" height="${ok.toFixed(1)}" rx="2"><title>${when(p[0])}: ${p[1]} answered, ${p[2]} failed</title></rect>`;
+    if (bad) s += `<rect class="f" x="${x.toFixed(1)}" y="${(H - bad).toFixed(1)}" width="${Math.max(1, bw - 3).toFixed(1)}" height="${bad.toFixed(1)}" rx="2"/>`;
+    if (i % Math.ceil(n / 8) === 0) s += `<text class="tick" x="${x.toFixed(1)}" y="${H + 16}">${n > 48 ? day(p[0]) : clock(p[0])}</text>`;
+  });
+  return s + '</svg>';
+}
+function lines(a, b, unit, fixedTop) {
+  const W = 720, H = 130, all = (a || []).concat(b || []);
+  if (!all.length) return '<p class="note">No measurements in this period.</p>';
+  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0])) || t0 + 1;
+  const top = Math.min(fixedTop || Infinity, Math.max(fixedTop ? 10 : 0, Math.max(...all.map((p) => p[1])) * 1.15)) || 1;
+  const X = (t) => 40 + (t - t0) / Math.max(1, t1 - t0) * (W - 44), Y = (v) => H - Math.min(v, top) / top * (H - 8);
+  const path = (s) => s.map((p, i) => (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1)).join('');
+  let s = `<svg viewBox="0 0 ${W} ${H + 22}"><line class="axis" x1="38" x2="${W}" y1="${H}" y2="${H}"/><line class="gridline" x1="38" x2="${W}" y1="${Y(top / 2)}" y2="${Y(top / 2)}"/>`;
+  s += `<text class="tick" x="34" y="12" text-anchor="end">${+top.toPrecision(2)}${unit}</text><text class="tick" x="34" y="${H}" text-anchor="end">0</text>`;
+  for (let i = 0; i <= 6; i++) { const t = t0 + (t1 - t0) * i / 6; s += `<text class="tick" x="${X(t).toFixed(1)}" y="${H + 16}" text-anchor="${i === 6 ? 'end' : 'start'}">${t1 - t0 > 172800 ? day(t) : clock(t)}</text>`; }
+  if (b && b.length) s += `<path class="line b" d="${path(b)}"/>`;
+  if (a && a.length) s += `<path class="line" d="${path(a)}"/>`;
+  return s + '</svg>';
+}
+const last = (s) => s && s.length ? s[s.length - 1][1] : null;
+const total = (s) => (s || []).reduce((n, p) => n + p[1], 0);
+const meter = (name, frac, text) => `<div class="row"><span class="label">${name}</span><div class="meter"><i style="width:${Math.max(0, Math.min(100, (frac || 0) * 100)).toFixed(0)}%"></i></div><span>${text}</span></div>`;
+const tile = (label, big, note) => `<div class="card"><div class="label">${label}</div><div class="big">${big}</div><div class="note">${note || '&nbsp;'}</div></div>`;
+
+function canaryTile(c) {
+  if (!c.door) return tile('Service checks', '<span class="dot"></span>Not set up', 'the service does not admit the panel yet');
+  const l = c.last;
+  if (!l) return tile('Service checks', '<span class="dot"></span>No run yet', 'the canary runs every few minutes');
+  if (l.skipped) return tile('Service checks', '<span class="dot"></span>Paused', l.skipped === 'standby' ? 'no checks while in standby' : l.skipped === 'starting' ? 'no checks while the service starts' : 'the service does not admit the panel yet');
+  return tile('Service checks', `<span class="dot ${l.ok ? 'ok' : 'bad'}"></span>${l.ok ? 'Passing' : 'Failing'}`,
+              `canary ${ago(l.at)}, ${ms(l.ms)}`);
+}
+
+// ---- views ----------------------------------------------------------------
+const VIEW = {
+  async Status(fresh) {
+    const [s, load, cost, act, ds] = await Promise.all([
+      get('status', null, fresh), get('load', {hours: 24}, fresh).catch((e) => ({error: e.message})),
+      get('cost', null, fresh).catch((e) => ({error: e.message})),
+      get('activity', {hours: 24}, fresh).catch((e) => ({error: e.message})),
+      get('datasets', null, fresh).catch((e) => ({error: e.message}))]);
+    pill(s);
+    const today = cost.days ? cost.days[cost.days.length - 1] : null;
+    const daily = (cost.budgets || []).find((b) => b.unit === 'DAILY');
+    const hourAgo = Date.now() / 1000 - 3600;
+    const lastHour = load.series ? (load.series.requests || []).filter((p) => p[0] >= hourAgo).reduce((n, p) => n + p[1], 0) : null;
+    let h = '<div class="grid g4">';
+    h += canaryTile(s.canary);
+    h += tile('Tasks', s.running + (s.desired !== s.running ? ` <span class="note">of ${s.desired} wanted</span>` : '') +
+              `<span style="flex:1"></span><button class="sm" id="tminus" ${s.desired <= 0 ? 'disabled' : ''} title="One task fewer">&minus;</button><button class="sm" id="tplus" ${s.desired >= s.taskCap ? 'disabled' : ''} title="One task more">+</button>`,
+              'most allowed:  ' + s.taskCap);
+    setTimeout(() => { const m = $('#tminus'), p = $('#tplus'); if (m) m.onclick = () => setTasks(s.desired - 1, s.desired); if (p) p.onclick = () => setTasks(s.desired + 1, s.desired); });
+    h += tile('Requests, last hour', lastHour == null ? '?' : num(lastHour),
+              act.recorded ? `${num(act.totals.queries)} queries in 24 h, ${num(act.totals.failed)} failed` : 'queries are not recorded yet');
+    h += tile('Cost today', today ? money(today.total) : '?', (daily ? 'alarm at ' + money(daily.limit) + ';  ' : '') + 'whole account');
+    h += '</div>';
+
+    h += '<div class="grid g2 gap"><div class="card"><h2>' + (act.recorded ? 'Queries per hour, last 24 hours' : 'Requests, last 24 hours') + '</h2>';
+    if (act.recorded) h += bars(act.perHour);
+    else if (load.series) h += lines(load.series.requests, null, '') + '<p class="note">Requests reaching the load balancer, in 5-minute counts.  Query counts appear once the service records its queries.</p>';
+    else h += `<p class="note">${esc(load.error)}</p>`;
+    h += '</div><div class="card"><h2>Load</h2>';
+    if (load.series) {
+      const cpu = last(load.series.cpu), mem = last(load.series.memory);
+      h += meter('CPU', cpu / 100, cpu == null ? 'none' : cpu.toFixed(0) + '%') + meter('Memory', mem / 100, mem == null ? 'none' : mem.toFixed(0) + '%');
+      const p95 = last(load.series.responseP95);
+      h += `<p class="note">Response time, 95th percentile:  ${p95 == null ? 'no requests' : ms(Math.round(p95 * 1000))}</p>`;
+      h += `<p class="note">Work area:  ${load.workArea ? bytes(load.workArea.bytes) : 'unknown'}</p>`;
+    } else h += `<p class="note">${esc(load.error)}</p>`;
+    h += '</div></div>';
+
+    h += '<div class="card gap"><h2>Datasets</h2>' + (ds.tables ? datasetTable(ds, true) : `<p class="note">${esc(ds.error)}</p>`) + '</div>';
+
+    if (s.canary.history && s.canary.history.length) {
+      h += `<div class="card gap"><h2>Service checks, last ${s.canary.history.length} runs</h2><div class="strip">` +
+        s.canary.history.map((c) => `<i class="${c.ok === null ? 'skip' : c.ok ? '' : 'bad'}" title="${when(c.at)}: ${c.ok === null ? 'skipped' : c.ok ? 'passed, ' + ms(c.ms) : 'failed'}"></i>`).join('') +
+        `</div>${(s.canaryTables || []).filter((t) => !t.on).map((t) => `<p class="note warnText">No check on <span class="mono">${esc(t.table)}</span>:  ${esc(t.why || 'switched off')}.</p>`).join('')}<p class="note">${s.canary.day.runs} runs in the last 24 hours, ${s.canary.day.failed} failed${s.canary.day.skipped ? ', ' + s.canary.day.skipped + ' skipped' : ''}.</p>` + canaryDetail(s.canary.last) + '</div>';
+    }
+    h += bannerCard(s);
+    h += scheduleCard(s);
+    h += '<div class="card gap"><h2>Service events</h2><table>' + s.events.map((e) => `<tr><td class="note" style="white-space:nowrap">${when(e.at)}</td><td>${esc(e.message)}</td></tr>`).join('') + '</table></div>';
+    return h;
+  },
+
+  async Activity(fresh) {
+    const hours = +(sessionStorage.getItem('hours') || 24);
+    const a = await get('activity', {hours}, fresh);
+    let h = hoursPicker(hours);
+    if (!a.recorded) h += '<div class="notice">No query records found in this period.  The service writes one line per request (starting with <code>TAPQ</code>) only from the version that includes this panel\'s changes;  until that version is deployed, see Load for request counts.</div>';
+    const t = a.totals;
+    h += '<div class="grid g4">' + tile('Queries', num(t.queries), num(t.async) + ' of them async jobs') + tile('Failed', num(t.failed), t.queries ? (100 * t.failed / t.queries).toFixed(1) + '% of queries' : '') +
+         tile('Median time', t.medianMs == null ? 'none' : ms(t.medianMs), t.p95Ms == null ? '' : '95th percentile ' + ms(t.p95Ms)) + tile('Requests of every kind', num(t.requests), 'including status and metadata requests') + '</div>';
+    const j = await get('jobs', null, fresh).catch((e) => ({jobs: [], problem: e.message}));
+    h += '<div class="card gap"><h2>Async jobs running now</h2>' + (j.jobs.length ? '<div class="scroll"><table><tr><th>Job</th><th>Client</th><th>Started</th><th>Query</th><th></th></tr>' +
+      j.jobs.map((x) => `<tr><td class="mono">${esc(x.id)}</td><td class="mono">${esc(x.client)}</td><td class="note" style="white-space:nowrap">${when(x.started)}</td><td class="mono q">${esc(x.q)}</td><td><button class="sm" data-abort="${esc(x.id)}">Stop</button></td></tr>`).join('') + '</table></div>'
+      : `<p class="note">${j.problem ? esc(j.problem) : 'None.'}</p>`) + '<p class="note">A sync query cannot be stopped from here;  the service ends it after its time limit.</p></div>';
+    setTimeout(() => document.querySelectorAll('[data-abort]').forEach((b) => { b.onclick = () => { if (confirm('Stop job ' + b.dataset.abort + '?  Its client will see it as aborted.')) act({action: 'abort', id: b.dataset.abort}, (o) => 'Job ' + o.job + ' is now ' + o.phase + '.'); }; }));
+    h += `<div class="card gap"><h2>Queries per hour</h2>${bars(a.perHour)}<p class="note">Blue answered, red failed.</p></div>`;
+    h += '<div class="card gap"><h2>Clients</h2><div class="scroll"><table><tr><th>Client</th><th class="num">Requests</th><th class="num">Queries</th><th class="num">Failed</th><th class="num">Rows returned</th><th class="num">Query time</th></tr>' +
+      a.clients.map((c) => `<tr><td class="mono">${esc(c.client)}</td><td class="num">${num(c.requests)}</td><td class="num">${num(c.queries)}</td><td class="num">${num(c.failed)}</td><td class="num">${num(c.rows)}</td><td class="num">${ms(c.ms)}</td></tr>`).join('') +
+      '</table></div><p class="note">"panel" is this panel\'s canary.  127.0.0.1 is Firefly, on behalf of all of its users.</p></div>';
+    h += imagesCard(a.images);
+    h += queryCard('Failed queries', a.failed, true) + queryCard('Slowest queries', a.slow) + queryCard('Most recent queries', a.recent);
+    return h;
+  },
+
+  async Load(fresh) {
+    const hours = +(sessionStorage.getItem('hours') || 24);
+    const l = await get('load', {hours}, fresh), s = l.series;
+    let h = hoursPicker(hours);
+    h += '<div class="grid g4">' + tile('Requests', num(total(s.requests)), 'reaching the load balancer') + tile('Server errors', num(total(s.errors5xx) + total(s.gateway5xx)), '5xx answers') +
+         tile('Refused or bad', num(total(s.refused429)), '4xx answers, limits included') + tile('Work area', l.workArea ? bytes(l.workArea.bytes) : '?', 'async results and uploads') + '</div>';
+    h += `<div class="grid g11 gap"><div class="card"><h2>CPU, percent of the task</h2>${lines(s.cpu, s.cpuMax, '%', 100)}<p class="note">Blue average, amber peak.</p></div>` +
+         `<div class="card"><h2>Memory, percent of the task</h2>${lines(s.memory, s.memoryMax, '%', 100)}<p class="note">Blue average, amber peak.</p></div></div>`;
+    h += `<div class="grid g11 gap"><div class="card"><h2>Requests per ${l.period / 60} minutes</h2>${lines(s.requests, null, '')}</div>` +
+         `<div class="card"><h2>Response time, seconds</h2>${lines(s.responseP50, s.responseP95, ' s')}<p class="note">Blue median, amber 95th percentile.</p></div></div>`;
+    const L = l.limits || {}, F = l.firewall;
+    const busyLimits = [l.limitsStatus, F && F.status].some((x) => x && !/_COMPLETE$/.test(x));
+    if (F && F.error) h += `<div class="notice err gap">The firewall's numbers could not be read:  ${esc(F.error)}</div>`;
+    if (F && F.series) {
+      const fs = F.series, blocking = F.mode === 'block';
+      h += `<div class="card gap"><h2>Firewall:  the rate limit in front of the service</h2><div class="grid g4">` +
+        tile('Let through', num(total(fs.allowed)), 'requests passed to the door') +
+        tile(blocking ? 'Refused' : 'Would be refused', num(total(blocking ? fs.refused : fs.overAddress)), blocking ? 'answered 429, over the limit for one address' : 'over the limit for one address;  counting only') +
+        tile('Limit, one address', num(F.limit), 'requests in five minutes') +
+        tile('Over the overall mark', num(total(fs.overAll)), `requests after all addresses passed ${num(F.overallLimit)} in five minutes;  ${F.overallMode === 'block' ? 'refused' : 'counted, not refused'}`) + '</div>' +
+        `<div class="gap">${lines(fs.allowed, blocking ? fs.refused : fs.overAddress, '')}</div><p class="note">Requests per ${l.period / 60} minutes.  Blue let through, amber ${blocking ? 'refused' : 'over the limit (counted only)'}.  The firewall acts before the address check and before the paused page, so it counts requests the door then refuses.  Its numbers reach here a few minutes late.</p>` + ruleSets(F) + refusedAddresses(F) + blockedAddresses(F, busyLimits) + '</div>';
+    }
+    h += sentCard(l.sent);
+    if (busyLimits) {
+      h += '<div class="notice gap">The limits are being changed.  A change to the service restarts it on the new settings, which takes about five minutes;  a change to the firewall takes about a minute.  This page refreshes by itself.</div>';
+      clearTimeout(VIEW.Load.timer);
+      VIEW.Load.timer = setTimeout(() => { if (tab === 'Load' && !document.querySelector('#limsave')) { for (const k in store) delete store[k]; show(true); } }, 15000);
+    }
+    for (const [what, u] of [['the service', l.limitsUndone], ['the firewall', F && F.undone]])
+      if (u && Date.now() / 1000 - u.at < 86400) h += `<div class="notice err gap">The last change to the limits of ${what} (${when(u.at)}) was not made.  CloudFormation undid it, and the limits are as they were.${u.why ? '  It said:  ' + esc(u.why) : ''}</div>`;
+    const rows = [['ClientLimit', 'Requests in progress, one client, per task', L.ClientLimit, '', 'service'], ['AsyncClientLimit', 'Async jobs running, one client', L.AsyncClientLimit, '', 'service'],
+       ['AsyncLimit', 'Async jobs running, in all', L.AsyncLimit, '', 'service'],
+       ...(L.TotalLimit != null ? [['TotalLimit', 'Requests in progress, all clients together, per task', L.TotalLimit, '', 'service']] : []),
+       ...(L.FireflyLimit != null ? [['FireflyLimit', 'Requests in progress, all of Firefly\'s users together, per task', L.FireflyLimit, '', 'service'], ['FireflyAsyncLimit', 'Async jobs running, all of Firefly\'s users together', L.FireflyAsyncLimit, '', 'service']] : []),
+       ...(L.FireflyUserLimit != null ? [['FireflyUserLimit', 'Requests in progress, one of Firefly\'s users, per task', L.FireflyUserLimit, '', 'service'], ['FireflyUserAsyncLimit', 'Async jobs running, one of Firefly\'s users', L.FireflyUserAsyncLimit, '', 'service']] : []),
+       ['QueryMemory', 'Memory, one query', L.QueryMemory, '', 'service'],
+       ['QueryTimeout', 'Time, one query', L.QueryTimeout, ' s', 'service'], ['MaxRecLimit', 'Rows, one result', L.MaxRecLimit, '', 'service'],
+       ...(L.DownloadLimit != null ? [['DownloadLimit', 'Volume sent to one client in a day', L.DownloadLimit, '', 'service'], ['FireflyDownloadLimit', 'Volume sent to all of Firefly\'s users together in a day', L.FireflyDownloadLimit, '', 'service']] : []),
+       ...(L.TotalDownloadLimit != null ? [['TotalDownloadLimit', 'Volume sent to all clients together in a day', L.TotalDownloadLimit, '', 'service'], ['ResultSize', 'Size, one result', L.ResultSize, '', 'service']] : []),
+       ...(L.ProcessMemory != null ? [['ProcessMemory', 'Memory, one request\'s process', L.ProcessMemory, '', 'service'], ['WorkAreaAlarmGB', 'Work area size that raises an alarm', L.WorkAreaAlarmGB, ' GB', 'alarm']] : []),
+       ...(L.CutoutSize != null ? [['CutoutSize', 'Read of an image, one cutout', L.CutoutSize, '', 'service'], ['PreviewSize', 'Read of an image, one preview', L.PreviewSize, '', 'service']] : []),
+       ...(F && F.limit ? [['RateLimit', 'Requests in five minutes, one address (firewall)', F.limit, '', 'firewall'], ['Mode', 'Over that, the firewall', F.mode, '', 'firewall'],
+                           ...(F.managed ? [['ManagedRules', 'On a match with one of AWS\'s rule sets, the firewall', F.managed, '', 'firewall']] : []),
+                           ['OverallLimit', 'Requests in five minutes, all addresses (firewall)', F.overallLimit, '', 'firewall'],
+                           ...(F.overallMode ? [['OverallMode', 'Over that, the firewall', F.overallMode, '', 'firewall']] : [])] : [])];
+    limitRows = rows;
+    const shown = (r) => r[0] === 'Mode' || r[0] === 'OverallMode' ? (r[2] === 'block' ? (r[0] === 'Mode' ? 'refuses (429)' : 'refuses (503)') : 'only counts') : r[0] === 'ManagedRules' ? (r[2] === 'block' ? 'refuses (403)' : 'only counts') : /DownloadLimit$|^ResultSize$|^CutoutSize$|^PreviewSize$/.test(r[0]) ? (String(r[2]) === '0' ? 'no cap' : esc(String(r[2] ?? '?').replace(/([0-9.]+)([A-Z]+)/, '$1 $2'))) : (/Limit$/.test(r[0]) && r[0] !== 'QueryMemory' ? num(r[2]) : esc(r[2] ?? '?')) + r[3];
+    h += '<div class="card gap" id="limits"><h2>Limits in force</h2><table>' +
+      rows.map((r) => `<tr><td>${r[1]}${r[4] === 'service' ? ' <span class="restarts" title="A change restarts the service">*</span>' : ''}</td><td class="num" data-limit="${r[0]}">${shown(r)}</td></tr>`).join('') + '</table>' +
+      '<p class="note"><span class="restarts">*</span> A change restarts the service on the new setting:  about five minutes, with the old task answering until the new one is ready;  an async job running then is lost.  A change to a limit with no mark takes effect within about a minute and restarts nothing.</p>' +
+      `<div class="tools gap"><button id="limedit" ${busyLimits ? 'disabled' : ''}>Change the limits</button><span class="note">Settings of the service's stack, and of the firewall's.  A change here asks CloudFormation to make it, so the stacks stay as the record of what is in force.</span></div></div>`;
+    setTimeout(() => { const b = $('#limedit'); if (b) b.onclick = limitEditor; });
+    return h;
+  },
+
+  async Datasets(fresh) {
+    const d = await get('datasets', null, fresh);
+    const busy = (d.ingests || []).some((i) => i.status === 'RUNNING' || i.status === 'STARTING') || (d.moves || []).some((m) => m.status === 'RUNNING');
+    clearTimeout(VIEW.Datasets.timer);
+    if (busy) VIEW.Datasets.timer = setTimeout(() => { if (tab === 'Datasets' && !document.querySelector('#meta, #upbusy')) { delete store['datasets{}']; show(true); } }, 10000);
+
+    let h = d.problem ? `<div class="notice">Table details could not be read from the service:  ${esc(d.problem)}  Sizes below come from the bucket.</div>` : '';
+    const moving = (d.moves || []).filter((m) => m.status === 'RUNNING');
+    if (moving.length) h += `<div class="notice">In progress:  ${moving.map((m) => esc(m.action + ' ' + m.folder)).join(', ')}.  This page refreshes by itself.</div>`;
+    const failed = (d.moves || []).filter((m) => m.status === 'FAILED' && Date.now() / 1000 - m.started < 3600);
+    const lost = (d.moves || []).filter((m) => m.status === 'UNKNOWN');
+    if (lost.length) h += `<div class="notice">The record of how ${lost.map((m) => esc(m.action + ' ' + m.folder) + ' (' + when(m.started) + ')').join(', ')} ended was lost.  Open the table's Checks to see what is served.</div>`;
+    if (failed.length) h += `<div class="notice err">${failed.map((m) => esc(m.action + ' ' + m.folder + ' failed:  ' + m.error)).join('<br>')}</div>`;
+
+    const live = (d.ingests || []).filter((i) => i.status === 'RUNNING' || i.status === 'STARTING');
+    const converting = live.filter((i) => i.what !== 'check'), testing = live.filter((i) => i.what === 'check').map((i) => i.folder);
+    if (testing.length) h += `<div class="notice">Running the full test of ${testing.map((x) => '<b>' + esc(x) + '</b>').join(', ')}.  It reads every row:  about a minute for a small table, several for a large one.  Nothing served changes.  The page refreshes by itself.</div>`;
+    if (converting.length) h += `<div class="notice">Converting ${converting.map((i) => '<b>' + esc(i.folder) + '</b>' + (i.what === 'describe' ? ' (rewritten from the served files)' : '')).join(', ')}.  This takes about a minute for a small table and longer for a large one.  When it finishes, the result appears here, at the top of this page, with a <b>Publish</b> button.  The page refreshes by itself.</div>`;
+    h += (d.staged || []).map(stagedCard).join('');
+
+    h += '<div class="card"><h2>Served</h2><div class="scroll"><table><tr><th>Table</th><th class="num">Rows</th><th class="num">Size</th><th class="num">Files</th><th class="num">Columns</th><th>Metadata</th><th>Checks</th><th class="num">Queries, 24 h</th><th>Changed</th><th></th></tr>' +
+      d.tables.map((t) => {
+        const meta = t.columns == null ? '<span class="note">not served yet</span>' : `<span class="note">${t.noDescription ? t.noDescription + ' lack a description' : 'all described'};  ${t.noUnit} have no unit</span>`;
+        const vs = (d.versions || {})[t.folder] || [];
+        return `<tr><td>${t.description ? `<a href="#" class="mono" data-desc="${esc(t.table)}" title="Show or hide the description">${esc(t.table)}</a>` : `<span class="mono">${esc(t.table)}</span>`}${t.folder && t.folder !== t.table ? `<div class="note">folder ${esc(t.folder)}</div>` : ''}${t.description ? `<div class="note" style="max-width:34em" data-descof="${esc(t.table)}" ${openDesc.has(t.table) ? '' : 'hidden'}>${esc(t.description)}</div>` : ''}${(d.access || {})[t.folder] ? `<div class="warnText">Private${(d.accessUntil || {})[t.folder] ? ' until ' + esc(d.accessUntil[t.folder]) : ''}:  ${d.access[t.folder].length ? 'groups ' + esc(d.access[t.folder].join(', ')) : 'open to no group'}</div>` : (d.accessEnded || {})[t.folder] ? `<div class="note">Public since ${esc(d.accessEnded[t.folder])}, when its private period ended</div>` : ''}${t.notServedWhy ? `<div class="badText">Not served:  ${esc(t.notServedWhy)}</div>` : t.served === false ? '<div class="warnText">In the bucket, not served yet</div>' : ''}${(t.warnings || []).map((w) => `<div class="warnText">${esc(w)}</div>`).join('')}</td>` +
+          `<td class="num">${num(t.rows)}</td><td class="num">${bytes(t.bytes)}</td><td class="num">${num(t.files)}</td><td class="num">${num(t.columns)}</td><td>${meta}</td><td style="white-space:nowrap">${t.checks ? `<a href="#" data-checks="${esc(t.folder)}">${checkSummary(t.checks, testing.includes(t.folder))}</a>` : ''}</td><td class="num">${num(t.queries24h)}</td><td class="note" style="white-space:nowrap">${when(t.modified)}</td>` +
+          `<td style="white-space:nowrap">${t.folder ? `<button class="sm" data-meta="${esc(t.table)}" data-folder="${esc(t.folder)}" ${t.columns == null ? 'disabled' : ''}>Edit</button> <button class="sm" data-access="${esc(t.folder)}" data-now="${esc(((d.access || {})[t.folder] || []).join(' '))}" data-until="${esc((d.accessUntil || {})[t.folder] || '')}" ${d.access ? '' : 'disabled'}>Access</button> <button class="sm" data-hide="${esc(t.folder)}">Hide</button> <button class="sm" data-remove="${esc(t.folder)}">Remove</button>` : ''}` +
+          (vs.length ? `<div class="note" style="margin-top:4px">${vs.length} earlier version${vs.length === 1 ? '' : 's'}:  ${vs.slice(0, 4).map((v) => `<a href="#" data-restore="${esc(t.folder)}" data-version="${esc(v.version)}">${esc(stampText(v.version))}</a>`).join(', ')}</div>` : '') + '</td></tr>' +
+          (t.checks ? `<tr data-checkrow="${esc(t.folder)}" ${openChecks.has(t.folder) ? '' : 'hidden'}><td colspan="10">${checkPanel(t, testing.includes(t.folder))}</td></tr>` : '');
+      }).join('') + `</table></div><p class="note">Click a table's name for its description.  Click its checks to see each one, when it was last made and what it found, and to run them again.  ${bytes(d.totalBytes)} in <code>s3://${esc(d.bucket)}/${esc(d.prefix)}/</code>.  The service takes up to five minutes to show a change.  "Remove" keeps the files as an earlier version;  nothing here deletes a served table for good.  "Access" makes a table private to groups, until a date if one is given, or public;  a publish keeps a table's access as it was.</p></div>`;
+
+    h += '<div id="metaslot"></div>';
+
+    const gone = Object.entries(d.versions || {}).filter(([f]) => !d.tables.some((t) => t.folder === f) && !(d.hidden || []).some((x) => x.folder === f));
+    if ((d.hidden || []).length || gone.length) {
+      h += '<div class="card gap"><h2>Not served</h2><table><tr><th>Folder</th><th>State</th><th class="num">Size</th><th></th></tr>' +
+        (d.hidden || []).map((x) => `<tr><td class="mono">${esc(x.folder)}</td><td>hidden</td><td class="num">${bytes(x.bytes)}</td><td><button class="sm" data-unhide="${esc(x.folder)}">Serve again</button></td></tr>`).join('') +
+        gone.map(([f, vs]) => `<tr><td class="mono">${esc(f)}</td><td>removed;  ${vs.length} version${vs.length === 1 ? '' : 's'} kept</td><td class="num">${bytes(vs[0].bytes)}</td><td>${vs.slice(0, 3).map((v) => `<button class="sm" data-restore="${esc(f)}" data-version="${esc(v.version)}">Restore ${esc(stampText(v.version))}</button>`).join(' ')}</td></tr>`).join('') + '</table></div>';
+    }
+
+    h += '<div class="card gap"><h2>Add a dataset</h2><div class="form">' +
+      '<label>File <input type="file" id="ufile" accept=".csv,.parquet,.fits,.fit,.vot,.xml,.votable,.gz,.tbl"></label>' +
+      '<label>Table name <input id="uname" size="18" placeholder="my_catalog"></label>' +
+      '<label>RA column <input id="ura" size="9" value="ra"></label><label>Dec column <input id="udec" size="9" value="dec"></label></div>' +
+      '<div class="form" style="margin-top:10px"><label style="flex:1">Description <input id="udesc" style="width:100%" placeholder="What the table is, shown to users"></label>' +
+      '<label>Column list (optional) <input type="file" id="uschema" accept=".csv"></label><button id="ugo" class="go">Upload and convert</button></div>' +
+      incomingBlock(d) +
+      '<p class="note" id="ustate">CSV, Parquet, FITS or VOTable, up to 5 GB from the browser.  Positions must be in degrees.  The column list is a CSV with a header and the columns <code>column_name, datatype, unit, ucd, description</code>;  it gives a CSV file its types and any file its units and descriptions.  The result goes to staging for you to look at before anything is served.</p></div>';
+
+    h += imageCard(d);
+
+    if ((d.ingests || []).length) {
+      h += '<div class="card gap"><h2>Conversions and full tests</h2><table><tr><th>Table</th><th>Kind</th><th>Started</th><th>Took</th><th>State</th><th></th></tr>' +
+        d.ingests.map((i) => `<tr><td class="mono">${esc(i.folder)}</td><td>${i.what === 'describe' ? 'rewrite' : i.what === 'check' ? 'full test' : 'new data'}</td><td class="note">${when(i.started)}</td><td class="num">${i.ended ? Math.round(i.ended - i.started) + ' s' : ''}</td>` +
+          `<td class="${i.status === 'FAILED' || i.status === 'GONE' ? 'badText' : i.status === 'STAGED' ? 'goodText' : ''}">${{STARTING: 'starting', RUNNING: 'running', STAGED: 'finished', FAILED: 'failed', GONE: 'lost'}[i.status] || esc(i.status)}${i.reason ? ' <span class="note">' + esc(i.reason) + '</span>' : ''}</td>` +
+          `<td><button class="sm" data-log="${esc(i.task.split('/').pop())}">Log</button></td></tr>`).join('') + '</table><div id="logslot"></div></div>';
+    }
+    setTimeout(() => wireDatasets(d));
+    return h;
+  },
+
+  async Cost(fresh) {
+    const c = await get('cost', null, fresh);
+    const top = Math.max(0.01, ...c.days.map((d) => d.total));
+    const names = {};
+    c.days.forEach((d) => Object.entries(d.parts).forEach(([k, v]) => { names[k] = (names[k] || 0) + v; }));
+    const order = Object.keys(names).sort((a, b) => names[b] - names[a]);
+    let h = '<div class="grid g4">' + tile('Today so far', money(c.days[c.days.length - 1].total), 'AWS reports cost hours late') + tile('Yesterday', money((c.days[c.days.length - 2] || {}).total)) +
+      tile('This month', money(c.month), c.forecast ? 'forecast ' + money(c.forecast) : '') +
+      tile('Alarms', (c.budgets || []).map((b) => money(b.limit) + (b.unit === 'DAILY' ? ' a day' : ' a month')).join('<span class="note">,</span> ') || 'none', 'email when passed;  they stop nothing') + '</div>';
+    h += '<div class="card gap"><h2>Cost by day, last two weeks</h2><div class="scroll"><table><tr><th>Day</th><th class="num">Total</th><th style="width:30%"></th>' + order.map((n) => `<th class="num">${esc(short(n))}</th>`).join('') + '</tr>' +
+      c.days.slice().reverse().map((d) => `<tr><td>${esc(d.day)}</td><td class="num">${money(d.total)}</td><td><div class="meter"><i style="width:${(100 * d.total / top).toFixed(0)}%"></i></div></td>` +
+        order.map((n) => `<td class="num">${d.parts[n] ? d.parts[n].toFixed(2) : ''}</td>`).join('') + '</tr>').join('') + '</table></div>' +
+      `<p class="note">These figures are for the ${esc(c.scope)}, not this project alone.  Read from AWS ${ago(c.at)};  the panel reads Cost Explorer a few times a day because each reading is charged for.</p></div>`;
+    return h;
+  },
+
+  async Components(fresh) {
+    const c = await get('components', null, fresh), v = c.versions || {};
+    const up = Object.fromEntries((c.upstream || []).map((u) => [u.repo, u]));
+    const tap = c.images.find((i) => i.repo.endsWith('-tap')) || {};
+    const firefly = (c.task.containers.find((x) => x.name === 'firefly') || {}).image || '';
+    const rows = [
+      ['Service code', 'fork commit ' + ((tap.tags || [])[0] || '?').slice(0, 7), tap.pushed ? 'image built ' + when(tap.pushed) : '', esc(c.stack.sourceRepo || '') + ' @ ' + esc(c.stack.sourceRef || '')],
+      ['nexsciTAP', v.nexsciTAP || 'not reported yet', '', rel(up['Caltech-IPAC/nexsciTAP'], v.nexsciTAP)],
+      ['DuckDB', v.duckdb || 'not reported yet', '', rel(up['duckdb/duckdb'], v.duckdb)],
+      ['Python', v.python || 'not reported yet', '', ''],
+      ['pyarrow', v.pyarrow || 'not reported yet', '', ''],
+      ['Firefly', esc(firefly), '', rel(up['Caltech-IPAC/firefly'], null)],
+      ['Task', esc(c.task.definition), `${c.task.cpu / 1024} vCPU, ${c.task.memory / 1024} GB`, ''],
+      ['Stack', esc(c.stack.name), esc(c.stack.status || ''), 'changed ' + when(c.stack.updated)],
+      ['Access', (c.stack.allowed || []).map(esc).join(', '), '', 'address ranges admitted to the service'],
+    ];
+    let h = '<div class="card"><h2>Components and versions</h2><div class="scroll"><table><tr><th>Piece</th><th>Running</th><th></th><th>Upstream</th></tr>' +
+      rows.map((r) => `<tr><td>${r[0]}</td><td class="mono">${r[1]}</td><td class="note">${r[2]}</td><td class="note">${r[3]}</td></tr>`).join('') + '</table></div>' +
+      (c.versions ? `<p class="note">Versions as the service reported them at its last start, ${when(v.reported)}.</p>` : '<p class="note">The service reports its own versions (a line starting with <code>TAPV</code>) only from the version that includes this panel\'s changes.</p>') + '</div>';
+    h += '<div class="card gap"><h2>Images</h2><table><tr><th>Repository</th><th>Tags on the running image</th><th>Pushed</th></tr>' +
+      c.images.map((i) => `<tr><td class="mono">${esc(i.repo)}</td><td class="mono">${esc((i.tags || []).join(', '))}</td><td>${when(i.pushed)}</td></tr>`).join('') + '</table></div>';
+    h += '<div class="card gap"><h2>Builds and deployments</h2><table><tr><th class="num">Build</th><th>Started</th><th>Took</th><th>Result</th><th>Commit</th></tr>' +
+      c.builds.map((b) => `<tr><td class="num">${b.number}</td><td>${when(b.started)}</td><td>${b.ended ? Math.round((b.ended - b.started) / 60) + ' min' : 'running'}</td><td class="${b.status === 'SUCCEEDED' ? 'goodText' : b.status === 'IN_PROGRESS' ? '' : 'badText'}">${esc(b.status.toLowerCase().replace('_', ' '))}</td><td class="mono">${esc(b.commit)}</td></tr>`).join('') +
+      '</table><div class="tools gap"><button id="rebuild">Rebuild and redeploy</button><span class="note">Builds the branch\'s latest commit and restarts the tasks one at a time.  About ten minutes.</span></div></div>';
+    h += '<div class="card gap"><h2>Earlier images</h2><table><tr><th>Commit</th><th>Built</th><th></th></tr>' +
+      (c.earlier || []).map((i) => `<tr><td class="mono">${esc(i.tag)}</td><td>${when(i.pushed)}</td><td>${i.live ? '<span class="goodText">running</span>' : `<button class="sm" data-back="${esc(i.tag)}">Run this one</button>`}</td></tr>`).join('') +
+      '</table><p class="note">Running an earlier image moves the "live" tag to it and restarts the tasks.  The next rebuild moves it forward again.</p></div>';
+    setTimeout(() => {
+      const r = $('#rebuild'); if (r) r.onclick = () => { if (confirm('Rebuild the service from the latest commit on its branch and redeploy it?')) act({action: 'rebuild'}, (o) => 'Build ' + o.build + ' started.'); };
+      document.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => { if (confirm('Run the image built from commit ' + b.dataset.back + '?\n\nThe tasks restart one at a time;  the service stays up.')) act({action: 'rollback', tag: b.dataset.back}, (o) => 'Now running ' + o.live + (o.restarted ? ';  tasks are restarting.' : '.')); }; });
+    });
+    return h;
+  },
+
+  async Logs(fresh) {
+    const p = {minutes: sessionStorage.getItem('logMinutes') || '60', container: sessionStorage.getItem('logContainer') || '', q: sessionStorage.getItem('logQ') || ''};
+    const l = await get('logs', p, fresh);
+    let h = '<div class="card"><div class="tools"><select id="lc">' + ['', 'tap', 'firefly', 'proxy'].map((c) => `<option value="${c}" ${c === p.container ? 'selected' : ''}>${c || 'all containers'}</option>`).join('') + '</select>' +
+      '<select id="lm">' + [[15, 'last 15 minutes'], [60, 'last hour'], [360, 'last 6 hours'], [1440, 'last 24 hours']].map((m) => `<option value="${m[0]}" ${String(m[0]) === String(p.minutes) ? 'selected' : ''}>${m[1]}</option>`).join('') + '</select>' +
+      `<input id="lq" placeholder="text to find" value="${esc(p.q)}" size="26"><button id="lgo">Show</button><span class="note">${num(l.found)} lines found, newest ${l.lines.length} shown</span></div>`;
+    h += '<div class="log">' + (l.lines.map((x) => `<span class="t">${when(x.at)}</span> <span class="c">${esc(x.container)}</span> ${esc(x.message)}`).join('\n') || 'No lines.') + '</div></div>';
+    setTimeout(() => {
+      const go = () => { sessionStorage.setItem('logContainer', $('#lc').value); sessionStorage.setItem('logMinutes', $('#lm').value); sessionStorage.setItem('logQ', $('#lq').value); show(true); };
+      $('#lgo').onclick = go; $('#lq').onkeydown = (e) => { if (e.key === 'Enter') go(); };
+      const box = document.querySelector('.log'); if (box) box.scrollTop = box.scrollHeight;
+    });
+    return h;
+  },
+};
+
+VIEW.Watch = async function (fresh) {
+  const w = await get('watch', null, fresh);
+  const alerting = w.rules.filter((r) => r.state === 'alert');
+  let h = alerting.length ? `<div class="notice err"><b>${alerting.length} rule${alerting.length === 1 ? ' is' : 's are'} failing:</b>  ${alerting.map((r) => esc(r.what + ' — ' + (r.detail || ''))).join(';  ')}</div>` : '';
+  if (!w.alertsTo) h += '<div class="notice">No address is set to receive alerts.</div>';
+  h += '<div class="card"><h2>Rules</h2><div class="scroll"><table><tr><th></th><th>Watching</th><th>Alerts when</th><th>Now</th><th>Since</th></tr>' +
+    w.rules.map((r) => `<tr><td><span class="dot ${r.state === 'ok' ? 'ok' : r.state === 'alert' ? 'bad' : ''}"></span></td><td>${esc(r.what)}</td><td class="note">${esc(r.threshold)}</td><td>${r.state === 'unknown' ? '<span class="note">not checked yet</span>' : esc(r.detail || '')}</td><td class="note" style="white-space:nowrap">${r.since ? when(r.since) : ''}</td></tr>`).join('') +
+    `</table></div><p class="note">Checked every five minutes, last ${ago(w.checked) || 'never'}.  A rule that starts or stops failing sends one email.  If the checking itself stops for 20 minutes, a separate AWS alarm says so.</p></div>`;
+
+  const rep = w.reports[0];
+  const tag = (v) => `<span class="pill ${v === 'quiet' ? 'running' : v === 'look' ? 'starting' : 'down'}">${v === 'quiet' ? 'Quiet' : v === 'look' ? 'Worth a look' : 'Needs action'}</span>`;
+  h += '<div class="card gap"><h2>Daily review</h2>';
+  if (!rep) h += '<p class="note">No review has been filed yet.  Once a day Claude reads a digest of the previous 24 hours and files a report here.  It can read the digest and write the report, and nothing else.</p>';
+  else {
+    h += `<p>${tag(rep.verdict)}&ensp;<b>${esc(rep.date)}</b>&ensp;${esc(rep.headline)}</p>` +
+      (rep.findings.length ? '<table>' + rep.findings.map((f) => `<tr><td style="white-space:nowrap" class="${f.severity === 'act' ? 'badText' : f.severity === 'look' ? 'warnText' : 'note'}">${esc(f.severity)}</td><td><b>${esc(f.title)}</b><div class="note">${esc(f.detail)}</div></td></tr>`).join('') + '</table>' : '<p class="note">Nothing to report.</p>') +
+      `<p class="note">Filed ${when(rep.at)} by ${esc(rep.by)}.  The review reads a day late and can miss things;  it is a second reader, not a guard.</p>`;
+    if (w.reports.length > 1) h += '<details class="gap"><summary class="note">Earlier reviews</summary><table>' + w.reports.slice(1).map((r) => `<tr><td style="white-space:nowrap">${esc(r.date)}</td><td>${tag(r.verdict)}</td><td>${esc(r.headline)}</td></tr>`).join('') + '</table></details>';
+  }
+  h += '</div>';
+
+  const d = w.door;
+  h += '<div class="grid g11 gap"><div class="card"><h2>Refused at the door, last 24 hours</h2>' +
+    (d.logging ? (d.refused ? `<p>${num(d.refused)} requests from ${num(d.addresses)} address${d.addresses === 1 ? '' : 'es'} outside the allowed ranges.</p><table><tr><th>Address</th><th class="num">Requests</th></tr>${d.top.map((x) => `<tr><td class="mono">${esc(x.who)}</td><td class="num">${num(x.n)}</td></tr>`).join('')}</table>` +
+        `<table class="gap"><tr><th>Asked for</th><th class="num">Times</th></tr>${d.paths.map((x) => `<tr><td class="mono q">${esc(x.who)}</td><td class="num">${num(x.n)}</td></tr>`).join('')}</table>` : '<p class="note">None seen.</p>') +
+      '<p class="note">From CloudFront\'s own log, which arrives some minutes to an hour late.  The panel\'s check of the door from outside is among them, every five minutes.</p>' : '<p class="note">CloudFront logging is not switched on, so requests refused at the door are not recorded anywhere.</p>') + '</div>';
+  h += '<div class="card"><h2>Sent to each client, last 24 hours</h2>' + (w.volume.length ? `<table><tr><th>Client</th><th class="num">Sent</th></tr>${w.volume.map((x) => `<tr><td class="mono">${esc(x.who)}</td><td class="num">${bytes(x.n)}</td></tr>`).join('')}</table>` : '<p class="note">Nothing yet.</p>') +
+    (w.refusedByLimits.length ? `<table class="gap"><tr><th>Refused by the limits</th><th class="num">Requests</th></tr>${w.refusedByLimits.map((x) => `<tr><td class="mono">${esc(x.who)}</td><td class="num">${num(x.n)}</td></tr>`).join('')}</table>` : '') +
+    '<p class="note">"firefly" is Firefly, on behalf of all of its users;  "panel" is this panel.</p></div></div>';
+
+  h += '<div class="card gap"><h2>Alerts</h2>' + (w.log.length ? '<table><tr><th>When</th><th>Rule</th><th></th><th>What was seen</th></tr>' + w.log.map((a) => `<tr><td class="note" style="white-space:nowrap">${when(a.at)}</td><td>${esc((w.rules.find((r) => r.name === a.rule) || {}).what || a.rule)}</td><td class="${a.state === 'alert' ? 'badText' : 'goodText'}">${a.state === 'alert' ? 'alert' : 'cleared'}</td><td class="note">${esc(a.detail)}</td></tr>`).join('') + '</table>' : '<p class="note">None so far.</p>') + '</div>';
+  return h;
+};
+// ---- People:  the service's accounts and every access token (panel.py, view_people) ----
+const PERSON_STATE = {FORCE_CHANGE_PASSWORD: 'invited, not signed in yet', CONFIRMED: 'signed in', RESET_REQUIRED: 'must reset the password'};
+const ymd = (t) => t ? new Date(t * 1000).toLocaleDateString('en-CA') : '';     // year-month-day, local
