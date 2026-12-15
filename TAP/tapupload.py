@@ -41,6 +41,9 @@ PLACEHOLDER_RE = re.compile(r'\(\s*987654321\s*=\s*987654321\s*\)')
 # processor time and gigabytes of memory, with nothing to time it out.)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_UPLOAD_ROWS = 2000000
+MAX_UPLOAD_TABLES = 8           # tables one request may upload
+MAX_ROW_BYTES = 65536           # the declared width of one row, as the reader will hold it
+MAX_TABLE_BYTES = 1 << 30       # rows times that width
 MAX_XMATCH_ORDER = 14          # cells about 13 arcsec across
 MAX_PRUNE_RANGES = 300
 PRUNE_ORDER = 8
@@ -99,6 +102,11 @@ def save_uploads(form, workdir, allow_url=False):
 
     names = []
 
+    # Each table has its limit;  so has their number, and a request over it leaves nothing behind
+    # (found by a reviewer that was not Claude, 14 December 2026).
+    if sum(1 for item in spec.split(';') if item.strip()) > MAX_UPLOAD_TABLES:
+        raise UploadError(f'A request may upload at most {MAX_UPLOAD_TABLES} tables.')
+
     for item in spec.split(';'):
 
         item = item.strip()
@@ -121,7 +129,9 @@ def save_uploads(form, workdir, allow_url=False):
                 raise UploadError('UPLOAD refers to a missing request part: ' + uri)
 
             part = form[files[label]]
-            data = part.file.read() if getattr(part, 'file', None) else part.value
+            # (No more of it than may be kept, and one byte to know that there is more:  the whole of a
+            # file far over the limit used to be read into memory to be measured.)
+            data = part.file.read(MAX_UPLOAD_BYTES + 1) if getattr(part, 'file', None) else part.value
 
             if isinstance(data, str):
                 data = data.encode()
@@ -235,6 +245,19 @@ def fetch_public_url(url, max_bytes=MAX_UPLOAD_BYTES, hosts=None):
     import ssl
     from urllib.parse import urljoin, urlsplit
 
+    import threading
+    import time
+
+    # One time for the whole fetch, redirects and all.  URL_TIMEOUT was the wait for each read, and a
+    # host that sent a byte a minute could hold a request for as long as it liked (found by a reviewer
+    # that was not Claude, 14 December 2026).
+    deadline = time.monotonic() + URL_TIMEOUT
+
+    def left():
+        if deadline - time.monotonic() <= 0:
+            raise UploadError('The upload URL was too slow to answer.')
+        return deadline - time.monotonic()
+
     for _ in range(MAX_URL_REDIRECTS + 1):
 
         parts = urlsplit(url)
@@ -264,7 +287,7 @@ def fetch_public_url(url, max_bytes=MAX_UPLOAD_BYTES, hosts=None):
 
         # Connect to the address that was checked, keeping the original name
         # for the Host header and for TLS certificate verification.
-        sock = socket.create_connection((address, port), timeout=URL_TIMEOUT)
+        sock = socket.create_connection((address, port), timeout=left())
 
         if scheme == 'https':
             context = ssl.create_default_context()
@@ -275,6 +298,15 @@ def fetch_public_url(url, max_bytes=MAX_UPLOAD_BYTES, hosts=None):
             conn = http.client.HTTPConnection(host, port, timeout=URL_TIMEOUT)
 
         conn.sock = sock
+
+        def shut(sock=sock):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        watchdog = threading.Timer(left(), shut)        # the socket is shut at the deadline, whatever is being read
+        watchdog.daemon = True
+        watchdog.start()
 
         try:
             path = parts.path or '/'
@@ -295,13 +327,21 @@ def fetch_public_url(url, max_bytes=MAX_UPLOAD_BYTES, hosts=None):
                 raise UploadError('Upload URL returned HTTP status ' + str(resp.status) + '.')
 
             data = resp.read(max_bytes + 1)
+            left()                                      # (a read cut off at the deadline ends as a short one)
 
             if len(data) > max_bytes:
                 raise UploadError('Uploaded table is larger than the service allows.')
 
             return data
 
+        except UploadError:
+            raise
+        except Exception:
+            left()                                      # past the deadline, that is what went wrong
+            raise
+
         finally:
+            watchdog.cancel()
             conn.close()
 
     raise UploadError('Upload URL redirected too many times.')
@@ -350,27 +390,111 @@ def check_votable(path):
     from xml.parsers import expat
 
     rows = [0]
+    # What the reader will make room for, known before it reads a row:  the rows a table says it has,
+    # and the width of a row from its columns' types and sizes.  Neither was looked at, and a table
+    # of a few bytes could declare a billion rows or a column a billion characters wide (found by a
+    # reviewer that was not Claude, 14 December 2026).
+    table = {'width': 0, 'packed': 0, 'fields': 0, 'binary': None, 'stream': 0, 'in_stream': False}
+
+    def too_many():
+        raise UploadError(f'An uploaded table may have at most {MAX_UPLOAD_ROWS:,} rows.')
+
+    def too_big():
+        raise UploadError(f'An uploaded table is too wide for its rows:  at most {MAX_TABLE_BYTES >> 20:,} MB '
+                          'of rows times their declared width.')
 
     def start(name, attrs):
         local = name.rsplit(':', 1)[-1].upper()
+        attrs = {k.rsplit(':', 1)[-1].lower(): v for k, v in attrs.items()}
+        if local == 'TABLE':
+            table.update(width=0, packed=0, fields=0, binary=None, stream=0, in_stream=False)
+            rows[0] = 0
+            said = (attrs.get('nrows') or '').strip()
+            if said:
+                if not said.isdigit() or int(said) > MAX_UPLOAD_ROWS:
+                    too_many()
+                table['declared'] = int(said)
+            else:
+                table['declared'] = 0
+        if local == 'FIELD':
+            held, packed_ = _field_bytes(attrs.get('datatype', ''), attrs.get('arraysize', ''))
+            table['width'] += held
+            table['packed'] += packed_
+            table['fields'] += 1
+            if table['width'] > MAX_ROW_BYTES:
+                raise UploadError(f'An uploaded table is too wide:  its columns declare more than {MAX_ROW_BYTES:,} bytes a row.')
+            if table.get('declared', 0) * table['width'] > MAX_TABLE_BYTES:
+                too_big()
+        if local in ('BINARY', 'BINARY2'):
+            table['binary'] = local
+        if local == 'STREAM' and table['binary']:
+            table['in_stream'] = True
         if local == 'TR':
             rows[0] += 1
             if rows[0] > MAX_UPLOAD_ROWS:
                 # Before the reader builds the table:  it needs some twenty
                 # times the file's size in memory to do so.
-                raise UploadError(f'An uploaded table may have at most {MAX_UPLOAD_ROWS:,} rows.')
+                too_many()
+            if rows[0] % 4096 == 0 and rows[0] * table['width'] > MAX_TABLE_BYTES:
+                too_big()
         if local in ('FITS', 'PARQUET'):
             raise UploadError('An uploaded table must hold its rows as TABLEDATA or BINARY, not ' + local + '.')
         if local == 'STREAM' and any(k.rsplit(':', 1)[-1].lower() == 'href' for k in attrs):
             raise UploadError('An uploaded table must hold its own data;  this one points elsewhere for it (STREAM href).')
 
+    def text(data):
+        if table['in_stream']:
+            table['stream'] += len(data)
+
+    def end(name):
+        local = name.rsplit(':', 1)[-1].upper()
+        if local == 'STREAM' and table['in_stream']:
+            # Rows packed as binary have no TR to count.  Their number is at most the bytes of the stream
+            # over the fewest bytes a row can take (in BINARY2 each row begins with a bit for each column).
+            table['in_stream'] = False
+            least = max(1, table['packed'] + (-(-table['fields'] // 8) if table['binary'] == 'BINARY2' else 0))
+            packed_rows = (table['stream'] * 3 // 4) // least
+            if packed_rows > MAX_UPLOAD_ROWS:
+                too_many()
+            if packed_rows * table['width'] > MAX_TABLE_BYTES:
+                too_big()
+
     parser = expat.ParserCreate()
     parser.StartElementHandler = start
+    parser.CharacterDataHandler = text
+    parser.EndElementHandler = end
     try:
         with open(path, 'rb') as f:
             parser.ParseFile(f)
     except expat.ExpatError as e:
         raise UploadError(f'The uploaded table is not a readable VOTable: {e}')
+
+
+_TYPE_BYTES = {'boolean': 1, 'bit': 1, 'unsignedbyte': 1, 'short': 2, 'int': 4, 'long': 8, 'char': 1, 'unicodechar': 4,
+               'float': 4, 'double': 8, 'floatcomplex': 8, 'doublecomplex': 16}
+
+
+def _field_bytes(datatype, arraysize):
+    """
+    (bytes the reader holds for one value of a column, the fewest bytes one takes packed as binary).
+    A size left open ("*", "10*") is held as a reference, and packed begins with a count of four bytes.
+    """
+    one = _TYPE_BYTES.get((datatype or '').strip().lower(), 8)
+    packed_one = 2 if (datatype or '').strip().lower() == 'unicodechar' else one
+    size = (arraysize or '').strip()
+    if not size:
+        return one, packed_one
+    if size.endswith('*'):
+        return 16, 4
+    n = 1
+    for part in size.lower().split('x'):
+        part = part.strip()
+        if not part.isdigit():
+            return 16, 4
+        n *= int(part)
+        if n > MAX_ROW_BYTES:
+            break
+    return one * n, packed_one * n
 
 
 def read_votable(path):

@@ -33,6 +33,8 @@ from TAP import datafiles, footprint
 STANDARD_ID = 'ivo://ivoa.net/std/SODA#sync-1.0'
 BLOCK = 2880
 HEADER_MOST = 2 * 1024 * 1024
+HEADERS_MOST = 16 * 1024 * 1024     # bytes of headers read on the way to one header-data unit, all of them together
+SIP_ORDER_MOST = 9                  # the highest order the SIP convention has
 HDU_MOST = 500
 TIMEOUT = 30                        # seconds for one read from another server
 
@@ -258,6 +260,35 @@ class _Remote:
         conn.sock = sock
         return conn
 
+    def _watched(self, sock):
+        """
+        While this is entered, the socket is shut at the request's deadline.  The socket's own timeout
+        is for one wait, and an archive that sends a byte now and then never meets it:  while the
+        answer's first lines were read, and a redirect's body, nothing looked at the deadline, and a
+        request was held for as long as the archive cared to dribble (found by a reviewer that was
+        not Claude, 14 December 2026).
+        """
+        import contextlib
+        import socket
+        import threading
+
+        def shut():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        @contextlib.contextmanager
+        def watch():
+            timer = threading.Timer(max(0.0, self.deadline - time.monotonic()), shut)
+            timer.daemon = True
+            timer.start()
+            try:
+                yield
+            finally:
+                timer.cancel()
+        return watch()
+
     def _drop(self):
         conn = getattr(self._local, 'conn', None)
         self._local.conn = self._local.key = None
@@ -277,12 +308,14 @@ class _Remote:
                 self._local.conn, self._local.key = self._connect(scheme, host, port, address), key
             try:
                 self._local.conn.sock.settimeout(min(TIMEOUT, self._left()))
-                self._local.conn.request('GET', path, headers={'Range': f'bytes={first}-{last}', 'Accept': '*/*',
-                                                               'User-Agent': 'archive-in-a-box-cutout'})
-                return self._local.conn.getresponse()
+                with self._watched(self._local.conn.sock):
+                    self._local.conn.request('GET', path, headers={'Range': f'bytes={first}-{last}', 'Accept': '*/*',
+                                                                   'User-Agent': 'archive-in-a-box-cutout'})
+                    return self._local.conn.getresponse()
             except CutoutError:
                 raise
             except Exception:
+                self._left()                        # past the deadline, that is what went wrong
                 if fresh:                           # a kept connection the other end has closed is tried once more
                     raise
         raise CutoutError('The archive that holds this image did not answer.', 502)
@@ -298,8 +331,7 @@ class _Remote:
                 answer = self._ask(url, first, last)
                 if answer.status in (301, 302, 303, 307, 308):
                     where = answer.getheader('Location')
-                    answer.read(65536)
-                    self._drop()
+                    self._drop()                    # (its body is not read:  the connection is not used again)
                     if not where:
                         raise CutoutError('The archive that holds this image did not answer.', 502)
                     url = urljoin(url, where)
@@ -335,6 +367,7 @@ class _Remote:
             raise
         except Exception:
             self._drop()
+            self._left()
             raise CutoutError('The archive that holds this image did not answer.', 502)
 
 
@@ -428,12 +461,19 @@ def find_hdu(read, hdu):
     """(header, where its data start) of header-data unit number hdu, counted from 0."""
     if not 0 <= hdu < HDU_MOST:
         raise CutoutError('The image file is not as its table describes it.', 502)
-    offset = 0
+    offset = headers = 0
     for i in range(hdu + 1):
         try:
             h, length = _header_at(read, offset)
             if i == hdu:
                 return h, offset + length
+            # One budget for the headers on the way, all together:  each had the limit to itself, and
+            # a file of hundreds of units with long headers was a gigabyte read to make a small picture
+            # (found by a reviewer that was not Claude, 14 December 2026).
+            headers += length
+            if headers > HEADERS_MOST:
+                raise CutoutError('The image file has more header before this image than this service reads '
+                                  f'({HEADERS_MOST // (1024 * 1024)} MB).', 413)
             offset += length + _data_bytes(h)
         except (KeyError, ValueError, TypeError):
             raise CutoutError('The image file is not as its table describes it.', 502)
@@ -447,6 +487,11 @@ def _sky(h):
     from astropy.wcs.utils import wcs_to_celestial_frame
     h = h.copy()
     sip = [k for k in h if re.match(r'(A|B|AP|BP)_(\d+_\d+|ORDER|DMAX)$', k)]
+    # The library makes tables of the order squared, whatever the image's size, so the order is looked at
+    # first:  the convention has none over 9 (found by a reviewer that was not Claude, 14 December 2026).
+    for k in ('A_ORDER', 'B_ORDER', 'AP_ORDER', 'BP_ORDER'):
+        if k in h and not (isinstance(h[k], int) and 0 <= h[k] <= SIP_ORDER_MOST):
+            raise ValueError(f'a distortion of order {h[k]!r} ({k}), where the most is {SIP_ORDER_MOST}')
     if sip and '-SIP' not in str(h.get('CTYPE1', '')):
         for k in sip:                   # distortion terms not meant for this image:  see the ingest
             del h[k]

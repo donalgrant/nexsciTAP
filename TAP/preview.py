@@ -145,15 +145,15 @@ def render(read, hdu, size=DEFAULT_SIZE):
         part = np.frombuffer(got, dtype=kind).reshape(rows, nx)
         good = np.isfinite(part) if bitpix < 0 else (part != blank if blank is not None else np.ones(part.shape, dtype=bool))
         values = np.where(good, part, 0).astype(np.float64)
-        # Whole blocks of k by k are summed by reshaping;  the rows and columns left over are padded with nothing.
-        pad_y, pad_x = -rows % k, -nx % k
-        if pad_y or pad_x:
-            values = np.pad(values, ((0, pad_y), (0, pad_x)))
-            good = np.pad(good, ((0, pad_y), (0, pad_x)))
-        by, bx = values.shape[0] // k, values.shape[1] // k
+        # Blocks of k by k are summed where they stand, the short ones at the edges as they are.  (They used
+        # to be padded out to whole blocks first, which for a long thin image made an array thousands of
+        # times the image's size:  1 by 1,048,576 pixels became 128 GB.  Found by a reviewer that was not
+        # Claude, 14 December 2026.)
+        ys, xs = np.arange(0, rows, k), np.arange(0, nx, k)
+        by = len(ys)
         at = y // k
-        total[at:at + by] += values.reshape(by, k, bx, k).sum(axis=(1, 3))
-        count[at:at + by] += good.reshape(by, k, bx, k).sum(axis=(1, 3))
+        total[at:at + by] += np.add.reduceat(np.add.reduceat(values, ys, axis=0), xs, axis=1)
+        count[at:at + by] += np.add.reduceat(np.add.reduceat(good.astype(np.int64), ys, axis=0), xs, axis=1)
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(count > 0, total / count, np.nan)
     return png(*shades(mean)), {'read': got_bytes, 'shape': (px, py)}
@@ -181,10 +181,8 @@ def _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py):
         row = np.frombuffer(got, dtype=kind)
         good = np.isfinite(row) if bitpix < 0 else (row != blank if blank is not None else np.ones(nx, dtype=bool))
         values = np.where(good, row, 0).astype(np.float64)
-        pad = -nx % k
-        if pad:
-            values, good = np.pad(values, (0, pad)), np.pad(good, (0, pad))
-        return values.reshape(px, k).sum(axis=1), good.reshape(px, k).sum(axis=1)
+        xs = np.arange(0, nx, k)                    # (summed where they stand, not padded out:  see render)
+        return np.add.reduceat(values, xs), np.add.reduceat(good.astype(np.int64), xs)
 
     total = np.zeros((py, px), dtype=np.float64)
     count = np.zeros((py, px), dtype=np.int64)
