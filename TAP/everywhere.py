@@ -21,13 +21,14 @@ cover it and was told nothing but "no rows".)
 Distance rather than a map of what each table covers:  a map has to be made and kept, and for a catalog
 of pointed observations it is a guess, while the distance to the nearest source is simply true.
 """
+import csv
 import json
 import math
 import re
-import urllib.error
+import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from TAP import footprint
 
@@ -37,16 +38,21 @@ LEAST_RADIUS = 1 / 60           # one arcsecond
 LOOKED = 30.0                   # degrees:  how far the nearest source is looked for
 AT_ONCE = 6                     # tables asked at the same time
 MOST_NAME = 80                  # characters
-WAIT = 5.0                      # seconds a name service has to answer
+WAIT = 8.0                      # seconds the name services have to answer, all together
+GRACE = 2.0                     # seconds Simbad is waited for once NED has found the name
 MOST_ANSWER = 200_000           # bytes read of its answer
 
 INDEX, INDEX_LEVEL = 'hpx29', 29
 
-# Simbad first:  it knows stars as well as galaxies, and for "M51" it gives the galaxy, where NED gives
-# the middle of the pair, two arcminutes off.  Fixed addresses:  nothing a person types chooses the host.
-SIMBAD = 'https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/-ox/S?'
+# Simbad's answer before NED's:  it knows stars as well as galaxies, and for "M51" it gives the galaxy,
+# where NED gives the middle of the pair, two arcminutes off.  It is asked at three addresses, and NED
+# beside them, all at once:  on 16 December 2026, the day this was written, its home in Strasbourg was
+# answering with redirects and one of the two at Harvard took connections and said nothing.
+# Fixed addresses:  nothing a person types chooses the host.
+SIMBAD = ('https://cds.unistra.fr/cgi-bin/nph-sesame/-ox/S?',
+          'https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/-ox/S?')
+SIMBAD_TAP = 'https://simbad.cfa.harvard.edu/simbad/sim-tap/sync?request=doQuery&lang=adql&format=csv&query='
 NED = 'https://ned.ipac.caltech.edu/srs/ObjectLookup?name='
-
 
 class Problem(Exception):
     """What was asked cannot be answered;  the message is for the person, `status` for the program."""
@@ -92,11 +98,22 @@ def _get(address):
 
 
 def _of_simbad(text):
+    if '<Sesame' not in text:
+        raise ValueError('not an answer of Sesame')
     ra, dec = (re.search(rf'<{t}>\s*({_NUMBER})\s*</{t}>', text) for t in ('jradeg', 'jdedeg'))
     if not ra or not dec:
         return None
     name = re.search(r'<oname>([^<]{1,80})</oname>', text)
     return float(ra.group(1)), float(dec.group(1)), ' '.join(name.group(1).split()) if name else ''
+
+
+def _of_simbad_tap(text):
+    rows = list(csv.reader(text.strip().splitlines()))
+    if not rows or [c.strip().lower() for c in rows[0]] != ['ra', 'dec', 'main_id']:
+        raise ValueError('not an answer of the Simbad TAP service')
+    if len(rows) < 2 or not rows[1][0] or not rows[1][1]:
+        return None
+    return float(rows[1][0]), float(rows[1][1]), ' '.join(rows[1][2].split())[:80]
 
 
 def _of_ned(text):
@@ -108,22 +125,47 @@ def _of_ned(text):
 
 
 def resolve(name):
-    """{lon, lat, name, by} of the object of this name, asked of Simbad and then of NED."""
+    """{lon, lat, name, by} of the object of this name, asked of Simbad and of NED."""
     if len(name) > MOST_NAME or not re.fullmatch(r'[ -~]+', name):
         raise Problem(f'A name is at most {MOST_NAME} plain characters.')
-    silent = []
-    for by, address, read in (('Simbad', SIMBAD, _of_simbad), ('NED', NED, _of_ned)):
-        try:
-            found = read(_get(address + urllib.parse.quote(name, safe='')))
-        except (OSError, ValueError, AttributeError, TypeError):
-            silent.append(by)                               # (URLError is an OSError, a bad answer a ValueError)
-            continue
-        if found and -90 <= found[1] <= 90 and 0 <= found[0] <= 360:
-            return {'lon': found[0], 'lat': found[1], 'name': found[2] or name, 'by': by}
-    if len(silent) == 2:
+    given = urllib.parse.quote(name, safe='')
+    adql = "SELECT ra, dec, main_id FROM basic JOIN ident ON oidref = oid WHERE id = '" + name.replace("'", "''") + "'"
+    ask = [('Simbad', a + given, _of_simbad) for a in SIMBAD]
+    ask += [('Simbad', SIMBAD_TAP + urllib.parse.quote(adql, safe=''), _of_simbad_tap), ('NED', NED + given, _of_ned)]
+
+    pool = ThreadPoolExecutor(len(ask))
+    waiting = {pool.submit(lambda a, read: read(_get(a)), address, read): by for by, address, read in ask}
+    pool.shutdown(wait=False)
+    until, ned, answered = time.monotonic() + WAIT, None, set()
+    while waiting:
+        # Simbad has said it has no such object, or NED has found it and Simbad has had its time.
+        if ned and 'Simbad' in answered:
+            break
+        done, _ = wait(waiting, timeout=max(0, until - time.monotonic()), return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for f in done:
+            by = waiting.pop(f)
+            try:
+                found = f.result()
+            except Exception:                               # silent, refused, or not an answer:  another may do
+                continue
+            answered.add(by)
+            if not found or not (-90 <= found[1] <= 90 and 0 <= found[0] <= 360):
+                continue
+            at = {'lon': found[0], 'lat': found[1], 'name': found[2] or name, 'by': by}
+            if by == 'Simbad':
+                return at
+            ned, until = at, min(until, time.monotonic() + GRACE)
+    if ned:
+        return ned
+    if not answered:
         raise Problem('Neither Simbad nor NED answered, so the name could not be looked up.  Try again shortly, or give a position.', 503)
-    raise Problem(f'No object named "{name}" was found by {"Simbad" if "NED" in silent else "NED" if "Simbad" in silent else "Simbad or NED"}'
-                  + (f' ({silent[0]} did not answer)' if silent else '') + '.  Check the spelling, or give a position.', 404)
+    if 'Simbad' not in answered:
+        raise Problem(f'NED has no object named "{name}", and Simbad, which knows the stars, is not answering just now.  '
+                      'Try again shortly, or give a position.', 503)
+    raise Problem(f'No object named "{name}" was found by {"Simbad or NED" if "NED" in answered else "Simbad"}.  '
+                  'Check the spelling, or give a position.', 404)
 
 
 def radius_of(text):
@@ -147,6 +189,15 @@ def _tables(cursor, vector):
     for table, column in cursor.fetchall():
         out.setdefault(table, set()).add(column)
     return [(t, cols) for t, cols in out.items() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', t) and all(v in cols for v in vector)]
+
+
+def _steps(radius):
+    """The radii looked within for the nearest source, in degrees:  from half a degree, doubling, to LOOKED."""
+    r, out = max(0.5, 2 * radius), []
+    while r < LOOKED:
+        out.append(r)
+        r *= 2
+    return out + [LOOKED]
 
 
 def _one(cursor, table, cols, vector, lon, lat, radius):
@@ -177,8 +228,10 @@ def _one(cursor, table, cols, vector, lon, lat, radius):
         entry['n'] = int(cursor.fetchone()[0])
         if not entry['n']:
             entry['nearest'] = None
-            # Outward by steps, so that a table with something near by is not read for all it has within 30 degrees.
-            for r in sorted({max(0.5, 4 * radius), 5.0, LOOKED}):
+            # Outward, doubling.  A step with nothing in it costs little (the index rules it out), and the
+            # first with something holds no more than a few times what is nearer than its edge.  (A step
+            # from 5 degrees to 30 read all 100 million rows of a table whose nearest source was at 8.)
+            for r in _steps(radius):
                 cursor.execute(f'SELECT min({chord}) FROM "{table}" WHERE {cone(r)}')
                 least = cursor.fetchone()[0]
                 if least is not None:

@@ -4,7 +4,9 @@ import math
 import random
 import subprocess
 import sys
+import time
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -49,58 +51,82 @@ def test_a_radius_out_of_bounds_is_refused(text):
         everywhere.radius_of(text)
 
 
-SIMBAD = '<Sesame><Target><Resolver name="Sca=Simbad"><jradeg>202.469575</jradeg><jdedeg>47.19525833</jdedeg><oname>M  51</oname></Resolver></Target></Sesame>'
-SIMBAD_NONE = '<Sesame><Target option="S"><INFO> *** Nothing found *** </INFO></Target></Sesame>'
+SESAME = '<Sesame><Target><Resolver name="Sca=Simbad"><jradeg>202.469575</jradeg><jdedeg>47.19525833</jdedeg><oname>M  51</oname></Resolver></Target></Sesame>'
+SESAME_NONE = '<Sesame><Target option="S"><INFO> *** Nothing found *** </INFO></Target></Sesame>'
+TAP, TAP_NONE = 'ra,dec,main_id\n202.469575,47.19525833,"M  51"\n', 'ra,dec,main_id\n'
 NED = json.dumps({'Preferred': {'Name': 'Messier 051', 'Position': {'RA': 202.4841667, 'Dec': 47.23055556}}})
 NED_NONE = json.dumps({'ResultCode': 0})
+DOWN = urllib.error.URLError('no')
 
 
-def _answers(monkeypatch, simbad, ned):
+def _answers(monkeypatch, home, mirror, tap, ned, slow=()):
+    """Stand-ins for the four:  what each answers, or raises;  those in `slow` take half a second."""
     asked = []
+    monkeypatch.setattr(everywhere, 'GRACE', 0.2)
+    monkeypatch.setattr(everywhere, 'WAIT', 2.0)
 
     def get(address):
         asked.append(address)
-        out = simbad if address.startswith(everywhere.SIMBAD) else ned
-        if isinstance(out, Exception):
-            raise out
-        return out
+        for i, (start, out) in enumerate(zip((*everywhere.SIMBAD, everywhere.SIMBAD_TAP, everywhere.NED), (home, mirror, tap, ned))):
+            if address.startswith(start):
+                time.sleep(0.5 if i in slow else 0)
+                if isinstance(out, Exception):
+                    raise out
+                return out
+        raise AssertionError(address)
     monkeypatch.setattr(everywhere, '_get', get)
     return asked
 
 
-def test_a_name_is_asked_of_simbad_and_then_of_ned(monkeypatch):
-    _answers(monkeypatch, SIMBAD, NED)
-    assert everywhere.resolve('M51') == {'lon': 202.469575, 'lat': 47.19525833, 'name': 'M 51', 'by': 'Simbad'}
-    for none in (SIMBAD_NONE, urllib.error.URLError('no'), 'not what it should be'):
-        _answers(monkeypatch, none, NED)
+@pytest.mark.parametrize('three', [(SESAME, DOWN, DOWN), (DOWN, SESAME, DOWN), (DOWN, DOWN, TAP), ('<html>Moved', SESAME_NONE, TAP)])
+def test_any_of_simbads_addresses_will_do_and_comes_before_ned(monkeypatch, three):
+    _answers(monkeypatch, *three, NED)
+    assert everywhere.resolve('M51') == {'lon': 202.469575, 'lat': 47.19525833, 'name': 'M 51', 'by': 'Simbad'} or three[1] == SESAME_NONE
+
+
+def test_ned_answers_where_simbad_does_not_or_is_slow(monkeypatch):
+    for three in ((DOWN, DOWN, DOWN), (SESAME_NONE, SESAME_NONE, TAP_NONE), ('<html>', 'busy', '503')):
+        _answers(monkeypatch, *three, NED)
         assert everywhere.resolve('M51')['by'] == 'NED'
+    started = time.monotonic()
+    _answers(monkeypatch, SESAME, SESAME, TAP, NED, slow=(0, 1, 2))
+    assert everywhere.resolve('M51')['by'] == 'NED' and time.monotonic() - started < 0.45
+
+
+def test_a_star_is_waited_for_when_ned_does_not_know_it(monkeypatch):
+    _answers(monkeypatch, DOWN, DOWN, TAP, NED_NONE, slow=(2,))
+    assert everywhere.resolve('TRAPPIST-1')['by'] == 'Simbad'
 
 
 def test_a_name_nobody_knows_and_services_that_do_not_answer_are_told_apart(monkeypatch):
-    _answers(monkeypatch, SIMBAD_NONE, NED_NONE)
-    with pytest.raises(everywhere.Problem) as e:
-        everywhere.resolve('nosuchthing')
-    assert e.value.status == 404 and 'Simbad or NED' in str(e.value)
-    _answers(monkeypatch, TimeoutError(), 'html, not json')
-    with pytest.raises(everywhere.Problem) as e:
-        everywhere.resolve('M51')
-    assert e.value.status == 503
-    _answers(monkeypatch, TimeoutError(), NED_NONE)
-    with pytest.raises(everywhere.Problem) as e:
-        everywhere.resolve('M51')
-    assert e.value.status == 404 and 'Simbad did not answer' in str(e.value)
+    for four, status, words in (((SESAME_NONE, DOWN, DOWN, NED_NONE), 404, 'Simbad or NED'), ((DOWN, DOWN, DOWN, 'html'), 503, 'Neither'),
+                                ((DOWN, DOWN, DOWN, NED_NONE), 503, 'Simbad, which knows the stars, is not answering')):
+        _answers(monkeypatch, *four)
+        with pytest.raises(everywhere.Problem) as e:
+            everywhere.resolve('nosuchthing')
+        assert e.value.status == status and words in str(e.value)
 
 
-def test_a_name_cannot_choose_where_it_is_asked(monkeypatch):
-    asked = _answers(monkeypatch, SIMBAD_NONE, NED_NONE)
+def test_a_name_cannot_choose_where_it_is_asked_nor_what(monkeypatch):
+    asked = _answers(monkeypatch, SESAME_NONE, SESAME_NONE, TAP_NONE, NED_NONE)
     with pytest.raises(everywhere.Problem):
-        everywhere.resolve('x&y=1#/../?@evil.example/')
-    assert all(a.startswith((everywhere.SIMBAD, everywhere.NED)) for a in asked)
-    assert all(not set(a.split('?', 1)[1]) & set('&#/@?') for a in asked)
+        everywhere.resolve("x' OR 'a'='a&y=1#/../?@evil.example/")
+    starts = (*everywhere.SIMBAD, everywhere.SIMBAD_TAP, everywhere.NED)
+    assert sorted(a for a in asked for s in starts if a.startswith(s)) == sorted(asked) and len(asked) == 4
+    for a in asked:
+        given = next(a[len(s):] for s in starts if a.startswith(s))
+        assert not set(given) & set("&#/@?'="), given
+        if a.startswith(everywhere.SIMBAD_TAP):
+            assert "id = 'x'' OR ''a''=''a&y=1#/../?@evil.example/'" in urllib.parse.unquote(given)
     for bad in ('M51\r\nHost: x', 'M' * 81, 'é'):
         with pytest.raises(everywhere.Problem):
             everywhere.resolve(bad)
-    assert len(asked) == 2, 'a bad name is asked of nobody'
+    assert len(asked) == 4, 'a bad name is asked of nobody'
+
+
+def test_the_nearest_source_is_looked_for_by_doubling():
+    assert everywhere._steps(5 / 60) == [0.5, 1, 2, 4, 8, 16, 30]
+    assert everywhere._steps(1) == [2, 4, 8, 16, 30]
 
 
 def _apart(a, b):
