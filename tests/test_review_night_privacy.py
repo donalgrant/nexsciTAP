@@ -70,7 +70,7 @@ def desk(panel, monkeypatch):
             state[name] = new
         return state.get(name, default)
 
-    def copy(self, src, bkt, key):
+    def copy(self, src, bkt, key, **kw):
         b.objects[key] = b.objects[src['Key']]
     monkeypatch.setattr(panel, 'aws', lambda name, region=None: b)
     monkeypatch.setattr(panel.boto3, 'client', lambda name: type('S3', (), {'copy': copy})(), raising=False)
@@ -81,8 +81,11 @@ def desk(panel, monkeypatch):
     monkeypatch.setattr(panel, 'record', lambda who, action, detail: rec.append((action, detail)))
     for name, fn in (('with_images', lambda f, r: r), ('keep_checks', lambda *a: None), ('stamp', lambda: '20261215T000000Z'),
                      ('drop_image_files', lambda *a: 0), ('table_of', lambda f: f), ('canary_table', lambda *a, **k: None),
-                     ('compare_with_served', lambda f, r: None), ('ingests', lambda: [])):
+                     ('compare_with_served', lambda f, r: None), ('ingests', lambda: []),
+                     # (a conversion's own files, which tests/test_ingest_jobs.py is about, are left out of these)
+                     ('job_inputs', lambda env: []), ('say_running', lambda *a, **k: None), ('second_run', lambda p: None)):
         monkeypatch.setattr(panel, name, fn)
+    monkeypatch.setattr(panel, 'INGEST_ROLE_ID', 'AROATEST')
     return panel, b, state, rec
 
 

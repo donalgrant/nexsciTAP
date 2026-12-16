@@ -9,51 +9,68 @@ One ingest, start to finish, for the control panel (deploy/panel).
 Run as a one-off task in the service's own image.  It fetches a table from
 S3, converts it with make_parquet_catalog.py (or, for a catalog already
 served, rewrites its metadata with describe_parquet_catalog.py), checks the
-result, and leaves it in a staging folder with a report.  It never writes
-to the folder the service reads; publishing is a separate step, taken by a
-person who has read the report.
+result, and leaves it, with a report, for the panel to put in a staging
+folder.  It never writes to the folder the service reads, nor to staging;
+publishing is a separate step, taken by a person who has read the report.
 
-Everything is given in the environment:
+One run is one job, and a job has the use of its own files only.  The job's
+name is the task's own identity as AWS gives it, "<the role's id>:<the task's
+id>", and the task's role lets it write only under jobs/<job>/ of the panel's
+bucket and read only objects the panel has tagged with that name.  The panel
+says what those are in a manifest, jobs/<job>/job.json, which it writes once
+they are tagged:  the task waits for it, and fetches the objects it lists by
+their keys.  It lists no bucket.
+
+    {"job": "<job>", "mode": "convert", "name": "<table>", "source": "<key or folder, for the report>",
+     "folder": true if the source is a folder of files,
+     "inputs": [{"role": "table" | "schema" | "mapping" | "image" | "urls",
+                 "bucket": ..., "key": ..., "size": ..., "name": "<its name below its folder>"}, ...],
+     "images": {"folder": "images/<table>/<time>/", "base": "<address the copied files will be handed out under>"}}
+
+What the inputs are, by MODE:
+
+    convert     "table":  one file, or the files of a folder (all CSV, all Parquet, or a HATS catalog);
+                "schema" (optional):  the CSV of column types and metadata
+    describe    "table":  the Parquet files of a served catalog;  "schema" (required unless RENAME or
+                ROW_GROUP is given)
+    check       "table":  the Parquet files of a served catalog
+    images      "image":  the FITS files of a folder, which are copied, or "urls":  a text file of http(s)
+                addresses, one a line, of FITS files that stay where they are;  "mapping" (optional):  a
+                JSON file of header keywords, constants and bands
+
+The rest is given in the environment:
 
     MODE            convert | describe | check | images
     NAME            table name, for the report
-    SRC_BUCKET      bucket of the input
-    SRC_KEY         convert:  key of the file to convert, or, ending in "/", a folder
-                    of CSV files or of Parquet files that make up one table
-    SRC_PREFIX      describe, check: folder of the catalog, ending in "/"
-                    images:  a folder of FITS files (ending in "/"), which are copied into
-                    IMAGES_PREFIX of DEST_BUCKET, or a text file of http(s) addresses, one a line,
-                    of FITS files that stay where they are
+    JOB_BUCKET      the panel's bucket, where jobs/<job>/ is
+    JOB_ID          the job's name, if it is not to be asked of AWS (tests)
+    MANIFEST_WAIT   seconds to wait for the manifest (default 600)
     COLLECTION      images: the collection's name (default NAME)
     CALIB_LEVEL     images: ObsCore calibration level, 0 to 4 (default 2)
-    MAPPING_KEY     images: optional key, in SRC_BUCKET, of a JSON file of header keywords, constants and bands
-    SERVICE_URL     images: the service's public address, under which copied files will be handed out
-    IMAGES_PREFIX   images: where copied files go in DEST_BUCKET (default images/)
     SKIP_BAD        images: 1 to leave out files that fail a check, where the default is to stop
     RENAME          describe: columns to rename, as old=new,old=new
     ROW_GROUP       describe: rows in a row group, a number or "auto"
-    SCHEMA_KEY      optional (required to describe unless RENAME is given): key, in SRC_BUCKET or
-                    SCHEMA_BUCKET, of the CSV of column types and metadata
-    SCHEMA_BUCKET   bucket of SCHEMA_KEY, if not SRC_BUCKET
-    DEST_BUCKET     bucket of the staging folder
-    DEST_PREFIX     the staging folder, ending in "/"
     DESCRIPTION     what the table is (optional)
     RA, DEC         names of the position columns in the input (default ra, dec)
     TASK_MEMORY_MB  the task's memory; the conversion keeps to half of it
     WORK            a local directory with room for input and output (default /tmp/ingest)
 
-The report is DEST_PREFIX + "_report.json".  It is written whether the
-ingest worked or not, so the panel always has something to show; "ok" says
-which.  The exit status is 0 only if it worked.
+What it leaves is under jobs/<job>/out/:  the table's Parquet files and
+"_report.json".  The report is written whether the ingest worked or not, so
+the panel always has something to show; "ok" says which.  The exit status
+is 0 only if it worked.  The panel moves the result to staging once the
+task has ended, and removes jobs/<job>/.
 
 MODE=images describes a collection of FITS images as a table with a row for
 each image (make_image_table.py), reading only the headers, and then
 converts and checks that table as any other.  Files given as a folder are
-copied, unchanged, to IMAGES_PREFIX/NAME/<the time of this ingest>/, a new
+copied, unchanged, to jobs/<job>/images/, from where the panel moves them to
+the folder the manifest names, images/NAME/<the time of this ingest>/, a new
 folder each time, so that a table already served never loses its files.
+The table and the report name that final folder.
 
 MODE=check converts nothing and stores no table.  It fetches a catalog as
-it is served and runs the same checks on it, writing only the report, so
+it is served and runs the same checks on it, leaving only the report, so
 the checks can be run again on a table at any time, and on a table that
 was put in the bucket by hand.
 """
@@ -83,7 +100,10 @@ NOTES_MOST = 200
 # The only names a table's files may have:  a name goes into paths and into SQL.
 FILE_NAME = re.compile(r'[A-Za-z0-9._=-]+\.parquet')
 
-STILL_RUNNING = 'This conversion has not finished:  it is still running, or it was stopped before it could say how it went.'
+JOB_FILE = 'job.json'               # the manifest, under jobs/<job>/
+MANIFEST_WAIT = 600                 # seconds:  the panel writes it within seconds of starting the task
+INPUTS_MOST = 5000                  # objects one job reads (the panel refuses more)
+ROLES = ('table', 'schema', 'mapping', 'image', 'urls')
 
 
 def env(name, default=''):
@@ -111,6 +131,77 @@ def stays_inside(name):
     return bool(name) and '\\' not in name and '\x00' not in name and all(part not in ('', '.', '..') for part in name.split('/'))
 
 
+def job_id():
+    """This job's name:  who AWS says the task is, "<the role's id>:<the task's id>".  Its role is written with the same words."""
+    if env('JOB_ID'):
+        return env('JOB_ID')
+    import boto3
+    return boto3.client('sts').get_caller_identity()['UserId']
+
+
+def checked_manifest(m, job):
+    """
+    The manifest as it may be used, or an error.  It is the panel's, and is checked all the same:
+    every input has a name that stays below its folder and is the end of its key, and the files of
+    a table, or of a collection of images, are in one folder.
+    """
+    if not isinstance(m, dict):
+        raise RuntimeError('The list of what this conversion may read is not a list of anything.')
+    if m.get('error'):
+        raise RuntimeError(short(m['error'], ERROR_MOST))       # the panel could not make the inputs ready, and says why
+    if m.get('job') != job:
+        raise RuntimeError('The list of what this conversion may read was written for another conversion.')
+    inputs = m.get('inputs')
+    if not isinstance(inputs, list) or len(inputs) > INPUTS_MOST:
+        raise RuntimeError(f'The list of what this conversion may read is missing, or names more than {INPUTS_MOST:,} files.')
+    for i in inputs:
+        fine = (isinstance(i, dict) and i.get('role') in ROLES and all(isinstance(i.get(k), str) and i[k] for k in ('bucket', 'key', 'name'))
+                and isinstance(i.get('size'), int) and not isinstance(i.get('size'), bool) and i['size'] >= 0)
+        if not fine:
+            raise RuntimeError(f'An entry of the list of what this conversion may read cannot be used:  {short(repr(i), 200)}')
+        if not stays_inside(i['name']) or not stays_inside(i['key']) or not (i['key'] == i['name'] or i['key'].endswith('/' + i['name'])):
+            raise RuntimeError('A file is listed under a name that would put it outside its own folder, '
+                               f"and nothing was fetched:  {short(repr(i['name']), 200)} for {short(repr(i['key']), 200)}")
+    for role in ('table', 'image'):
+        if len({(i['bucket'], i['key'][:len(i['key']) - len(i['name'])]) for i in inputs if i['role'] == role}) > 1:
+            raise RuntimeError('The files listed for this conversion are not all in one folder, and nothing was fetched.')
+    for role in ('schema', 'mapping', 'urls'):
+        if sum(i['role'] == role for i in inputs) > 1:
+            raise RuntimeError(f'More than one {role} file is listed for this conversion.')
+    about = m.get('images')
+    if about is not None and not (isinstance(about, dict) and all(isinstance(about.get(k), str) and 0 < len(about[k]) <= 2000
+                                                                    for k in ('folder', 'base'))):
+        raise RuntimeError('The place the copied image files will be served from is not given as it should be.')
+    return m
+
+
+def read_manifest(s3, bucket, home, job):
+    """Wait for the panel to say what this job may read (it writes the manifest last, once all of it can be read), and return it."""
+    wait = float(env('MANIFEST_WAIT') or MANIFEST_WAIT)
+    until, last = time.time() + wait, None
+    while True:
+        try:
+            body = s3.get_object(Bucket=bucket, Key=home + JOB_FILE)['Body'].read(20_000_000)
+            break
+        except Exception as e:                  # not there yet
+            last = e
+        if time.time() >= until:
+            raise RuntimeError(f'The panel did not say what this conversion may read within {wait:,.0f} seconds, '
+                               f'so nothing was read.  Start it again.  ({short(last, 200)})')
+        time.sleep(min(3.0, max(0.05, wait / 20)))
+    try:
+        m = json.loads(body)
+    except ValueError:
+        raise RuntimeError('The list of what this conversion may read cannot be read.')
+    return checked_manifest(m, job)
+
+
+def fetch(s3, item, path):
+    """One listed input, to a local file."""
+    print(f"fetching s3://{item['bucket']}/{item['key']} ({item['size']:,} bytes)", flush=True)
+    s3.download_file(item['bucket'], item['key'], path)
+
+
 def under(path, folder):
     """Is `path`, once every ".." and link in it is followed, inside `folder`?"""
     return os.path.realpath(path).startswith(os.path.realpath(folder) + os.sep)
@@ -135,7 +226,7 @@ def engine_for(outdir):
     """
     A DuckDB connection that can open the files of `outdir`, a place to spill to, and nothing else:
     no other file, and no address.  The table's names and metadata are its author's, and the
-    task holds credentials that read every upload and every catalog.
+    task holds credentials of its own.
     """
     import duckdb
 
@@ -651,25 +742,44 @@ def footprint_test(outdir, searches=25):
                       + (f"  {odd:,} rows have no four-corner footprint and are never found this way." if odd else '')}
 
 
-def images(s3, indir, outdir, work, report, say_running=None):
-    """MODE=images:  the table of a collection of FITS images, and the files copied where they will be served from."""
+class ListedSource:
+    """The FITS files among a job's listed inputs, read by their keys (make_image_table.S3Source lists a folder)."""
+
+    def __init__(self, s3, items, fits_name):
+        self.s3 = s3
+        self.items = {i['name']: i for i in items if fits_name.search(i['name'])}
+
+    def files(self):
+        return [{'name': n, 'size': i['size'], 'etag': str(i.get('etag') or '')} for n, i in sorted(self.items.items())]
+
+    def read(self, f, a, b):
+        i = self.items[f['name']]
+        return self.s3.get_object(Bucket=i['bucket'], Key=i['key'], Range=f'bytes={a}-{b}')['Body'].read()
+
+    def url(self, f, base):
+        return base.rstrip('/') + '/' + f['name']
+
+
+def images(s3, indir, outdir, work, report, manifest, bucket, home):
+    """MODE=images:  the table of a collection of FITS images, and the files copied to where the panel will take them from."""
     sys.path.insert(0, HERE)
     import make_image_table as mit
 
-    key, name = env('SRC_KEY'), env('NAME')
+    name, inputs = env('NAME'), manifest['inputs']
     mapping = None
-    if env('MAPPING_KEY'):
-        mapping = json.loads(s3.get_object(Bucket=env('SRC_BUCKET'), Key=env('MAPPING_KEY'))['Body'].read())
-    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
-    copied = key.endswith('/')
+    for i in inputs:
+        if i['role'] == 'mapping':
+            mapping = json.loads(s3.get_object(Bucket=i['bucket'], Key=i['key'])['Body'].read())
+    listed = [i for i in inputs if i['role'] == 'urls']
+    copied = not listed
     if copied:
-        source = mit.S3Source(s3, env('SRC_BUCKET'), key)
-        folder = f"{env('IMAGES_PREFIX', 'images/')}{name}/{stamp}/"
-        if not env('SERVICE_URL'):
-            raise RuntimeError('SERVICE_URL is needed to say where the copied files will be handed out.')
-        base = f"{env('SERVICE_URL').rstrip('/')}/data/{name}/{stamp}"
+        about = manifest.get('images')
+        if not about:
+            raise RuntimeError('The place the copied image files will be served from was not given.')
+        source = ListedSource(s3, [i for i in inputs if i['role'] == 'image'], mit.FITS_NAME)
+        folder, base = about['folder'], about['base']
     else:
-        text = s3.get_object(Bucket=env('SRC_BUCKET'), Key=key)['Body'].read(20_000_000).decode('utf-8', 'replace')
+        text = s3.get_object(Bucket=listed[0]['bucket'], Key=listed[0]['key'])['Body'].read(20_000_000).decode('utf-8', 'replace')
         source = mit.UrlSource([ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith('#')])
         folder = base = None
     settings = mit.settings_from(env('COLLECTION') or name, int(env('CALIB_LEVEL', '2')), mapping, base)
@@ -690,16 +800,17 @@ def images(s3, indir, outdir, work, report, say_running=None):
     if copied:
         kept = {r['file'] for r in rows}
         total = 0
-        report['images']['folder'] = folder         # said before the first copy, so that a failed ingest's files can be found
-        if say_running:
-            say_running()                           # and stored, so that those of an ingest that is killed can be found too
+        # To this job's own folder, from where the panel moves them to `folder` once the task has ended.  Without the
+        # source's tags:  the one that lets this job read a file is not for the copy, and copying a tag takes a permission.
         for n, f in enumerate([f for f in source.files() if f['name'] in kept], 1):
-            s3.copy({'Bucket': env('SRC_BUCKET'), 'Key': key + f['name']}, env('DEST_BUCKET'), folder + f['name'])
+            i = source.items[f['name']]
+            s3.copy({'Bucket': i['bucket'], 'Key': i['key']}, bucket, home + 'images/' + f['name'],
+                    ExtraArgs={'TaggingDirective': 'REPLACE'})
             total += f['size']
             if n % 200 == 0:
                 print(f'{n:,} files copied', flush=True)
         report['images'].update(folder=folder, bytes=total)
-        print(f'{len(kept):,} files ({total:,} bytes) copied to {folder}', flush=True)
+        print(f'{len(kept):,} files ({total:,} bytes) copied, for {folder}', flush=True)
 
     try:
         found = check_file(source, rows)
@@ -724,89 +835,88 @@ def main():
 
     s3 = boto3.client('s3')
     mode = env('MODE', 'convert')
-    dest_bucket, dest = env('DEST_BUCKET'), env('DEST_PREFIX')
+    bucket = env('JOB_BUCKET')
     work = env('WORK', '/tmp/ingest')
     indir, outdir = os.path.join(work, 'in'), os.path.join(work, 'out')
-    # Both start empty:  whatever is in the output folder at the end is checked and staged as the table.
+    # Both start empty:  whatever is in the output folder at the end is checked and left as the table.
     for folder in (indir, outdir):
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder)
     os.environ['WORK_DIR'] = work
 
-    if not dest_bucket or not dest.endswith('/') or dest.count('/') < 2:
-        sys.exit('DEST_BUCKET and DEST_PREFIX (a folder, ending in "/") are required.')
+    if not bucket:
+        sys.exit('JOB_BUCKET is required.')
+    # Everything this job writes is under its own folder:  its role allows nothing else.
+    job = job_id()
+    home = f'jobs/{job}/'
+    dest = home + 'out/'
 
-    report = {'ok': False, 'name': env('NAME'), 'mode': mode, 'started': time.time(), 'notes': [],
-              'source': env('SRC_KEY') or env('SRC_PREFIX')}
+    report = {'ok': False, 'name': env('NAME'), 'mode': mode, 'started': time.time(), 'notes': [], 'source': ''}
     status = 1
 
-    def say_running():
-        put_report(s3, dest_bucket, dest, dict(report, running=True, error=STILL_RUNNING))
-
     try:
-        if mode != 'check':
-            # Before anything is fetched:  a task that is killed on the way writes no report at its end,
-            # and the report of an earlier ingest, with its files, would go on saying all is well.
-            say_running()
+        manifest = read_manifest(s3, bucket, home, job)
+        report['source'] = short(manifest.get('source') or '', 2000)
+        inputs = manifest['inputs']
+        tables = [i for i in inputs if i['role'] == 'table']
 
         schema = None
-        if env('SCHEMA_KEY'):
-            schema = os.path.join(indir, 'schema.csv')
-            s3.download_file(env('SCHEMA_BUCKET') or env('SRC_BUCKET'), env('SCHEMA_KEY'), schema)
+        for i in inputs:
+            if i['role'] == 'schema':
+                schema = os.path.join(indir, 'schema.csv')
+                fetch(s3, i, schema)
 
         if mode == 'convert':
-            key = env('SRC_KEY')
-            if key.endswith('/'):
+            if not tables:
+                raise RuntimeError('Nothing is listed for this conversion to convert.')
+            if manifest.get('folder'):
                 # A folder of files that are one table: all CSV, or all Parquet;
                 # or a HATS catalog, a tree, which is fetched as it stands.
                 src = os.path.join(indir, 'table')
                 os.makedirs(src, exist_ok=True)
                 kinds, size = set(), 0
-                listing = [o for page in s3.get_paginator('list_objects_v2').paginate(Bucket=env('SRC_BUCKET'), Prefix=key)
-                           for o in page.get('Contents', [])]
+                listing = {i['name']: i for i in tables}
 
                 def text_of(name):
-                    return s3.get_object(Bucket=env('SRC_BUCKET'), Key=key + name)['Body'].read(200_000).decode('utf-8', 'replace')
+                    i = listing[name]
+                    return s3.get_object(Bucket=i['bucket'], Key=i['key'])['Body'].read(200_000).decode('utf-8', 'replace')
 
-                tree = hats_tree([o['Key'][len(key):] for o in listing], text_of)
+                tree = hats_tree(list(listing), text_of)
                 if tree:
                     root, wanted = tree
-                    sizes = {o['Key'][len(key):]: o['Size'] for o in listing}
                     # A file's name in the bucket is whatever its author made it, ".." and all.
                     for name in wanted:
                         if not stays_inside(name[len(root):]) or not under(os.path.join(src, name[len(root):]), src):
                             raise RuntimeError('The catalog has a file whose name would put it outside its own folder, '
                                                f'and nothing of it was fetched:  {short(repr(name), 200)}')
-                    print(f'a HATS catalog at {key}{root}:  {sum(n.endswith(".parquet") for n in wanted)} data files', flush=True)
+                    print(f"a HATS catalog at {report['source']}{root}:  {sum(n.endswith('.parquet') for n in wanted)} data files", flush=True)
                     for name in wanted:
                         local_name = os.path.join(src, name[len(root):])
                         os.makedirs(os.path.dirname(local_name), exist_ok=True)
-                        print(f'fetching {key}{name} ({sizes[name]:,} bytes)', flush=True)
-                        s3.download_file(env('SRC_BUCKET'), key + name, local_name)
-                        size += sizes[name]
-                    listing, kinds = [], {'hats'}
-                for o in listing:
-                    name = o['Key'][len(key):]
+                        fetch(s3, listing[name], local_name)
+                        size += listing[name]['size']
+                    listing, kinds = {}, {'hats'}
+                for name, i in sorted(listing.items()):
                     low = name.lower()
                     kind = ('parquet' if low.endswith(('.parquet', '.pq')) else
                             'csv' if low.endswith(('.csv', '.csv.gz')) else None)
                     if '/' in name or not kind:
                         continue
                     kinds.add(kind)
-                    size += o['Size']
-                    print(f'fetching {o["Key"]} ({o["Size"]:,} bytes)', flush=True)
-                    s3.download_file(env('SRC_BUCKET'), o['Key'], os.path.join(src, name))
+                    size += i['size']
+                    fetch(s3, i, os.path.join(src, name))
                 if len(kinds) != 1:
                     raise RuntimeError('The folder must hold CSV files only, Parquet files only, or a HATS catalog; it holds '
                                        + (' and '.join(sorted(kinds)) if kinds else 'neither') + '.')
                 local = src if kinds == {'hats'} else os.path.join(src, '*.parquet' if kinds == {'parquet'} else '*.csv*')
             else:
+                if len(tables) != 1:
+                    raise RuntimeError('One file was to be converted, and more than one is listed.')
                 # Under a plain name of its own, in a folder of its own:  the name is the uploader's.
                 os.makedirs(os.path.join(indir, 'one'), exist_ok=True)
-                local = os.path.join(indir, 'one', re.sub(r'[^A-Za-z0-9._=-]', '_', os.path.basename(key)).lstrip('.-') or 'input')
-                size = s3.head_object(Bucket=env('SRC_BUCKET'), Key=key)['ContentLength']
-                print(f'fetching s3://{env("SRC_BUCKET")}/{key} ({size:,} bytes)', flush=True)
-                s3.download_file(env('SRC_BUCKET'), key, local)
+                local = os.path.join(indir, 'one', re.sub(r'[^A-Za-z0-9._=-]', '_', os.path.basename(tables[0]['key'])).lstrip('.-') or 'input')
+                size = tables[0]['size']
+                fetch(s3, tables[0], local)
             report['inputBytes'] = size
 
             args = ['make_parquet_catalog.py', local, outdir, '--ra', env('RA', 'ra'), '--dec', env('DEC', 'dec'),
@@ -824,18 +934,15 @@ def main():
         elif mode in ('describe', 'check'):
             if mode == 'describe' and not schema and not env('RENAME') and not env('ROW_GROUP'):
                 raise RuntimeError('Describing a catalog needs the list of column units and descriptions, columns to rename, or a row-group size.')
-            prefix = env('SRC_PREFIX')
             src = os.path.join(indir, 'catalog')
             os.makedirs(src, exist_ok=True)
-            for page in s3.get_paginator('list_objects_v2').paginate(Bucket=env('SRC_BUCKET'), Prefix=prefix):
-                for o in page.get('Contents', []):
-                    name = o['Key'][len(prefix):]
-                    if '/' not in name and name.endswith('.parquet'):
-                        if not FILE_NAME.fullmatch(name):
-                            raise RuntimeError('A file of the catalog has a name with characters other than letters, digits, '
-                                               f'".", "_", "=" and "-", and nothing was checked:  {short(repr(name), 200)}')
-                        print(f'fetching {o["Key"]} ({o["Size"]:,} bytes)', flush=True)
-                        s3.download_file(env('SRC_BUCKET'), o['Key'], os.path.join(src, name))
+            mine = [i for i in tables if '/' not in i['name'] and i['name'].endswith('.parquet')]
+            for i in mine:
+                if not FILE_NAME.fullmatch(i['name']):
+                    raise RuntimeError('A file of the catalog has a name with characters other than letters, digits, '
+                                       f'".", "_", "=" and "-", and nothing was checked:  {short(repr(i["name"]), 200)}')
+            for i in mine:
+                fetch(s3, i, os.path.join(src, i['name']))
 
             if mode == 'check':
                 outdir = src                    # the files as they are served
@@ -850,7 +957,7 @@ def main():
                 run_tool(args, report)
 
         elif mode == 'images':
-            images(s3, indir, outdir, work, report, say_running)
+            images(s3, indir, outdir, work, report, manifest, bucket, home)
 
         else:
             raise RuntimeError(f'Unknown MODE {mode!r}')
@@ -859,16 +966,12 @@ def main():
         if report.get('imageChecks'):
             report['checks'] = report.pop('imageChecks') + report.get('checks', [])
         if mode == 'check':
-            report.pop('sample', None)            # nothing is stored but the report
+            report.pop('sample', None)            # nothing is left but the report
         else:
-            # Staging holds this ingest and nothing from an earlier one.
-            for page in s3.get_paginator('list_objects_v2').paginate(Bucket=dest_bucket, Prefix=dest):
-                for o in page.get('Contents', []):
-                    s3.delete_object(Bucket=dest_bucket, Key=o['Key'])
-
+            # Left in this job's own folder.  The panel empties staging and moves these there once the task has ended.
             for f in report['files']:
-                print(f'storing {dest}{f["name"]}', flush=True)
-                s3.upload_file(os.path.join(outdir, f['name']), dest_bucket, dest + f['name'])
+                print(f'storing {f["name"]}', flush=True)
+                s3.upload_file(os.path.join(outdir, f['name']), bucket, dest + f['name'])
 
         report['ok'] = True
         status = 0
@@ -878,8 +981,8 @@ def main():
         report['error'] = str(e)[:ERROR_MOST]
 
     report['ended'] = time.time()
-    put_report(s3, dest_bucket, dest, report)
-    print((('checked ' if mode == 'check' else 'staged ') if status == 0 else 'failed ') + dest, flush=True)
+    put_report(s3, bucket, dest, report)
+    print((('checked ' if mode == 'check' else 'converted ') if status == 0 else 'failed ') + env('NAME'), flush=True)
     sys.exit(status)
 
 

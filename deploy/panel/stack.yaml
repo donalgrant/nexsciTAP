@@ -165,6 +165,10 @@ Resources:
         Rules:
           - {Id: uploads-are-temporary, Status: Enabled, Prefix: upload/, ExpirationInDays: 7,
              AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}}
+          # A conversion's own folder, jobs/<job>/.  The panel removes it when it has collected the
+          # result;  this is for the one it never got to.
+          - {Id: jobs-are-temporary, Status: Enabled, Prefix: jobs/, ExpirationInDays: 7,
+             AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}}
           - {Id: request-log-by-the-hour, Status: Enabled, Prefix: state/tapq/, ExpirationInDays: 30}
           - {Id: token-backups-by-the-day, Status: Enabled, Prefix: state/store-backup/days/, ExpirationInDays: 35}
 
@@ -634,6 +638,32 @@ Resources:
               - Effect: Allow
                 Action: s3:DeleteObject
                 Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
+              # One conversion, one job (15 December 2026).  The conversion task may read only objects
+              # tagged for its job and write only in its job's folder (IngestTaskRole), so the panel
+              # does the rest.  It tags a job's inputs, among the uploads and the served catalogs, and
+              # takes the tag off afterward;  it may read and change an object's tags there and nothing
+              # else of it by these two actions.
+              - Effect: Allow
+                Action: [s3:GetObjectTagging, s3:PutObjectTagging]
+                Resource:
+                  - !Sub ${Bucket.Arn}/upload/*
+                  - !Sub arn:aws:s3:::${CatalogBucket}/${CatalogPrefix}/*
+              # It writes each job's list of inputs in the job's folder, reads from there what the task
+              # left, and removes the folder once that is collected.
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub ${Bucket.Arn}/jobs/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringLike: {s3:prefix: jobs/*}
+              # And it puts a collection's copied image files where the service hands them out, which
+              # the task itself did until it lost the right to write there.  (A table goes to staging/,
+              # which the panel could write already.)
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
               - Effect: Allow
                 Action: [s3:GetObject, s3:PutObject]
                 Resource: !Sub ${Bucket.Arn}/upload/*
@@ -699,6 +729,8 @@ Resources:
           INGEST_SUBNETS: !Join [',', !Ref SubnetIds]
           INGEST_SG: !Ref IngestSecurityGroup
           INGEST_LOGS: !Ref IngestLogs
+          # The first half of a conversion task's name for itself (aws:userid), by which its job's folder and tags are named.
+          INGEST_ROLE_ID: !GetAtt IngestTaskRole.RoleId
           SIGN_IN: !Ref SignIn
           SIGN_IN_HOST: !Sub ${UsersDomain}.auth.${AWS::Region}.amazoncognito.com
           SIGN_IN_CLIENT: !Ref UsersClient
@@ -764,8 +796,19 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 
-  # What the conversion may touch: it reads an upload or a served catalog,
-  # and writes only to staging.
+  # What the conversion may touch:  the files of its own job, and no others (15 December 2026).
+  # The task reads other people's files, so a file made to take it over must find little in
+  # reach.  Until now it could read every upload and every served catalog, private ones among
+  # them, and write anywhere in staging.
+  #
+  # A job is named as AWS names the task that runs it:  ${aws:userid} is "<this role's id>:<the
+  # task's id>" in a task's own credentials, and IAM puts it into the lines below for each task
+  # as it asks.  (That needs the policy's Version line;  without it the words are read as they
+  # stand and match nothing.)  So one task and another, running at once under this one role,
+  # cannot touch each other's files.  The panel's function tags a job's inputs before the task
+  # reads them, and collects what the task leaves in its folder once it has ended
+  # (prepare_job, collect_job in functions/panel.py).  tests/test_ingest_jobs.py holds this
+  # role to these lines, and the task to the calls they allow.
   IngestTaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -775,34 +818,28 @@ Resources:
       Policies:
         - PolicyName: ingest
           PolicyDocument:
+            Version: '2012-10-17'
             Statement:
+              # Its own folder:  the list of its inputs to read, and its result to write.  It may
+              # not delete, there or anywhere.
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub ${Bucket.Arn}/jobs/${!aws:userid}/*
+              # So that a list not yet written reads as not there, and not as refused.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringLike: {s3:prefix: !Sub 'jobs/${!aws:userid}/*'}
+              # Its inputs, among the uploads and the served catalogs:  only an object the panel
+              # has tagged with this job's name.  It may list neither place.
               - Effect: Allow
                 Action: s3:GetObject
                 Resource:
                   - !Sub ${Bucket.Arn}/upload/*
                   - !Sub arn:aws:s3:::${CatalogBucket}/${CatalogPrefix}/*
-              - Effect: Allow
-                Action: s3:ListBucket
-                Resource: !Sub arn:aws:s3:::${CatalogBucket}
                 Condition:
-                  StringLike: {s3:prefix: [!Sub '${CatalogPrefix}/*', staging/*]}
-              - Effect: Allow
-                Action: s3:ListBucket
-                Resource: !GetAtt Bucket.Arn
-                Condition:
-                  StringLike: {s3:prefix: upload/*}
-              - Effect: Allow
-                Action: [s3:PutObject, s3:DeleteObject]
-                Resource: !Sub arn:aws:s3:::${CatalogBucket}/staging/*
-              # The files of an image collection (MODE=images), copied where the service will hand them out.
-              # It may add;  it may not delete or read back.
-              - Effect: Allow
-                Action: s3:PutObject
-                Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
-              # The report of a full test of a served table (MODE=check), which stores nothing else.
-              - Effect: Allow
-                Action: s3:PutObject
-                Resource: !Sub ${Bucket.Arn}/state/fulltest/*
+                  StringEquals: {s3:ExistingObjectTag/aiab-job: '${aws:userid}'}
 
   IngestSecurityGroup:
     Type: AWS::EC2::SecurityGroup

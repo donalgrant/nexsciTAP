@@ -106,17 +106,35 @@ class FakeS3:
         self.o.pop((Bucket, Key), None)
 
 
+JOB = "AROATEST:0123abcd"           # the task's name for itself, and so for its job (tests/test_ingest_jobs.py)
+OUT = f"jobs/{JOB}/out/"
+
+
+def manifest_for(s3: FakeS3, env: dict) -> dict:
+    """What the panel lists for a job (job_inputs in deploy/panel/functions/panel.py):  the task reads only this."""
+    mode, bucket = env.get("MODE", "convert"), env.get("SRC_BUCKET", "up")
+    main = env.get("SRC_KEY") or env.get("SRC_PREFIX") or ""
+    keys = sorted(k for b, k in s3.o if b == bucket and (k.startswith(main) if main.endswith("/") else k == main))
+    if mode in ("describe", "check"):
+        keys = [k for k in keys if "/" not in k[len(main):] and k.endswith(".parquet")]
+    inputs = [{"role": "table", "bucket": bucket, "key": k, "size": len(s3.o[(bucket, k)]),
+               "name": k[len(main):] if main.endswith("/") else k.rsplit("/", 1)[-1]} for k in keys]
+    return {"job": JOB, "mode": mode, "name": "t", "source": main, "folder": main.endswith("/"), "inputs": inputs}
+
+
 def run(monkeypatch, s3: FakeS3, **env) -> tuple[int, dict]:
-    """One run of the task.  (its exit status, its report read strictly)"""
+    """One run of the task, as one job.  (its exit status, its report read strictly)"""
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda name: s3))
     for name in ("MODE", "NAME", "SRC_KEY", "SRC_PREFIX", "SCHEMA_KEY", "SCHEMA_BUCKET", "RENAME", "ROW_GROUP",
                  "DESCRIPTION", "RA", "DEC", "TASK_MEMORY_MB", "WORK", "WORK_DIR"):
         monkeypatch.delenv(name, raising=False)
-    for k, v in dict(NAME="t", SRC_BUCKET="up", DEST_BUCKET="cat", DEST_PREFIX="staging/t/", **env).items():
+    s3.o[("panel", f"jobs/{JOB}/job.json")] = json.dumps(manifest_for(s3, env)).encode()
+    settings = {k: v for k, v in env.items() if not k.startswith("SRC_")}       # where the inputs are is the manifest's to say
+    for k, v in dict(NAME="t", JOB_BUCKET="panel", JOB_ID=JOB, **settings).items():
         monkeypatch.setenv(k, v)
     with pytest.raises(SystemExit) as done, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         ingest_task.main()
-    return done.value.code, strictly(s3.o[("cat", "staging/t/_report.json")])
+    return done.value.code, strictly(s3.o[("panel", OUT + "_report.json")])
 
 
 def csv_of(rows: int = 3000, more: str = "") -> bytes:
@@ -155,7 +173,7 @@ def test_an_input_with_a_nan_position_is_not_staged_and_its_report_can_be_read(t
         assert report["position"]["raMax"] <= 360 and report["position"]["decMax"] <= 90
     else:
         assert report["ok"] is False and "osition" in report["error"]
-        assert not [k for b, k in s3.o if b == "cat" and k.endswith(".parquet")]
+        assert not [k for b, k in s3.o if b != "up" and k.endswith(".parquet")]
 
 
 # ---- 2.  a HATS tree whose file names leave the folder;  an output folder that starts empty ----
@@ -180,11 +198,11 @@ def test_a_hats_tree_cannot_write_outside_its_folder(good: Path, tmp_path: Path,
     code, report = run(monkeypatch, s3, MODE="convert", SRC_KEY=k, WORK=str(work))
     assert code == 1 and report["ok"] is False and "folder" in report["error"]
     assert not (tmp_path / "deep" / "ESCAPED.parquet").exists() and not (work / "out" / "zz-planted.parquet").exists()
-    assert not [key for b, key in s3.o if b == "cat" and key.endswith(".parquet")]
+    assert not [key for b, key in s3.o if b != "up" and key.endswith(".parquet")]
 
 
 def test_a_run_starts_with_an_empty_output_folder(good: Path, tmp_path: Path, monkeypatch):
-    """Whatever lay in the output folder was checked and staged with the table."""
+    """Whatever lay in the output folder was checked and left with the table, to be staged."""
     work = tmp_path / "w"
     (work / "out").mkdir(parents=True)
     changed(good, work / "out", "SELECT * FROM read_parquet('{src}') ORDER BY hpx29 DESC LIMIT 1", "zz-left-behind.parquet")
@@ -192,7 +210,7 @@ def test_a_run_starts_with_an_empty_output_folder(good: Path, tmp_path: Path, mo
     s3.put("up", "upload/t.csv", csv_of())
     code, report = run(monkeypatch, s3, MODE="convert", SRC_KEY="upload/t.csv", WORK=str(work))
     assert code == 0 and report["ok"] and report["rows"] == 3000
-    assert sorted(key for b, key in s3.o if b == "cat") == ["staging/t/_report.json", "staging/t/part-00.parquet"]
+    assert sorted(key for b, key in s3.o if b == "panel") == [f"jobs/{JOB}/job.json", OUT + "_report.json", OUT + "part-00.parquet"]
 
 
 # ---- 3.  the input's text in the report, bounded ---------------------------------------
@@ -340,17 +358,20 @@ def test_only_the_converters_own_line_is_believed():
 
 # ---- 7.  a run that is killed does not leave the last run's report standing -------------
 
-def test_a_conversion_says_it_is_running_before_it_fetches_anything(tmp_path: Path, monkeypatch):
-    """The report was written only at the end:  a task killed on the way left the earlier staging looking good."""
+def test_a_conversion_writes_nothing_to_staging_itself(tmp_path: Path, monkeypatch):
+    """
+    The report was written only at the end:  a task killed on the way left the earlier staging looking good.  So a
+    report that says "not finished" is written when the task starts;  since the task was held to its own job's files
+    that is the panel's to do (say_running;  tests/test_ingest_jobs.py), and the task leaves staging alone.
+    """
     s3 = FakeS3()
     s3.put("up", "upload/t.csv", csv_of())
-    s3.put("cat", "staging/t/_report.json", json.dumps({"ok": True, "rows": 1, "ended": 5}).encode())
+    earlier = json.dumps({"ok": True, "rows": 1, "ended": 5}).encode()
+    s3.put("cat", "staging/t/_report.json", earlier)
     code, report = run(monkeypatch, s3, MODE="convert", SRC_KEY="upload/t.csv", WORK=str(tmp_path / "w"))
-    first = s3.did[0]
-    assert first[:2] == ("put", "staging/t/_report.json")
-    began = strictly(first[2])
-    assert began["ok"] is False and began["running"] is True and began["error"] and began["name"] == "t"
     assert code == 0 and report["ok"] is True and "running" not in report and report["rows"] == 3000
+    assert {key: v for (b, key), v in s3.o.items() if b == "cat"} == {"staging/t/_report.json": earlier}
+    assert all(d[1].startswith(f"jobs/{JOB}/") for d in s3.did if d[0] in ("put", "upload"))
 
 
 def test_a_check_of_a_served_table_writes_one_report(good: Path, tmp_path: Path, monkeypatch):
@@ -358,7 +379,7 @@ def test_a_check_of_a_served_table_writes_one_report(good: Path, tmp_path: Path,
     s3.put("up", "catalogs/t/part-00.parquet", good / "part-00.parquet")
     code, report = run(monkeypatch, s3, MODE="check", SRC_PREFIX="catalogs/t/", WORK=str(tmp_path / "w"))
     assert code == 0 and report["ok"] and report["rows"] == 6000
-    assert [d[:2] for d in s3.did if d[0] == "put"] == [("put", "staging/t/_report.json")]
+    assert [d[:2] for d in s3.did if d[0] in ("put", "upload")] == [("put", OUT + "_report.json")]
 
 
 # ---- a table the converter got wrong (its "rowid" fault) is caught here -----------------

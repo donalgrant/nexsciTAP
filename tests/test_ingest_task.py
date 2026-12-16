@@ -154,18 +154,25 @@ def test_a_report_names_units_and_ucds_that_are_not_standard(tmp_path: Path):
 
 
 def test_a_served_table_can_be_checked_again_without_storing_anything(converted: Path, tmp_path: Path, monkeypatch):
-    """MODE=check fetches the served files, runs the checks, and writes the report and nothing else."""
+    """MODE=check fetches the served files its job lists, runs the checks, and leaves the report and nothing else."""
+    import io
     import json
     import shutil
     import types
 
     put, deleted = {}, []
+    job = "AROATEST:0123"
+    files = sorted(converted.glob("*.parquet"))
+    manifest = {"job": job, "mode": "check", "name": "t", "source": "catalogs/t/", "folder": True, "inputs": [
+        {"role": "table", "bucket": "cat", "key": f"catalogs/t/{p.name}", "size": p.stat().st_size, "name": p.name} for p in files]}
 
     class S3:
         def get_paginator(self, _):
-            pages = [{"Contents": [{"Key": f"catalogs/t/{p.name}", "Size": p.stat().st_size}
-                                   for p in sorted(converted.glob("*.parquet"))]}]
-            return types.SimpleNamespace(paginate=lambda **kw: pages)
+            raise AssertionError("the task lists no bucket")
+
+        def get_object(self, Bucket, Key, **kw):
+            assert (Bucket, Key) == ("panel", f"jobs/{job}/job.json")
+            return {"Body": io.BytesIO(json.dumps(manifest).encode())}
 
         def download_file(self, bucket, key, to):
             shutil.copy(converted / key.split("/")[-1], to)
@@ -180,15 +187,14 @@ def test_a_served_table_can_be_checked_again_without_storing_anything(converted:
             deleted.append(kw)
 
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda name: S3()))
-    for k, v in dict(MODE="check", NAME="t", SRC_BUCKET="cat", SRC_PREFIX="catalogs/t/", DEST_BUCKET="panel",
-                     DEST_PREFIX="state/fulltest/t/", WORK=str(tmp_path / "work")).items():
+    for k, v in dict(MODE="check", NAME="t", JOB_BUCKET="panel", JOB_ID=job, WORK=str(tmp_path / "work")).items():
         monkeypatch.setenv(k, v)
     with pytest.raises(SystemExit) as done:
         ingest_task.main()
     assert done.value.code == 0 and not deleted
-    assert list(put) == [("panel", "state/fulltest/t/_report.json")]
-    report = json.loads(put[("panel", "state/fulltest/t/_report.json")])
-    assert report["ok"] and report["mode"] == "check" and report["rows"] == 40000
+    assert list(put) == [("panel", f"jobs/{job}/out/_report.json")]
+    report = json.loads(put[("panel", f"jobs/{job}/out/_report.json")])
+    assert report["ok"] and report["mode"] == "check" and report["rows"] == 40000 and report["source"] == "catalogs/t/"
     assert report["searchTest"]["cones"] == 25 and "sample" not in report and "dropped" not in report
 
 

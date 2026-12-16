@@ -31,6 +31,9 @@ only the first:
 
 Uploads arrive in the panel's own bucket, under upload/, and are converted
 by a one-off Fargate task (tools/ingest_task.py in the service's image).
+That task has the use of one job's files only:  the panel tags what it may
+read and collects what it leaves under jobs/<job>/ of the panel's bucket
+(prepare_job, collect_job).
 The panel never deletes a served table:  "remove" moves it to versions/.
 
 Environment:
@@ -101,6 +104,7 @@ INGEST_TASKDEF = os.environ.get('INGEST_TASKDEF', '')
 INGEST_SUBNETS = [x for x in os.environ.get('INGEST_SUBNETS', '').split(',') if x]
 INGEST_SG = os.environ.get('INGEST_SG', '')
 INGEST_LOGS = os.environ.get('INGEST_LOGS', '')
+INGEST_ROLE_ID = os.environ.get('INGEST_ROLE_ID', '')       # the conversion task's role, as AWS names it in a task's identity
 SIGN_IN = os.environ.get('SIGN_IN', 'required') != 'off'
 SIGN_IN_HOST = os.environ.get('SIGN_IN_HOST', '')
 SIGN_IN_CLIENT = os.environ.get('SIGN_IN_CLIENT', '')
@@ -2183,44 +2187,408 @@ def compare_with_served(folder, report):
     return value
 
 
+LIVE = ('PROVISIONING', 'PENDING', 'RUNNING', 'STARTING')
+
+
 def ingests():
-    """The conversion tasks the panel has started, newest first, with how each stands now."""
+    """
+    The conversion tasks the panel has started, newest first, with how each stands now.
+
+    A task that has ended has left its result in its job's folder (jobs/<job>/), where the panel
+    collects it from (collect_job, as a second run of this function).  Until that is done the
+    conversion is still shown as running, so nothing is published or started over a half-moved result.
+    """
     held = load_state('ingests', {}).get('list', [])
-    live = [i for i in held if i.get('status') in ('PROVISIONING', 'PENDING', 'RUNNING', 'STARTING')]
+    live = [i for i in held if i.get('status') in LIVE]
     # A place taken for a task that was never named (run_ingest was cut off between the two) is given up after a while.
     unnamed = [i for i in live if not i.get('task')]
-    live = [i for i in live if i.get('task')]
     stale = {i.get('id') for i in unnamed if time.time() - i.get('started', 0) > PLACE_WITHOUT_TASK}
     if stale:
         held = change_state('ingests', lambda d: {'list': [i for i in d.get('list', []) if i.get('id') not in stale or i.get('task')]},
                             {})['list']
+    live = [i for i in live if i.get('task') and not i.get('exit')]
     if live:
         try:
             got = aws('ecs').describe_tasks(cluster=INGEST_CLUSTER, tasks=[i['task'] for i in live])
             by_arn = {t['taskArn']: t for t in got.get('tasks', [])}
+            learned = {}
             for i in live:
                 t = by_arn.get(i['task'])
-                if not t:
-                    i['status'] = 'GONE'
+                box = ((t or {}).get('containers') or [{}])[0]
+                code = box.get('exitCode')
+                # Its container has ended once it has an exit code, some seconds before AWS calls the task stopped.
+                if t and t['lastStatus'] != 'STOPPED' and code is None:
+                    learned[i['task']] = {'status': 'STARTING' if t['lastStatus'] in ('PROVISIONING', 'PENDING', 'ACTIVATING') else 'RUNNING'}
                     continue
-                if t['lastStatus'] == 'STOPPED':
-                    code = (t.get('containers') or [{}])[0].get('exitCode')
-                    i['status'] = 'STAGED' if code == 0 else 'FAILED'
-                    i['ended'] = (t.get('stoppedAt') or now()).timestamp()
-                    if i.get('what') == 'check':
-                        said = full_test(i['folder']) or {}
-                        record('panel', 'full-test-result', {'table': i['folder'], 'result': 'passed' if code == 0 else 'FAILED',
-                                                             'why': said.get('error')})
-                    if code != 0:
-                        i['reason'] = t.get('stoppedReason') or (t.get('containers') or [{}])[0].get('reason') or ''
+                at = (t.get('stoppedAt') or now()).timestamp() if t else time.time()
+                reason = ((t or {}).get('stoppedReason') or box.get('reason') or '') if code != 0 else ''
+                if i.get('job'):
+                    # How it ended is noted;  it is finished once its result has been collected.
+                    learned[i['task']] = {'status': 'RUNNING', 'exit': {'code': code, 'reason': str(reason)[:300], 'at': at, 'gone': not t}}
+                elif not t:             # (one started before a conversion had a job of its own staged its result itself)
+                    learned[i['task']] = {'status': 'GONE'}
                 else:
-                    i['status'] = 'STARTING' if t['lastStatus'] in ('PROVISIONING', 'PENDING', 'ACTIVATING') else 'RUNNING'
-            learned = {i['task']: i for i in live}
-            held = change_state('ingests', lambda d: {'list': [learned.get(i['task'], i) for i in d.get('list', [])][-50:]},
-                                {})['list']
+                    learned[i['task']] = dict({'status': 'STAGED' if code == 0 else 'FAILED', 'ended': at},
+                                              **({'reason': reason} if code != 0 else {}))
+
+            def learn(d):
+                # Only what was learned, and only of a conversion still running:  the list is also written by the
+                # run that collects a result, and an older reading must not undo what that one has noted.
+                for i in d.get('list', []):
+                    new = learned.get(i.get('task'))
+                    if new and i.get('status') in LIVE and not i.get('exit'):
+                        i.update(new)
+                return {'list': d.get('list', [])[-50:]}
+            held = change_state('ingests', learn, {})['list']
         except ClientError as e:
             print(f'ingests: {e!r}')
+    try:
+        held = ask_to_collect(held)
+    except Exception as e:
+        print(f'ingests: the collecting of a result could not be asked for: {e!r}')
     return list(reversed(held))[:15]
+
+
+# ---- one conversion, one job:  its own files and no others ------------------
+#
+# The conversion task reads other people's files, so it is given the use of one job's files only
+# (IngestTaskRole in the stack).  A job is named as AWS names the task that runs it, "<the role's
+# id>:<the task's id>".  The task may write only under jobs/<job>/ of the panel's bucket, and may
+# read only objects tagged aiab-job=<job>.  So the panel tags the inputs and then says what they
+# are in jobs/<job>/job.json (prepare_job);  and when the task has ended, the panel moves what it
+# left to where it belongs, removes the folder and takes the tags off (collect_job).
+
+JOBS = 'jobs/'
+JOB_TAG = 'aiab-job'
+INPUTS_MOST = 5000              # objects one conversion reads;  tools/ingest_task.py refuses more
+COLLECT_ASK_AGAIN = 60          # seconds before a collection that was asked for and did not start is asked for again
+COLLECT_TRIES = 3
+JOB_REPORT_MOST = 2_000_000     # bytes of a task's report that are read (it writes at most half of that)
+TABLE_FILE = re.compile(r'[A-Za-z0-9._=-]+\.parquet')      # the only names a table's files may have (tools/ingest_task.py)
+STILL_RUNNING = 'This conversion has not finished:  it is still running, or it was stopped before it could say how it went.'
+
+
+def job_of(task):
+    """The name of the job a task runs:  what the task's own credentials say it is (aws:userid)."""
+    return f"{INGEST_ROLE_ID}:{task.split('/')[-1]}"
+
+
+def second_run(payload):
+    """Hand work that may take longer than a page waits to a second run of this function."""
+    aws('lambda').invoke(FunctionName=os.environ['AWS_LAMBDA_FUNCTION_NAME'], InvocationType='Event',
+                         Payload=json.dumps(payload).encode())
+
+
+def some_keys(prefix, bucket, most):
+    """The objects under a prefix, and no more than `most` + 1 of them however many there are."""
+    out = []
+    for page in aws('s3').get_paginator('list_objects_v2').paginate(Bucket=bucket, Prefix=prefix):
+        out.extend(o for o in page.get('Contents', []) if not o['Key'].endswith('/'))
+        if len(out) > most:
+            break
+    return out[:most + 1]
+
+
+def job_inputs(env):
+    """
+    What one conversion reads, from the settings it is started with:  each object's bucket, key, size, its
+    name below its folder, and what it is for ("role").  Listed by the panel, since the task may list nothing.
+    """
+    mode, bucket = env.get('MODE') or 'convert', env.get('SRC_BUCKET') or ''
+    out = []
+
+    def one(b, key, role):
+        try:
+            head = aws('s3').head_object(Bucket=b, Key=key)
+        except Exception:
+            raise Refused(f'{key} is not there to be read.  Upload it again.')
+        out.append({'role': role, 'bucket': b, 'key': key, 'size': int(head['ContentLength']), 'name': key.rsplit('/', 1)[-1]})
+
+    def folder(prefix, role, wanted=lambda name: True):
+        found = [o for o in some_keys(prefix, bucket, INPUTS_MOST + len(out)) if wanted(o['Key'][len(prefix):])]
+        out.extend({'role': role, 'bucket': bucket, 'key': o['Key'], 'size': int(o['Size']), 'name': o['Key'][len(prefix):],
+                    'etag': str(o.get('ETag') or '').strip('"')} for o in found)
+
+    main = str(env.get('SRC_KEY') or '') if mode in ('convert', 'images') else str(env.get('SRC_PREFIX') or '')
+    if mode in ('describe', 'check'):
+        folder(main, 'table', lambda name: '/' not in name and name.endswith('.parquet'))
+    elif main.endswith('/'):
+        folder(main, 'image' if mode == 'images' else 'table')
+    elif main:
+        one(bucket, main, 'urls' if mode == 'images' else 'table')
+    if not out:
+        raise Refused('There is nothing there to convert or to test.')
+    if env.get('SCHEMA_KEY'):
+        one(env.get('SCHEMA_BUCKET') or bucket, env['SCHEMA_KEY'], 'schema')
+    if env.get('MAPPING_KEY'):
+        one(bucket, env['MAPPING_KEY'], 'mapping')
+    if len(out) > INPUTS_MOST:
+        raise Refused(f'That is more than {INPUTS_MOST:,} files, the most one conversion reads.  Put fewer files in the folder '
+                      '(a catalog in fewer, larger files;  an image collection in parts).')
+    return out
+
+
+def tag_inputs(inputs, job, on=True):
+    """
+    Let one job read these objects, or (on=False) end that:  the tag aiab-job=<job> is what the task's
+    role asks of an object it reads.  An object's other tags are kept.  Returns how many were changed.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    s3 = aws('s3')
+    others = {i.get('job') for i in load_state('ingests', {}).get('list', [])
+              if i.get('job') and i.get('status') in LIVE and not i.get('exit')} - {job}
+
+    def one(i):
+        try:
+            tags = s3.get_object_tagging(Bucket=i['bucket'], Key=i['key']).get('TagSet', [])
+        except Exception:
+            if on:
+                raise
+            return 0                    # gone since (an upload that expired, a file a publish replaced):  nothing to take off
+        held = next((t['Value'] for t in tags if t['Key'] == JOB_TAG), None)
+        rest = [t for t in tags if t['Key'] != JOB_TAG]
+        if on:
+            if held == job:
+                return 0
+            if held in others:
+                raise Refused(f"{i['key']} is being read by another conversion or test.  Start this one once that has finished.")
+            s3.put_object_tagging(Bucket=i['bucket'], Key=i['key'], Tagging={'TagSet': rest + [{'Key': JOB_TAG, 'Value': job}]})
+        elif held == job:
+            s3.put_object_tagging(Bucket=i['bucket'], Key=i['key'], Tagging={'TagSet': rest})
+        else:
+            return 0
+        return 1
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return sum(pool.map(one, inputs))
+
+
+def say_running(folder, job, env, images=None):
+    """
+    The report staging holds while a conversion runs.  Written when the task is started:  a task that is
+    killed on the way leaves no report at its end, and the report of an earlier ingest, with its files,
+    would go on saying all is well.  (The task wrote this itself until it lost the right to write here.)
+    """
+    report = {'ok': False, 'running': True, 'error': STILL_RUNNING, 'name': folder, 'mode': env.get('MODE') or 'convert',
+              'started': time.time(), 'notes': [], 'source': env.get('SRC_KEY') or env.get('SRC_PREFIX') or '', 'job': job}
+    if images:
+        report['images'] = {'folder': images['folder']}     # where its files will be, for a discard to find any that got there
+    aws('s3').put_object(Bucket=CATALOG_BUCKET, Key=f'staging/{folder}/_report.json', Body=json.dumps(report).encode(),
+                         ContentType='application/json')
+
+
+def prepare_job(p):
+    """
+    Make one job's inputs readable to its task, then say what they are.  The manifest is written last:
+    it is what the task waits for.  If the inputs cannot be made ready the manifest says why, and the
+    task ends at once with that as its error.  (A second run of this function, started by run_ingest.)
+    """
+    job, env = p['job'], p.get('env') or {}
+    main = env.get('SRC_KEY') or env.get('SRC_PREFIX') or ''
+    manifest = {'job': job, 'mode': env.get('MODE') or 'convert', 'name': p.get('folder'), 'made': time.time(), 'source': main,
+                'folder': main.endswith('/'), 'inputs': []}
+    if p.get('images'):
+        manifest['images'] = p['images']
+    try:
+        manifest['inputs'] = job_inputs(env)
+        tag_inputs(manifest['inputs'], job)
+    except Exception as e:
+        print(f'prepare_job: {job}: {e!r}')
+        manifest['error'] = (str(e) if isinstance(e, Refused) else
+                             f'The files of this conversion could not be made ready for it to read ({type(e).__name__}).  Start it again.')[:500]
+    aws('s3').put_object(Bucket=STATE_BUCKET, Key=f'{JOBS}{job}/job.json', Body=json.dumps(manifest).encode(),
+                         ContentType='application/json')
+    return {'job': job, 'inputs': len(manifest['inputs']), 'error': manifest.get('error')}
+
+
+def ask_to_collect(held):
+    """
+    Start the collecting of every result that waits for it (collect_job, as a second run), and give up
+    on one that could not be collected in several tries.  Returns the list of conversions as it is then.
+    """
+    t = time.time()
+
+    def free(i):            # no run is collecting it now:  none runs longer than the function's own limit
+        return t - (i.get('collecting') or 0) > MOVE_LIMIT
+
+    def due(i):
+        return bool(i.get('job') and i.get('exit') and not i.get('cleaned') and free(i) and i.get('tries', 0) < COLLECT_TRIES
+                    and t - (i.get('asked') or 0) > COLLECT_ASK_AGAIN)
+
+    def lost(i):
+        return bool(i.get('job') and i.get('exit') and i.get('status') in LIVE and free(i) and i.get('tries', 0) >= COLLECT_TRIES)
+
+    if not any(due(i) or lost(i) for i in held):
+        return held
+    asked = []
+
+    def ask(d):
+        asked.clear()
+        for i in d.get('list', []):
+            if lost(i):
+                i.update(status='FAILED', ended=t, reason=i.get('reason') or 'Its result could not be collected.  Start it again.')
+            elif due(i):
+                i['asked'] = t
+                asked.append(i['id'])
+        return d
+    held = change_state('ingests', ask, {}).get('list', [])
+    for entry in asked:
+        second_run({'collect': entry})
+    return held
+
+
+def _note(entry, **change):
+    def note(d):
+        for i in d.get('list', []):
+            if i.get('id') == entry:
+                i.update(change)
+        return d
+    change_state('ingests', note, {})
+
+
+def collect_job(entry):
+    """
+    Bring in what an ended conversion left (a second run of this function, started by ingests()):  its
+    result to where it belongs, then its folder removed and the tags taken off its inputs.  One run at a
+    time does this for a job, and every step can be made again, so a run that dies half way is made up
+    for by the next.
+    """
+    t, mine = time.time(), {}
+
+    def claim(d):
+        mine.clear()
+        for i in d.get('list', []):
+            if (i.get('id') == entry and i.get('job') and i.get('exit') and not i.get('cleaned')
+                    and t - (i.get('collecting') or 0) > MOVE_LIMIT and i.get('tries', 0) < COLLECT_TRIES):
+                i.update(collecting=t, tries=i.get('tries', 0) + 1)
+                mine.update(i)
+                return d
+        return None
+    change_state('ingests', claim, {})
+    if not mine:
+        return {'collected': False}
+    try:
+        if mine.get('status') in LIVE:
+            ended = collect_result(mine)
+            _note(entry, **ended)           # it is finished from here on;  what follows is tidying
+        clean_job(mine)
+        _note(entry, cleaned=True, collecting=None)
+    except Exception as e:
+        print(f"collect_job: {mine.get('folder')}, {mine.get('job')}: {e!r}")
+        _note(entry, collecting=None)       # to be tried again (ask_to_collect)
+        return {'collected': False, 'error': str(e)[:300]}
+    return {'collected': True}
+
+
+def job_report(home):
+    """
+    The report a task left in its job's folder:  None if it left none, and a failed one if what it left is no report.
+    (Whether it is there is asked by listing:  a read of what is not there may be answered as refused, not as missing.)
+    """
+    key = home + 'out/_report.json'
+    if not any(o['Key'] == key for o in keys_under(key, STATE_BUCKET)):
+        return None
+    body = aws('s3').get_object(Bucket=STATE_BUCKET, Key=key)['Body'].read(JOB_REPORT_MOST + 1)
+    try:
+        report = json.loads(body) if len(body) <= JOB_REPORT_MOST else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return {'ok': False, 'error': 'The conversion left a report that cannot be read.', 'notes': []}
+    return report
+
+
+def _copy_all(pairs, already=None):
+    """
+    Copy objects of the panel's bucket into the catalog bucket:  [(from, to, bytes)].  `already` is a folder
+    nothing else writes:  what a run that died has brought there need not be brought again.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    s3 = boto3.client('s3')
+    have = {o['Key']: o['Size'] for o in keys_under(already)} if already and pairs else {}
+
+    def one(pair):
+        src, to, size = pair
+        if have.get(to) != size:
+            s3.copy({'Bucket': STATE_BUCKET, 'Key': src}, CATALOG_BUCKET, to, ExtraArgs=NO_TAGS)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(one, pairs))
+
+
+def collect_result(i):
+    """
+    Put what a conversion's task left where it belongs, and return how the conversion ended.  A table
+    goes to staging (emptied first;  its report goes in last, so that a result moved in part never looks
+    whole), copied image files to the folder chosen for them when the task was started, a full test's
+    report to the panel's own state.  What the task left is the task's word:  only files named as a
+    table's files are, and only the ones its report lists, are taken, and where the image files go is
+    the panel's own note, not the report's.
+    """
+    folder, home, what, ended = i['folder'], f"{JOBS}{i['job']}/", i.get('what'), i.get('exit') or {}
+    report = job_report(home)
+    ok = bool(report and report.get('ok') is True and (ended.get('code') == 0 or ended.get('gone')))
+    if report and report.get('ok') and not ok:
+        report.update(ok=False, error='The conversion task ended with an error after it had written its report, so its result is not used.')
+    if report is not None:
+        report.pop('running', None)
+
+    left = []
+    if ok and what != 'check':
+        out = home + 'out/'
+        left = [(o['Key'], o['Key'][len(out):], o['Size']) for o in keys_under(out, STATE_BUCKET) if TABLE_FILE.fullmatch(o['Key'][len(out):])]
+        said = {str(f.get('name')): f.get('bytes') for f in report.get('files') or [] if isinstance(f, dict)}
+        if not left or {name: size for _, name, size in left} != said:
+            ok = False
+            report.update(ok=False, error='The files the conversion left are not the files its report lists, so nothing was staged.')
+
+    if report is not None and isinstance(report.get('images'), dict):
+        if ok and i.get('images'):
+            report['images']['folder'] = i['images']
+        else:
+            report['images'].pop('folder', None)        # nothing was put there
+
+    if what == 'check':
+        if report is not None:
+            save_state(f'fulltest/{folder}/_report', report)
+        record('panel', 'full-test-result', {'table': folder, 'result': 'passed' if ok else 'FAILED',
+                                             'why': (report or {}).get('error') or (None if ok else 'The test stopped before it could report.')})
+    else:
+        if ok:
+            # Staging holds this ingest and nothing from an earlier one;  the report there still says "not finished".
+            empty_folder(f'staging/{folder}/', keep=('_report.json',))
+            _copy_all([(key, f'staging/{folder}/{name}', size) for key, name, size in left])
+            if i.get('images'):
+                src = home + 'images/'
+                files = [(o['Key'], o['Key'][len(src):], o['Size']) for o in keys_under(src, STATE_BUCKET)]
+                files = [f for f in files if '\\' not in f[1] and '\x00' not in f[1] and all(part not in ('', '.', '..') for part in f[1].split('/'))]
+                _copy_all([(key, i['images'] + name, size) for key, name, size in files], already=i['images'])
+        if report is not None:
+            aws('s3').put_object(Bucket=CATALOG_BUCKET, Key=f'staging/{folder}/_report.json', Body=json.dumps(report).encode(),
+                                 ContentType='application/json')
+    out = {'status': 'STAGED' if ok else 'GONE' if ended.get('gone') and report is None else 'FAILED', 'ended': ended.get('at') or time.time()}
+    if not ok:
+        out['reason'] = ended.get('reason') or ('' if report is not None else 'It stopped before it could say how it went.')
+    return out
+
+
+def clean_job(i):
+    """Take the job's tag off what it read, and remove its folder.  The manifest lists what was tagged."""
+    job, home = i['job'], f"{JOBS}{i['job']}/"
+    found, listed = [o['Key'] for o in keys_under(home, STATE_BUCKET)], []
+    if home + 'job.json' in found:
+        try:
+            listed = json.loads(aws('s3').get_object(Bucket=STATE_BUCKET, Key=home + 'job.json')['Body'].read()).get('inputs')
+        except (ValueError, AttributeError):
+            pass
+    listed = listed if isinstance(listed, list) else []
+    # The task can write in its own folder, the manifest too:  only objects of the two places inputs come from are looked at.
+    places = ((STATE_BUCKET, 'upload/'), (CATALOG_BUCKET, CATALOG_PREFIX + '/'))
+    inputs = [x for x in listed[:INPUTS_MOST + 2] if isinstance(x, dict) and isinstance(x.get('key'), str)
+              and any(x.get('bucket') == b and x['key'].startswith(p) for b, p in places)]
+    tag_inputs(inputs, job, on=False)
+    for key in sorted(found, key=lambda k: k == home + 'job.json'):     # the manifest last:  it says what is still tagged
+        aws('s3').delete_object(Bucket=STATE_BUCKET, Key=key)
 
 
 INCOMING = 'upload/incoming/'
@@ -2263,11 +2631,28 @@ def upload_slot(body):
     return {'key': key, 'url': url}
 
 
+# What the task is told in its environment.  Where its inputs are it learns from its job's manifest, not from here.
+TASK_SETTINGS = ('MODE', 'NAME', 'DESCRIPTION', 'RA', 'DEC', 'RENAME', 'ROW_GROUP', 'COLLECTION', 'CALIB_LEVEL', 'SKIP_BAD')
+SOURCE_SETTINGS = ('MODE', 'SRC_BUCKET', 'SRC_KEY', 'SRC_PREFIX', 'SCHEMA_BUCKET', 'SCHEMA_KEY', 'MAPPING_KEY')
+
+
 def run_ingest(folder, env, who, what):
     ingests()
-    # A conversion writes the folder's staging, which a publish under way is reading.
+    # A conversion's result goes to the folder's staging, which a publish under way is reading.
     if what != 'check' and being_moved(folder, load_state('moves', {}).get('list', [])):
         raise Refused(f'{folder} is being published or moved.  Start the conversion once that has finished.')
+    if not INGEST_ROLE_ID:
+        raise Refused('The panel does not know the role its conversion task runs under (INGEST_ROLE_ID), so it cannot say which '
+                      'files a conversion may read.  Deploy the panel again.')
+    env = dict(env, NAME=folder)
+    job_inputs(env)             # refused here, before a task is started, if there is nothing to read or too much
+    images = None
+    if env.get('MODE') == 'images' and str(env.get('SRC_KEY') or '').endswith('/'):
+        # Where the copied files will be served from is chosen now:  the table gives each file's address there.
+        if not SERVICE_URL:
+            raise Refused("The service's address is needed to say where the copied files will be handed out.")
+        at = stamp()
+        images = {'folder': f'images/{folder}/{at}/', 'base': f'{SERVICE_URL}/data/{folder}/{at}'}
 
     # The place is taken before the task is started, and in the same step as the look for another's:
     # until 14 December 2026 it was noted only afterward, so two requests at once both started a task,
@@ -2285,14 +2670,14 @@ def run_ingest(folder, env, who, what):
     def give_back(d):
         return {'list': [i for i in d.get('list', []) if i.get('id') != started['id']]}
 
-    env = dict({'DEST_BUCKET': CATALOG_BUCKET, 'DEST_PREFIX': f'staging/{folder}/'}, **env, NAME=folder)
+    settings = dict({k: env[k] for k in TASK_SETTINGS if env.get(k) not in (None, '')}, JOB_BUCKET=STATE_BUCKET)
     try:
         r = aws('ecs').run_task(
             cluster=INGEST_CLUSTER, taskDefinition=INGEST_TASKDEF, launchType='FARGATE', count=1,
             networkConfiguration={'awsvpcConfiguration': {
                 'subnets': INGEST_SUBNETS, 'securityGroups': [INGEST_SG], 'assignPublicIp': 'ENABLED'}},
             overrides={'containerOverrides': [{'name': 'ingest', 'environment': [
-                {'name': k, 'value': str(v)} for k, v in env.items() if v not in (None, '')]}]},
+                {'name': k, 'value': str(v)} for k, v in settings.items()]}]},
             propagateTags='TASK_DEFINITION')
     except Exception:
         change_state('ingests', give_back, {})
@@ -2301,15 +2686,21 @@ def run_ingest(folder, env, who, what):
         change_state('ingests', give_back, {})
         raise Refused('The conversion task could not be started: ' + json.dumps(r.get('failures', []))[:300])
     task = r['tasks'][0]['taskArn']
+    job = job_of(task)
 
     def name_it(d):
         for i in d.get('list', []):
             if i.get('id') == started['id']:
-                i['task'] = task
+                i.update(task=task, job=job, **({'images': images['folder']} if images else {}))
         return d
     change_state('ingests', name_it, {})
     record(who, what, {'table': folder, 'task': task.split('/')[-1], 'source': env.get('SRC_KEY') or env.get('SRC_PREFIX'),
                        **{k: env[k] for k in ('RENAME', 'ROW_GROUP') if env.get(k)}})
+    if what != 'check':
+        say_running(folder, job, env, images)
+    # The task takes tens of seconds to start, and then waits for the list of what it may read.
+    second_run({'prepare': {'job': job, 'folder': folder, 'images': images,
+                            'env': {k: env[k] for k in SOURCE_SETTINGS if env.get(k) not in (None, '')}}})
     return {'folder': folder, 'task': task.split('/')[-1]}
 
 
@@ -2545,7 +2936,10 @@ def let_go(move, status='DONE', error=None):
 
 
 def converting(folder):
-    """Is a conversion writing this folder's staging now?  (A full test only reads the served files.)"""
+    """
+    Is a conversion's result on its way to this folder's staging?  (A full test only reads the served files.)
+    A conversion counts as running until its result has been collected.
+    """
     ingests()
     return any(i['folder'] == folder and i.get('status') in ('STARTING', 'RUNNING') and i.get('what') != 'check'
                for i in load_state('ingests', {}).get('list', []))
@@ -2622,6 +3016,9 @@ def start_move(action, folder, who, **more):
     return {'started': action, 'folder': folder}
 
 
+NO_TAGS = {'TaggingDirective': 'REPLACE'}
+
+
 def copy_folder(src, dst, src_bucket=None):
     """Copy the Parquet files directly under src to dst, and its access label; returns their names."""
     s3 = boto3.client('s3')
@@ -2632,7 +3029,9 @@ def copy_folder(src, dst, src_bucket=None):
         name = o['Key'][len(src):]
         if '/' in name or not (name.endswith('.parquet') or name == ACCESS_FILE):
             continue
-        s3.copy({'Bucket': src_bucket or CATALOG_BUCKET, 'Key': o['Key']}, CATALOG_BUCKET, dst + name)
+        # (Without its tags:  a file being read by a conversion or a full test carries that job's tag, which
+        # is not for the copy, and copying a tag takes a permission the panel does not have on these folders.)
+        s3.copy({'Bucket': src_bucket or CATALOG_BUCKET, 'Key': o['Key']}, CATALOG_BUCKET, dst + name, ExtraArgs=NO_TAGS)
         names.append(name)
     return names
 
@@ -3068,8 +3467,7 @@ def start_full_test(folder, who):
     here = f'{CATALOG_PREFIX}/{folder}/'
     if not keys_under(here)[:1]:
         raise Refused(f'There is no served folder named {folder}.')
-    return run_ingest(folder, {'MODE': 'check', 'SRC_BUCKET': CATALOG_BUCKET, 'SRC_PREFIX': here,
-                               'DEST_BUCKET': STATE_BUCKET, 'DEST_PREFIX': f'state/fulltest/{folder}/'}, who, 'check')
+    return run_ingest(folder, {'MODE': 'check', 'SRC_BUCKET': CATALOG_BUCKET, 'SRC_PREFIX': here}, who, 'check')
 
 
 def ask_again(folder, who):
@@ -4627,8 +5025,9 @@ def signed_in(headers):
 def tick():
     """The timer: keep the schedule, give the service back once it answers, run the canary."""
     out = {}
+    # (ingests:  a conversion that ended with nobody looking at the Datasets tab has its result collected all the same.)
     for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch),
-                       ('sessions', sweep_sessions), ('backup', backup_store)):
+                       ('sessions', sweep_sessions), ('backup', backup_store), ('ingests', lambda: len(ingests()))):
         try:
             out[name] = step()
         except Exception as e:
@@ -4647,6 +5046,10 @@ def handler(event, context):
         return tick()
     if event.get('move'):
         return do_move(event['move'])
+    if event.get('prepare'):
+        return prepare_job(event['prepare'])
+    if event.get('collect'):
+        return collect_job(event['collect'])
 
     http = event.get('requestContext', {}).get('http', {})
     headers = {k.lower(): v for k, v in (event.get('headers') or {}).items()}

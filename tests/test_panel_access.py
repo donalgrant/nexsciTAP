@@ -77,7 +77,7 @@ def test_the_label_goes_with_a_folder_that_is_moved(bucket, monkeypatch):
     panel, b, _ = bucket
     panel.write_label('hops', ['hops_team'])
     copied = []
-    monkeypatch.setattr(panel.boto3, 'client', lambda name: type('S3', (), {'copy': lambda self, src, bkt, key: copied.append(key)})(),
+    monkeypatch.setattr(panel.boto3, 'client', lambda name: type('S3', (), {'copy': lambda self, src, bkt, key, **kw: copied.append(key)})(),
                         raising=False)
     names = panel.copy_folder('catalogs/hops/', 'hidden/hops/')
     assert sorted(names) == ['_access.json', 'a.parquet']

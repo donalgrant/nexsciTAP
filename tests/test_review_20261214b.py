@@ -33,7 +33,7 @@ def store(panel, monkeypatch):
         log.append(('delete', Key))
         delete(Bucket, Key)
 
-    def copy(self, src, bkt, key):
+    def copy(self, src, bkt, key, **kw):
         log.append(('copy', key))
         b.objects[key] = b.objects[src['Key']]
     b.put_object, b.delete_object = put_object, delete_object
