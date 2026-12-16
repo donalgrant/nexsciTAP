@@ -487,6 +487,11 @@ VIEW.People = async function (fresh) {
     document.querySelectorAll('[data-presend]').forEach((b) => { b.onclick = () => {
       if (confirm(`Send ${b.dataset.presend} the invitation again, with a new temporary password?`)) act({action: 'people', do: 'resend', email: b.dataset.presend}, (o) => `Invitation sent again to ${o.reinvited}.`);
     }; });
+    document.querySelectorAll('[data-papp]').forEach((b) => { b.onclick = () => {
+      const email = b.dataset.papp;
+      if (prompt(`Take off the authenticator app of ${email}, for a lost phone?  Their sign-ins end, and at the next one they add a new app.  Their access tokens go on working.\n\nUntil they have added it, their password alone lets someone in:  be sure that it is they who ask, and have them do it at once.\n\nType their email address to confirm.`) !== email) { toast('Not changed.'); return; }
+      act({action: 'people', do: 'newapp', email, confirm: email}, (o) => `${o.newapp} adds a new authenticator at the next sign-in.`);
+    }; });
     document.querySelectorAll('[data-premove]').forEach((b) => { b.onclick = () => {
       const email = b.dataset.premove;
       if (prompt(`Remove ${email}?  Their account goes, and every token of theirs is revoked.  This cannot be undone.\n\nType their email address to confirm.`) !== email) { toast('Not removed.'); return; }
@@ -513,7 +518,7 @@ VIEW.People = async function (fresh) {
     p.people.map((x) => `<tr><td class="mono">${esc(x.email)}</td><td>${esc(PERSON_STATE[x.status] || x.status)}${x.enabled ? '' : ' <span class="warnText">(disabled)</span>'}</td>` +
       `<td class="mono">${esc(x.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="num">${count[x.email] || 0}</td><td class="note" style="white-space:nowrap">${ymd(x.created)}</td>` +
       `<td style="white-space:nowrap"><button class="sm" data-pgroups="${esc(x.email)}" data-now="${esc(x.groups.join(' '))}">Groups</button>` +
-      `${x.status === 'FORCE_CHANGE_PASSWORD' ? ` <button class="sm" data-presend="${esc(x.email)}">Invite again</button>` : ''} <button class="sm" data-premove="${esc(x.email)}">Remove</button></td></tr>`).join('') + '</table></div>'
+      `${x.status === 'FORCE_CHANGE_PASSWORD' ? ` <button class="sm" data-presend="${esc(x.email)}">Invite again</button>` : ` <button class="sm" data-papp="${esc(x.email)}">New authenticator</button>`} <button class="sm" data-premove="${esc(x.email)}">Remove</button></td></tr>`).join('') + '</table></div>'
     : '<p class="note">No one has an account yet.</p>';
   const tokens = p.tokens.length ? '<div class="scroll"><table><tr><th>Owner</th><th>Name</th><th>Groups</th><th>Made</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
     p.tokens.map((t) => `<tr><td class="mono">${esc(t.user)}</td><td>${esc(t.name)}</td><td class="mono">${esc((t.groups || []).join(', '))}</td><td class="note" style="white-space:nowrap">${ymd(t.made)}</td>` +

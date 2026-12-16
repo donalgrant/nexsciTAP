@@ -4479,7 +4479,7 @@ def _set_groups(username, email, groups, new=False):
 
 
 def people_control(body, who):
-    """{"action": "people", "do": invite | resend | groups | remove | revoke | endsession | delgroup, ...}"""
+    """{"action": "people", "do": invite | resend | newapp | groups | remove | revoke | endsession | delgroup, ...}"""
     if not PEOPLE_POOL or not TOKEN_STORE:
         raise Refused('This panel is not told of the people\'s pool or the store of tokens (PeoplePool, TokenStore).')
     do = body.get('do')
@@ -4548,6 +4548,30 @@ def people_control(body, who):
                                DesiredDeliveryMediums=['EMAIL'])
         record(who, 'people', {'reinvited': email})
         return {'reinvited': email}
+    if do == 'newapp':
+        # A lost phone.  Turning the preference off does nothing where the pool requires a second
+        # factor (tried, 16 December 2026):  the app itself is deleted, and the person adds another
+        # at their next sign-in.  Until they do, the password alone is enough to add one.
+        if body.get('confirm') != email:
+            raise Refused('To have a person add a new authenticator, confirm with their email address.')
+        try:
+            pool.admin_delete_software_token(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        except Exception as e:
+            if getattr(e, 'response', {}).get('Error', {}).get('Code') == 'ResourceNotFoundException':
+                raise Refused(f'{email} has no authenticator;  their next sign-in can add one.')
+            raise
+        # Whoever holds the lost phone may hold a sign-in too:  those end, and the browsers with them.
+        # Their access tokens stay, since scripts use them;  each can be revoked in the tab.
+        pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        at, ended = int(time.time()), set()
+
+        def end(held):
+            gone = [k for k, v in held if isinstance(v, dict) and v.get('user') == email and not k.startswith(TOKEN_KEY)]
+            ended.update(k for k in gone if k.startswith(SESSION_KEY))
+            return ([] if _marked(held, email, at) else [(stale_key(email), str(at))]), gone
+        tokens_update(end)
+        record(who, 'people', {'authenticator taken off': email, 'sessions': len(ended)})
+        return {'newapp': email, 'sessions': len(ended)}
     if do == 'groups':
         groups = _groups_asked(body)
         changed = _set_groups(person['username'], email, groups)

@@ -352,3 +352,44 @@ def test_a_restore_changes_nothing_that_is_there_and_takes_only_tokens(backed):
     state['store-backup/latest'] = json.dumps(snap)
     assert panel.people_control({'do': 'restoretokens', 'confirm': 'restore'}, 'me')['restored'] == 0
     assert list(kvs.items) == ['t-' + 'aa' * 32] and json.loads(kvs.items['t-' + 'aa' * 32])['groups'] == ['new']
+
+
+# ---- a lost phone (the required second factor, 16 December 2026) ----------------------------------
+
+class NoApp(Exception):
+    response = {'Error': {'Code': 'ResourceNotFoundException'}}
+
+
+def test_a_lost_phone_takes_the_app_off_and_ends_the_sign_ins_but_not_the_tokens(people):
+    panel, pool, kvs, rec = people
+    pool.users['alice@example.edu'] = 'CONFIRMED'
+    apps = {'alice@example.edu'}
+
+    def delete(UserPoolId, Username):
+        if Username not in apps:
+            raise NoApp()
+        apps.discard(Username)
+    pool.admin_delete_software_token = delete
+    token(kvs, 'aa' * 32, 'alice@example.edu')
+    for who, key in (('alice@example.edu', 'cc'), ('bob@example.edu', 'dd')):
+        kvs.items['s-' + key * 32] = json.dumps({'user': who, 'groups': [], 'made': 1, 'until': 4e9})
+    asked = {'do': 'newapp', 'email': 'alice@example.edu'}
+    with pytest.raises(panel.Refused, match='confirm'):
+        panel.people_control(asked, 'me')
+    assert apps and not pool.sent
+    asked['confirm'] = 'alice@example.edu'
+    assert panel.people_control(asked, 'me') == {'newapp': 'alice@example.edu', 'sessions': 1}
+    assert not apps and pool.sent == [('alice@example.edu', 'SIGNED_OUT')]
+    kept = {k for k in kvs.items if not k.startswith('r-')}
+    assert kept == {'t-' + 'aa' * 32, 's-' + 'dd' * 32}
+    assert any(k.startswith('r-') for k in kvs.items)          # a sign-in from before makes nothing
+    assert rec[-1][0] == 'people' and 'authenticator taken off' in rec[-1][1]
+    with pytest.raises(panel.Refused, match='no authenticator'):
+        panel.people_control(asked, 'me')
+
+
+def test_the_panel_may_take_an_app_off_and_the_page_offers_it():
+    root = Path(__file__).resolve().parent.parent / 'deploy' / 'panel'
+    assert 'cognito-idp:AdminDeleteSoftwareToken' in (root / 'stack.yaml').read_text()
+    js = (root / 'site' / 'panel.js').read_text()
+    assert "do: 'newapp', email, confirm: email" in js and 'data-papp="${esc(x.email)}"' in js

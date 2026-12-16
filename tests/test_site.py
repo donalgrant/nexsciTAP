@@ -358,3 +358,15 @@ def test_the_command_line_sign_in_is_off_unless_asked_for():
 def test_the_door_holds_only_a_hash_of_the_panels_secret():
     text = (_REPO / 'deploy' / 'fargate' / 'stack.yaml').read_text()
     assert '${PanelSecret}' not in text and "var panel = '${PanelSecretHash}'" in text
+
+
+def test_the_second_factor_is_a_setting_of_the_pool_and_the_page_knows_it():
+    # David Imel, 15 December 2026:  required of every account before outside access.
+    text = (_REPO / 'deploy' / 'people' / 'stack.yaml').read_text()
+    assert "MfaConfiguration: !If [Required, 'ON', OPTIONAL]" in text and 'Required: !Equals [!Ref SecondFactor, required]' in text
+    assert json.load(open(os.path.join(SITE, 'account', 'config.json')))['secondFactor'] == 'required'
+    js = read(SITE, 'account', 'account.js')
+    mfa = js[js.index('<div id="mfa">'):]
+    need = mfa[mfa.index('${required()'):mfa.index(': state.mfa')]
+    # Where it is required there is no button to stop:  Cognito would take the request and go on asking.
+    assert 'id="mfaoff"' not in need and 'id="mfaon"' in need

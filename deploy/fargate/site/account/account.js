@@ -23,6 +23,10 @@
   // origin.  The browser's session is still the service's own cookie:  the page hands the
   // service a code good once (TAP/account.py, "handoff"), and the service sets the cookie.
   const apart = () => !!(CONFIG && CONFIG.account && location.hostname === CONFIG.account);
+  // Whether every sign-in needs a code (the pool's SecondFactor, deploy/people/stack.yaml).  Then
+  // whoever is signed in here has an app, whatever Cognito lists for them:  it lists none for a
+  // person who added theirs while signing in (tried, 16 December 2026);  and there is no way to stop.
+  const required = () => !!(CONFIG && CONFIG.secondFactor === 'required');
   const service = () => (apart() ? 'https://' + CONFIG.service : location.origin);
   // The SHA-256 of a request's body, in hex:  the page's two requests go from CloudFront to the
   // store keeper, signed by the distribution, and that signing needs the body's hash from the sender
@@ -153,7 +157,7 @@
 
   function signedOut(why) {
     main(`${why ? `<div class="notice">${esc(why)}</div>` : ''}
-      <p>Sign in with the email address your invitation came to.  The first time, use the temporary password it gave, and choose your own.</p>
+      <p>Sign in with the email address your invitation came to.  The first time, use the temporary password it gave, and choose your own.${required() ? '  Every sign-in also asks for a code from an authenticator app (Google Authenticator, Authy, 1Password and the like);  if you have not added one, the sign-in page has you do it.' : ''}</p>
       <p><button class="act main" id="in">Sign in</button></p>`);
     $('#in').onclick = goSignIn;
   }
@@ -196,7 +200,9 @@ tap = pyvo.dal.TAPService('${esc(service())}/TAP', session=session)</pre>
           <button class="act main" ${n >= state.most ? 'disabled' : ''}>Make a token</button></form>
         <p style="color:#666;font-size:.9em">At most ${state.most} tokens in force, each for at most ${state.mostDays} days.  A new or revoked token takes effect within about a minute.</p>
       </section>
-      <section><h2>Authenticator app</h2><div id="mfa">${state.mfa
+      <section><h2>Authenticator app</h2><div id="mfa">${required()
+        ? '<p>Your sign-in asks for a code from your authenticator app, as everyone\'s does.  To move to a new phone or another app, do it here while you still have the old one.  If you have lost it, write to the service\'s administrator.</p><p><button class="act" id="mfaon">Change to another app</button></p>'
+        : state.mfa
         ? '<p>Your sign-in asks for a code from your authenticator app.</p><p><button class="act" id="mfaoff">Stop asking for a code</button></p>'
         : '<p>Your sign-in asks for a password only.  You may add an authenticator app (Google Authenticator, Authy, 1Password and the like), so that it also asks for a code.</p><p><button class="act" id="mfaon">Add an authenticator app</button></p>'}</div></section>`);
     $('#out').onclick = signOut;
@@ -228,7 +234,7 @@ tap = pyvo.dal.TAPService('${esc(service())}/TAP', session=session)</pre>
       const {SecretCode} = await cognito('AssociateSoftwareToken', {});
       const label = encodeURIComponent('Archive in a Box:' + state.user);
       const uri = `otpauth://totp/${label}?secret=${SecretCode}&issuer=${encodeURIComponent('Archive in a Box')}`;
-      box.innerHTML = `<p>In your authenticator app, add an account by its key (or "enter a setup key"), and give it this key:</p>
+      box.innerHTML = `<p>In your authenticator app, add an account by its key (or "enter a setup key"), and give it this key:${required() ? '  (The app you use now goes on working until the new one\'s code is checked, and then stops.)' : ''}</p>
         <p class="secret">${esc(SecretCode)}</p>
         <p style="font-size:.9em">On a phone, this link may open the app with the key filled in:  <a href="${esc(uri)}">add to an authenticator app</a>.</p>
         <form class="row" id="verify"><label>The six-digit code the app now shows<input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required style="width:8em"></label>

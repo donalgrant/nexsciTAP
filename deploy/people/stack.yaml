@@ -3,7 +3,7 @@ Description: >-
   Archive in a Box:  the people who use the service (AUTH-DESIGN.md, phase 1).
   A Cognito user pool of the service's own, apart from the control panel's
   administrators:  accounts made by the administrator's invitation only, a
-  second factor offered and not required, and a client for the service's
+  second factor offered or required (SecondFactor), and a client for the service's
   account page (/account/), where a person signs in and makes access tokens.
   A stack of its own so that the accounts outlive the service's stack, and so
   that the service's updates never touch them.
@@ -45,8 +45,18 @@ Parameters:
       from the command line (ADMIN_USER_PASSWORD_AUTH), which the live checks
       of the account page use.  Off except while such a check runs (security
       review of 12 December 2026, item 5).
+  SecondFactor:
+    Type: String
+    Default: optional
+    AllowedValues: [optional, required]
+    Description: >-
+      'required' makes every sign-in ask for an authenticator app's code as
+      well as the password;  a person who has none adds one on Cognito's own
+      page at their next sign-in.  A condition of outside access (David Imel,
+      15 December 2026).
 
 Conditions:
+  Required: !Equals [!Ref SecondFactor, required]
   CommandLine: !Equals [!Ref CommandLineSignIn, 'on']
 
 Resources:
@@ -71,12 +81,17 @@ Resources:
         AllowAdminCreateUserOnly: true
         InviteMessageTemplate:
           EmailSubject: Archive in a Box - your account
-          EmailMessage: !Sub >-
-            An account for Archive in a Box (https://${ServiceName}/) has been made for {username}.
-            Your temporary password is {####}  It is good for seven days.  Sign in at
-            https://${ServiceName}/account/ to choose your own password and to make access
-            tokens for your scripts.
-      MfaConfiguration: OPTIONAL
+          EmailMessage: !Sub
+            - >-
+              An account for Archive in a Box (https://${ServiceName}/) has been made for {username}.
+              Your temporary password is {####}  It is good for seven days.  Sign in at
+              https://${ServiceName}/account/ to choose your own password and to make access
+              tokens for your scripts.${App}
+            - App: !If
+                - Required
+                - '  You will also be asked to add an authenticator app (Google Authenticator, 1Password and the like), so have your phone at hand.'
+                - ''
+      MfaConfiguration: !If [Required, 'ON', OPTIONAL]
       EnabledMfas: [SOFTWARE_TOKEN_MFA]
       Policies:
         PasswordPolicy:
