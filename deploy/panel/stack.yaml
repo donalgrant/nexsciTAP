@@ -536,12 +536,17 @@ Resources:
                   - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${ServiceStack}:*
                   - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${ServiceStack}/${ServiceStack}
                   - !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service-deployment/${ServiceStack}/${ServiceStack}/*
+              # DataRole is read for the same reason as the other two:  the task definition gives
+              # its ARN to a container.  Its trust policy has the role's secret in it, so this
+              # function could read that;  only the task's role can use it.  The panel does not
+              # pass that role to anything, so it is not among those below.
               - Sid: LimitsTaskRoles
                 Effect: Allow
                 Action: iam:GetRole
                 Resource:
                   - !Sub arn:aws:iam::${AWS::AccountId}:role/${ServiceStack}-ExecutionRole-*
                   - !Sub arn:aws:iam::${AWS::AccountId}:role/${ServiceStack}-TaskRole-*
+                  - !Sub arn:aws:iam::${AWS::AccountId}:role/${ServiceStack}-DataRole-*
               - Sid: LimitsPassTaskRoles
                 Effect: Allow
                 Action: iam:PassRole
@@ -1052,6 +1057,63 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${KeeperFunction}
       RetentionInDays: 30
 
+  # The same code for the service's task, answering one question only:  write the addresses
+  # of the running tasks.  The task's setting StoreKeeper names this one, now that the
+  # account page's requests go from CloudFront to the keeper above (the service's setting
+  # KeeperUrl), so the task can no longer have a sign-in code redeemed.  Its role is a
+  # subset of the keeper's:  no GetKey, and no function URL points here.  (It can write the
+  # store, whose keys a policy cannot name;  the handler is what holds it to addresses.)
+  AddressKeeperRole:
+    Type: AWS::IAM::Role
+    Condition: HavePeople
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: keep-the-addresses
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: [cloudfront-keyvaluestore:DescribeKeyValueStore, cloudfront-keyvaluestore:ListKeys,
+                         cloudfront-keyvaluestore:UpdateKeys]
+                Resource: !Ref TokenStore
+              - Effect: Allow        # where the service's tasks are:  read only
+                Action: cloudformation:DescribeStackResource
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ServiceStack}/*
+              - Effect: Allow
+                Action: [ecs:ListTasks, ec2:DescribeNetworkInterfaces]
+                Resource: '*'
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/${ServiceStack}/*
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-AddressKeeper-*
+
+  AddressKeeper:
+    Type: AWS::Lambda::Function
+    Condition: HavePeople
+    Properties:
+      Description: Archive in a Box - writes the running tasks' addresses to the door's store, and nothing else
+      Runtime: python3.12
+      Handler: keeper.address_handler
+      Code: functions/
+      Role: !GetAtt AddressKeeperRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          TOKEN_STORE: !Ref TokenStore
+          SERVICE_STACK: !Ref ServiceStack
+
+  AddressKeeperLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: HavePeople
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AddressKeeper}
+      RetentionInDays: 30
+
   # ---- the door -----------------------------------------------------------
 
   AccessFunction:
@@ -1199,6 +1261,12 @@ Outputs:
     Condition: HavePeople
     Description: The store keeper's ARN, for the service's stack setting StoreKeeper.
     Value: !GetAtt KeeperFunction.Arn
+  AddressKeeper:
+    Condition: HavePeople
+    Description: >-
+      The ARN of the function that writes the tasks' addresses and nothing else, for the
+      service's stack setting StoreKeeper while its KeeperUrl is set.
+    Value: !GetAtt AddressKeeper.Arn
   KeeperUrl:
     Condition: HaveKeeperUrl
     Description: The store keeper's function URL's host, for the service's stack setting KeeperUrl.

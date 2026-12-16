@@ -2,7 +2,8 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   Archive in a Box pilot on ECS Fargate.  One task holds three containers
   (TAP service, Firefly, nginx front door) behind an Application Load
-  Balancer, with CloudFront in front to provide HTTPS on an Amazon name.  The catalogs are Parquet files in S3, read through the task role.
+  Balancer, with CloudFront in front to provide HTTPS on an Amazon name.  The catalogs are Parquet files in S3, read by the TAP container alone,
+  through a role of its own (DataRole).
   There are no servers to manage; deleting this stack removes everything in it.
 
 Parameters:
@@ -121,7 +122,20 @@ Parameters:
       StoreKeeper), which writes the door's store for the account page and the
       tasks' addresses.  Given, the task may call it and may not write the
       store itself (security review of 12 December 2026, item 3).  Empty:  the
-      task writes the store, as before.
+      task writes the store, as before.  With KeeperUrl set the task needs it
+      for its address only:  give the output AddressKeeper instead, which does
+      that and refuses the rest.
+  TaskRoleReads:
+    Type: String
+    Default: 'no'
+    AllowedValues: ['no', 'yes']
+    Description: >-
+      Whether the task's own role, which Firefly can have too, may also do what
+      DataRole may.  'no', except while changing over:  a running task made
+      before DataRole, or an image older than it, reads the catalogs by the
+      task's role and stops answering the moment that role loses them.  So
+      'yes' for the update that brings DataRole in, and to run such an image
+      again;  then 'no', which restarts nothing.
   PrivateFiles:
     Type: String
     Default: stream
@@ -417,6 +431,8 @@ Rules:
         AssertDescription: OutsideAccess=on needs StoreKeeper, so that the task cannot write the door's store.
       - Assert: !Not [!Equals [!Ref KeeperUrl, '']]
         AssertDescription: OutsideAccess=on needs KeeperUrl, so that a person's sign-in goes to the keeper and never through the task.
+      - Assert: !Equals [!Ref TaskRoleReads, 'no']
+        AssertDescription: OutsideAccess=on needs TaskRoleReads=no, so that Firefly cannot read the catalogs in the bucket itself.
 
 Conditions:
   HavePreviousSecret: !Not [!Equals [!Ref OriginSecretPrevious, '']]
@@ -425,6 +441,7 @@ Conditions:
   HaveDomain: !Not [!Equals [!Ref DomainName, '']]
   HaveAccountName: !And [!Condition HaveDomain, !Not [!Equals [!Ref AccountDomainName, '']]]
   HaveWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
+  TaskRoleReads: !Equals [!Ref TaskRoleReads, 'yes']
   HaveKeeper: !Not [!Equals [!Ref StoreKeeper, '']]
   HaveKeeperUrl: !Not [!Equals [!Ref KeeperUrl, '']]
   HaveOriginTls: !And [!Not [!Equals [!Ref OriginDomainName, '']], !Not [!Equals [!Ref OriginCertificateArn, '']]]
@@ -463,6 +480,13 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Ref FireflyAdminSecret
+        - PolicyName: read-the-data-role-secret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DataRoleSecret
 
   # Firefly's administration password.  It was a setting of this stack,
   # written in plain text into every task definition (security review of 23
@@ -476,7 +500,11 @@ Resources:
       Description: !Sub Firefly's administration password for ${AWS::StackName}
       GenerateSecretString: {PasswordLength: 32, ExcludePunctuation: true}
 
-  # What the containers themselves may do: read the catalogs, nothing else.
+  # What every container of the task may do in AWS.  A task has one role, and any
+  # of its containers can have the credentials.  Firefly is one of them:  it fetches
+  # whatever address its user gives it, and is not our code.  So this role is left
+  # with what ECS itself uses it for, mounting the work area, and the right to
+  # take DataRole, which is worth nothing without that role's secret.
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -486,6 +514,80 @@ Resources:
           - Effect: Allow
             Principal: {Service: ecs-tasks.amazonaws.com}
             Action: sts:AssumeRole
+      Policies:
+        # For a change-over only (the setting TaskRoleReads):  DataRole's permissions, here too.
+        - !If
+          - TaskRoleReads
+          - PolicyName: read-catalogs
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !Sub arn:aws:s3:::${CatalogBucket}
+                  Condition:
+                    StringLike: {'s3:prefix': [!Sub '${CatalogPrefix}*']}
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub arn:aws:s3:::${CatalogBucket}/${CatalogPrefix}*
+                # The files of image collections, which the service hands out by a signed
+                # address (TAP/datafiles.py).  The query engine cannot name them:  it is
+                # held to the catalogs' folder.
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub arn:aws:s3:::${CatalogBucket}/images/*
+                # The door's store holds the access tokens beside the tasks' addresses, and an
+                # IAM policy cannot name keys.  With a store keeper the task only asks it to
+                # write (its own address, the account page's tokens and sessions);  without
+                # one, the task writes the store itself (deploy/ec2/register_address.py).
+                - !If
+                  - HaveKeeper
+                  - Effect: Allow
+                    Action: lambda:InvokeFunction
+                    Resource: !Ref StoreKeeper
+                  - Effect: Allow
+                    Action:
+                      - cloudfront-keyvaluestore:DescribeKeyValueStore
+                      - cloudfront-keyvaluestore:ListKeys
+                      - cloudfront-keyvaluestore:UpdateKeys
+                    Resource: !GetAtt TaskAddresses.Arn
+          - !Ref AWS::NoValue
+        - PolicyName: use-work-area
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+                Resource: !GetAtt WorkFileSystem.Arn
+                Condition:
+                  StringEquals: {'elasticfilesystem:AccessPointArn': !GetAtt WorkAccessPoint.Arn}
+        # By the pattern of its name, since DataRole names this role and neither could be made first.
+        - PolicyName: take-the-data-role
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AWS::StackName}-DataRole-*
+
+  # What the tap container may do in AWS:  read the catalogs and the image files,
+  # and have its address written.  It takes this role when it starts and every few
+  # minutes (deploy/ec2/data_credentials.py).  Only the task's role may take it,
+  # and only with the secret below, which ECS hands to the tap container alone:  the
+  # containers of a Fargate task cannot see each other's processes or environment.
+  # (The secret can be read in this role's trust policy by whoever may read the
+  # roles of this account;  they would still need to be the task's role to use it.)
+  DataRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !GetAtt TaskRole.Arn}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {'sts:ExternalId': !Sub '{{resolve:secretsmanager:${DataRoleSecret}}}'}
       Policies:
         - PolicyName: read-catalogs
           PolicyDocument:
@@ -520,15 +622,15 @@ Resources:
                     - cloudfront-keyvaluestore:ListKeys
                     - cloudfront-keyvaluestore:UpdateKeys
                   Resource: !GetAtt TaskAddresses.Arn
-        - PolicyName: use-work-area
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
-                Resource: !GetAtt WorkFileSystem.Arn
-                Condition:
-                  StringEquals: {'elasticfilesystem:AccessPointArn': !GetAtt WorkAccessPoint.Arn}
+
+  # Made here and known to nobody.  CloudFormation reads it once, into DataRole's
+  # trust policy:  a value changed by hand in Secrets Manager would not reach that
+  # policy, and the next task to start could not take the role.
+  DataRoleSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub What the tap container of ${AWS::StackName} must say to take its data role
+      GenerateSecretString: {PasswordLength: 48, ExcludePunctuation: true, IncludeSpace: false}
 
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -1151,8 +1253,13 @@ Resources:
             Interval: 10
             Timeout: 5
             Retries: 3
-            StartPeriod: 60
+            # Taking the data role may itself be tried for a minute, before the catalog is made.
+            StartPeriod: 120
+          # What it must say to take DataRole.  In this container's list and in no other's.
+          Secrets:
+            - {Name: DATA_ROLE_EXTERNAL_ID, ValueFrom: !Ref DataRoleSecret}
           Environment:
+            - {Name: DATA_ROLE_ARN, Value: !GetAtt DataRole.Arn}
             - Name: PUBLIC_URL
               Value: !If [HaveDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribution.DomainName}']
             # Firefly, beside it in the task, reaches it over plain HTTP.

@@ -1,0 +1,9 @@
+# How every AWS client in the tap container finds its credentials once the
+# container has taken the data role (tap-entrypoint.sh names this file in
+# AWS_CONFIG_FILE;  data_credentials.py keeps the file below fresh).  botocore
+# reads what the command prints, and runs it again when those credentials have
+# under fifteen minutes left.  It asks this before it would ask the container's
+# own role, and a failure here is an error, not a reason to go on to that one.
+# Without DATA_ROLE_ARN nothing names this file and nothing reads it.
+[default]
+credential_process = /bin/cat /var/lib/tap/data-credentials.json

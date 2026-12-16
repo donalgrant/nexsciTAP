@@ -66,7 +66,7 @@ cp stack.yaml "$OUT/src/" && cp -R functions "$OUT/src/functions"
 # The store keeper (functions/keeper.py) does the account page's work with the
 # service's own code for it, copied in beside it.
 cp ../../TAP/account.py ../../tools/access_token.py "$OUT/src/functions/"
-(cd "$OUT/src/functions" && PYTHONPATH="$OUT/stubs" python3 -c "import keeper, account; account.tool().USER; keeper.handler") \
+(cd "$OUT/src/functions" && PYTHONPATH="$OUT/stubs" python3 -c "import keeper, account; account.tool().USER; keeper.handler; keeper.address_handler") \
     || { echo "functions/keeper.py does not load; nothing was deployed" >&2; exit 1; }
 CRT=$(grep '^awscrt==' ../ec2/requirements.lock)
 python3 -m pip install --quiet --disable-pip-version-check --target "$OUT/src/functions" \

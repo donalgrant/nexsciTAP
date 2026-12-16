@@ -10,6 +10,9 @@
 #                   looking, so a folder uploaded later appears without a restart
 #   DISCOVER_INTERVAL  seconds between looks (default 300)
 #   AWS_REGION      region of the bucket
+#   DATA_ROLE_ARN, DATA_ROLE_EXTERNAL_ID   a role to take for everything done in AWS here,
+#                   and the secret that taking it needs (data_credentials.py).  Both or
+#                   neither;  with neither, the container's own role is used as it is
 #   PROXY_SECRET_FILE  where to write a secret only the proxy in front sends;  the
 #                   server then refuses any request without it (unset:  none asked)
 #   DUCKDB_MEMORY, DUCKDB_THREADS   per-query limits.  Every request in progress may
@@ -57,6 +60,12 @@ if [ -z "$TABLES" ] && [ "$DISCOVER" != "true" ]; then
     echo "Set TABLES, or leave DISCOVER on." >&2; exit 1
 fi
 AWS_REGION="${AWS_REGION:-us-west-2}"
+if [ -n "${DATA_ROLE_ARN:-}" ] && [ -z "${DATA_ROLE_EXTERNAL_ID:-}" ]; then
+    echo "DATA_ROLE_ARN is set without DATA_ROLE_EXTERNAL_ID:  set both, or neither." >&2; exit 1
+fi
+if [ -z "${DATA_ROLE_ARN:-}" ] && [ -n "${DATA_ROLE_EXTERNAL_ID:-}" ]; then
+    echo "DATA_ROLE_EXTERNAL_ID is set without DATA_ROLE_ARN:  set both, or neither." >&2; exit 1
+fi
 DUCKDB_MEMORY="${DUCKDB_MEMORY:-2GB}"
 DUCKDB_THREADS="${DUCKDB_THREADS:-2}"
 
@@ -84,15 +93,48 @@ done
 
 export HOME=/var/lib/tap TAP_HOME=/var/lib/tap
 
-# The S3 credentials are resolved here, not in each request (see
-# refresh_secret.py), and again every few minutes since they are temporary.
 as_tap() { setpriv --reuid www-data --regid www-data --init-groups "$@"; }
 mkdir -p /var/lib/tap/tmp
 chown -R www-data:www-data /var/lib/tap
-as_tap python /opt/tap/refresh_secret.py /var/lib/tap/secrets "${AWS_REGION}"
+
+# The data role (DATA_ROLE_ARN).  The task's own role, which Firefly beside this
+# container can have as well, may read no catalog;  this container takes one that
+# may, in one place (data_credentials.py), and everything after finds it in a file.
+# From here on the secret and the address of the task's own credentials are
+# variables of this shell only, so nothing it starts has them in its environment,
+# the server least of all.  The one script that needs them is given them by name,
+# as root, with a home and a Python of its own:  /var/lib/tap is the service's
+# user's to write, and root must run nothing from there.
+data_credentials=
+if [ -n "${DATA_ROLE_ARN:-}" ]; then
+    data_credentials=/var/lib/tap/data-credentials.json
+    data_role=$DATA_ROLE_ARN
+    data_role_secret=$DATA_ROLE_EXTERNAL_ID
+    task_credentials=${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}
+    unset DATA_ROLE_ARN DATA_ROLE_EXTERNAL_ID AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+    take_data_role() {
+        HOME=/root AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_REGION="$AWS_REGION" \
+        DATA_ROLE_ARN="$data_role" DATA_ROLE_EXTERNAL_ID="$data_role_secret" \
+        AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="$task_credentials" \
+            python -I /opt/tap/data_credentials.py "$data_credentials" "$@"
+    }
+    # Tried for a minute:  a role just made or changed is not known everywhere at once.
+    take_data_role 60 || { echo "The data role could not be taken, so there is nothing to serve;  stopping." >&2; exit 1; }
+    export AWS_CONFIG_FILE=/opt/tap/aws-config
+fi
+
+# The S3 credentials are resolved here, not in each request (see
+# refresh_secret.py), and again every few minutes since they are temporary.
+# A failure after the start leaves the last ones in use.
+refresh_secret() {
+    as_tap python /opt/tap/refresh_secret.py /var/lib/tap/secrets "${AWS_REGION}" ${data_credentials:+"$data_credentials"}
+}
+refresh_secret
 ( while sleep 300; do
-      as_tap python /opt/tap/refresh_secret.py /var/lib/tap/secrets "${AWS_REGION}" \
-          || echo "WARNING: could not refresh the S3 credentials" >&2
+      if [ -n "$data_credentials" ]; then
+          take_data_role || echo "WARNING: could not take the data role again;  its last credentials stay in use" >&2
+      fi
+      refresh_secret || echo "WARNING: could not refresh the S3 credentials" >&2
   done ) &
 
 if [ "$DISCOVER" = "true" ]; then

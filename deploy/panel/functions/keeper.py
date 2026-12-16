@@ -40,6 +40,12 @@ that the page's sign-in and its handoff codes never pass through the TAP task:
 The distribution names the account host to it in X-Account-Host (an origin
 header no viewer can set);  without one, /account/session does not exist.
 
+The service's task is given a second function of this same code,
+address_handler, which does "address" and refuses everything else:  with the
+account page's requests coming here from CloudFront, its address is all the
+task needs written, and a task that could still ask for "redeem" could turn a
+sign-in code it had seen into that person's session.
+
 It is packaged with copies of TAP/account.py, tools/access_token.py and
 deploy/ec2/register_address.py (deploy/panel/deploy.sh).
 """
@@ -179,6 +185,21 @@ def http(event):
     return answer(404, {'error': 'Not found.'})
 
 
+def keep_addresses():
+    ips = running_addresses()
+    gone = write_addresses(kvs(), TOKEN_STORE, ips) if ips else []
+    return {'written': ips, 'removed': gone}
+
+
+def address_handler(event, context=None):
+    """The function the service's task may call (AddressKeeper in the panel's stack):  its address, and nothing else."""
+    if not TOKEN_STORE:
+        raise RuntimeError('No store named (TOKEN_STORE).')
+    if not isinstance(event, dict) or event.get('do') != 'address':
+        raise ValueError('Only the address of a running task is written here.')
+    return keep_addresses()
+
+
 def handler(event, context=None):
     if not TOKEN_STORE:
         raise RuntimeError('No store named (TOKEN_STORE).')
@@ -191,9 +212,7 @@ def handler(event, context=None):
                     'body': json.dumps({'error': 'The tokens could not be reached.  Try again shortly.'})}
     what = event.get('do') if isinstance(event, dict) else None
     if what == 'address':
-        ips = running_addresses()
-        gone = write_addresses(kvs(), TOKEN_STORE, ips) if ips else []
-        return {'written': ips, 'removed': gone}
+        return keep_addresses()
     if what == 'account':
         import account
         token = event.get('token') if isinstance(event.get('token'), str) else ''
