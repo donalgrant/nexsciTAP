@@ -157,7 +157,7 @@ hdus = fits.open(io.BytesIO(cut.read()))</pre>
   <section id="know">
     <h2>Worth knowing</h2>
     <ul class="plain" style="margin:0">
-      <li>The radius of a cross-match must be written as a number.  <code>CIRCLE('ICRS', g.ra, g.dec, 3.0 / 3600)</code> is refused;  write <code>0.000833</code>.</li>
+      <li>Sizes and radii are in degrees.  Arithmetic of plain numbers is worked out, so <code>CIRCLE('ICRS', 52.0, -28.0, 3.0 / 3600)</code> is a circle of 3 arcseconds.  Arithmetic on a column inside a region, such as <code>POINT('ICRS', ra + 1, dec)</code>, is refused.</li>
       <li>Positions are <code>ra</code> and <code>dec</code>, in degrees, in every table.</li>
       <li>Each table also carries columns the service adds for its own index:  <code>hpx29</code>, <code>aiab_x</code>, <code>aiab_y</code> and <code>aiab_z</code>.  They can be ignored.</li>
       <li>A mistaken column name is answered with the engine's own message, which shows the query as it was rewritten.</li>

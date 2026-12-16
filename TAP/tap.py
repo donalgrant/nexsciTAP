@@ -22,7 +22,7 @@ from ADQL.adql import ADQL
 from bs4 import BeautifulSoup
 from spatial_index import SpatialIndex
 
-from TAP import compat, cutout, datalink, duckdbsupport, footprint, jobworker, sia, tapupload
+from TAP import compat, cutout, datalink, duckdbsupport, footprint, jobworker, regions, sia, tapupload
 from TAP.configparam import configParam
 from TAP.propfilter import _require_filterable, propFilter
 from TAP.tablenames import TableNames
@@ -1683,6 +1683,10 @@ class Tap:
                 logging.debug('')
                 logging.debug('ADQL initialized')
 
+
+            # The translator drops every operator inside a region:  arithmetic there is
+            # worked out first, or refused (TAP/regions.py).
+            query_adql = regions.plain_numbers(query_adql)
 
             # Conditions on the footprint of an image (s_region) are answered
             # by this service, not by the translator:  TAP/footprint.py.

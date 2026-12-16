@@ -10,7 +10,7 @@ import sys
 from ADQL.adql import ADQL
 from spatial_index import SpatialIndex
 
-from TAP import duckdbsupport
+from TAP import duckdbsupport, regions
 from TAP.configparam import configParam
 from TAP.datadictionary import dataDictionary
 from TAP.tablenames import TableNames
@@ -899,6 +899,7 @@ def main():
         exit(0)
 
     try:
+        adql_string = regions.plain_numbers(adql_string)
         sql_string = adql.sql(adql_string)
 
         sql_string = duckdbsupport.rescale_index_constraint(
