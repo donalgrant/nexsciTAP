@@ -153,7 +153,7 @@ def resolve(name):
             answered.add(by)
             if not found or not (-90 <= found[1] <= 90 and 0 <= found[0] <= 360):
                 continue
-            at = {'lon': found[0], 'lat': found[1], 'name': found[2] or name, 'by': by}
+            at = {'lon': found[0], 'lat': found[1], 'name': re.sub(r'^NAME ', '', found[2]) or name, 'by': by}      # ("NAME" is Simbad's own mark)
             if by == 'Simbad':
                 return at
             ned, until = at, min(until, time.monotonic() + GRACE)

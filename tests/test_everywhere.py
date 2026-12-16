@@ -225,3 +225,8 @@ def test_what_cannot_be_answered_is_said_in_words(service):
         r = ask(base, target, radius)
         assert r.status_code == 400 and words in r.json()['error'] and r.headers['Content-Type'] == 'application/json'
     assert requests.post(base + '/TAP/search-all', data={'TARGET': '10 10'}, timeout=20).status_code == 405
+
+
+def test_simbads_own_mark_is_not_part_of_a_name(monkeypatch):
+    _answers(monkeypatch, DOWN, DOWN, TAP.replace('M  51', "NAME Barnard's star"), NED_NONE)
+    assert everywhere.resolve("Barnard's star")['name'] == "Barnard's star"
