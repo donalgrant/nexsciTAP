@@ -679,6 +679,13 @@ Resources:
                 Resource: !GetAtt Bucket.Arn
                 Condition:
                   StringLike: {s3:prefix: upload/*}
+              # So that a stored value not yet there reads as not there, and not as refused:  without it the
+              # first writing of a new one failed (16 December 2026).
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringLike: {s3:prefix: state/*}
               - Effect: Allow
                 Action: ecs:RunTask
                 Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-ingest:*

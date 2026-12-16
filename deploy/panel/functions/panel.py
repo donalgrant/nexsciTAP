@@ -4588,16 +4588,23 @@ def _tell_of_endings(people, at):
         what = 'ended' if p['ends'] <= at else 'ending' if p['ends'] <= at + ENDING_DAYS * 86400 else None
         if what and said.get(p['email']) != [what, p['until']]:
             due[p['email']] = [what, p['until']]
-    if due:
-        lines = [f'{who}:  ' + (f'the account was good until {day} and is now switched off.' if what == 'ended' else f'the account is good until {day}.')
-                 for who, (what, day) in sorted(due.items())]
-        announce('accounts ending', '\n'.join(lines) + '\n\nTo renew one, give it a new last day in the People tab.  '
-                 'A renewed account keeps its groups, password and authenticator;  its tokens are made anew.')
     here = {p['email'] for p in people}
     new = {k: v for k, v in dict(said, **due).items() if k in here}
-    if new != said:
-        # Written after the email has gone:  one that could not be sent is tried again by the next run.
-        change_state('endings', lambda d: {k: v for k, v in dict(d, **due).items() if k in here}, {})
+    if new == said:
+        return
+    # What will have been said is kept before the email goes:  kept after it, a fault in the keeping sent the
+    # same email every five minutes (seen live, 16 December 2026).  An email that cannot go is un-said again.
+    change_state('endings', lambda d: {k: v for k, v in dict(d, **due).items() if k in here}, {})
+    if not due:
+        return
+    lines = [f'{who}:  ' + (f'the account was good until {day} and is now switched off.' if what == 'ended' else f'the account is good until {day}.')
+             for who, (what, day) in sorted(due.items())]
+    try:
+        announce('accounts ending', '\n'.join(lines) + '\n\nTo renew one, give it a new last day in the People tab.  '
+                 'A renewed account keeps its groups, password and authenticator;  its tokens are made anew.')
+    except Exception:
+        change_state('endings', lambda d: {k: v for k, v in d.items() if k not in due}, {})
+        raise
 
 
 def people_control(body, who):

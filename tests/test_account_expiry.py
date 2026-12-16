@@ -237,3 +237,19 @@ def test_the_pieces_agree():
     assert "('accounts', expire_accounts)" in code
     page = (ROOT / 'deploy' / 'panel' / 'site' / 'panel.js').read_text()
     assert "sendPost('/api/signout', {})" in page and "do: 'until', email" in page and 'offered to them, not required' not in page
+
+
+def test_a_fault_in_keeping_what_was_said_never_repeats_an_email(ending, monkeypatch):
+    # Seen live, 16 December 2026:  the email went and the note of it could not be kept, so the next run would send it again.
+    panel, pool, _, _, sent = ending
+    pool.users[ALICE], pool.until[ALICE] = 'CONFIRMED', day(-2)
+    monkeypatch.setattr(panel, 'change_state', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('AccessDenied')))
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            panel.expire_accounts()
+    assert not sent and pool.off == {ALICE}
+
+
+def test_the_panel_can_tell_a_stored_value_that_is_not_there_from_one_refused():
+    need = (ROOT / 'deploy' / 'panel' / 'stack.yaml').read_text()
+    assert need.count('StringLike: {s3:prefix: state/*}') == 2         # the watch function's role, and the panel's own
