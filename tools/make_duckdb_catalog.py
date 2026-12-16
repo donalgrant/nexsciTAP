@@ -378,6 +378,27 @@ OBSCORE_ABOUT = ('The image collections of this service as one table, in the col
                  'Observation Core data model (ObsCore 1.1).  One row for each image.')
 
 
+def where_images(con, table):
+    """
+    " (255 images, most near RA 150.1, Dec 2.2)":  how many images a collection has, and a place that has some.
+
+    The place is where the images crowd most:  the mean center of those in the fullest tenth of a degree.
+    A person who is not told looks at M51 and concludes the service is empty.  Words only, so any trouble
+    with them leaves them out and the catalog is made all the same.
+    """
+    try:
+        n, at = con.execute(f'SELECT count(*), count(s_ra + s_dec) FROM main."{table}"').fetchone()
+        if not at:
+            return ''
+        x, y, here = con.execute(f"""SELECT avg(s_ra), avg(s_dec), count(*) AS here FROM main."{table}"
+                                     WHERE s_ra IS NOT NULL AND s_dec IS NOT NULL
+                                     GROUP BY floor(s_ra * 10), floor(s_dec * 10)
+                                     ORDER BY here DESC, 1, 2 LIMIT 1""").fetchone()
+        return f" ({n:,} image{'' if n == 1 else 's'}, {'most' if 2 * here > n else 'some'} near RA {x:.2f}, Dec {y:.2f})"
+    except Exception:
+        return ''
+
+
 def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
     """
     ivoa.obscore:  every image table's ObsCore columns as one view, and its
@@ -404,7 +425,7 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
     con.execute(f"INSERT INTO {ts}.schemas VALUES ('ivoa', NULL, 'Tables of the IVOA data models.', 3)")
     con.execute(f'INSERT INTO {ts}.tables VALUES (?, ?, ?, ?, ?, ?)',
                 ['ivoa', 'ivoa.obscore', 'view', 'obscore:ObsDataset',
-                 OBSCORE_ABOUT + '  From:  ' + (', '.join(t for t, _ in members if t not in private) or 'collections not listed')
+                 OBSCORE_ABOUT + '  From:  ' + (', '.join(t + where_images(con, t) for t, _ in members if t not in private) or 'collections not listed')
                  + '.', tindex])     # (a private collection is not named to everyone)
 
     standard = {n: rest for n, *rest in OBSCORE}
@@ -726,7 +747,7 @@ def main():
 
     listing = [(name, path, files_of(path), footers_of(path)) for name, path, _ in tables]
     # (and what this tool makes of them:  raise the number when that changes.)
-    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:6').encode()).hexdigest()
+    signature = hashlib.sha256((repr(listing) + repr(sorted(access.items())) + ' made:7').encode()).hexdigest()
     signature_file = args.db + '.files'
 
     if (args.if_changed and os.path.exists(args.db) and os.path.exists(signature_file)

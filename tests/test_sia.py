@@ -167,7 +167,7 @@ def test_the_image_tables_are_one_view_in_the_standards_columns(catalog):
     assert con.execute("SELECT obs_collection, calib_level FROM ivoa.obscore WHERE obs_id = 'b1'").fetchone() == ('BETA', 3)
 
     said = con.execute("SELECT schema_name, table_type, utype, description FROM tap_schema.tables WHERE table_name = 'ivoa.obscore'").fetchone()
-    assert said[:3] == ('ivoa', 'view', 'obscore:ObsDataset') and said[3].endswith('From:  alpha, beta.')
+    assert said[:3] == ('ivoa', 'view', 'obscore:ObsDataset') and 'From:  alpha (3 images, ' in said[3] and said[3].endswith('beta (1 image, most near RA 200.00, Dec 45.00).')
     assert con.execute("SELECT count(*) FROM tap_schema.schemas WHERE schema_name = 'ivoa'").fetchone()[0] == 1
     described = con.execute("""SELECT column_name, datatype, unit, ucd, utype, std, principal FROM tap_schema.columns
                                WHERE table_name = 'ivoa.obscore' ORDER BY column_index""").fetchall()
