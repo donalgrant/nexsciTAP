@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Archive in a Box - who did what in the AWS account, and who read the catalogs.
+  A CloudTrail trail of the account's API calls in every region, and of every
+  read and write of an object in the catalog bucket, kept in a bucket of its own.
+  The service's own log names the people it serves;  this one sees a read that
+  goes to the bucket directly, past the service.
+
+Parameters:
+  CatalogBucket:
+    Type: String
+    Default: ipac-archive-in-a-box-pilot
+  KeepDays:
+    Type: Number
+    Default: 400
+    MinValue: 90
+    Description: Days the records are kept.
+  KeptOutUser:
+    Type: String
+    Default: ''
+    Description: >-
+      An IAM user of the account, not this project's, that may use every S3 bucket.
+      It is refused this project's buckets, whatever else it is allowed.  Empty for none.
+
+Conditions:
+  HaveKeptOut: !Not [!Equals [!Ref KeptOutUser, '']]
+
+Resources:
+  # Kept if the stack is deleted:  a record that goes with the thing it watches is worth little.
+  Records:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: records-are-kept-so-long
+            Status: Enabled
+            ExpirationInDays: !Ref KeepDays
+            NoncurrentVersionExpiration: {NoncurrentDays: 90}
+
+  RecordsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Records
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt Records.Arn
+            Condition:
+              StringEquals: {'aws:SourceArn': !Sub 'arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}'}
+          - Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub ${Records.Arn}/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+                'aws:SourceArn': !Sub 'arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}'
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt Records.Arn, !Sub '${Records.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: RecordsPolicy
+    Properties:
+      TrailName: !Ref AWS::StackName
+      S3BucketName: !Ref Records
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true      # signed digests show whether a record was changed or removed
+      AdvancedEventSelectors:
+        - Name: The account's API calls
+          FieldSelectors:
+            - {Field: eventCategory, Equals: [Management]}
+        # The service's own reads are among these.  They are the greater part, and are kept on
+        # purpose:  its keys used from somewhere else would look the same but for the address.
+        - Name: Every object read or written in the catalog bucket
+          FieldSelectors:
+            - {Field: eventCategory, Equals: [Data]}
+            - {Field: resources.type, Equals: ['AWS::S3::Object']}
+            - {Field: resources.ARN, StartsWith: [!Sub 'arn:aws:s3:::${CatalogBucket}/']}
+
+  # A refusal outweighs any permission, so the user's own policy is left as it is.
+  KeepOut:
+    Type: AWS::IAM::UserPolicy
+    Condition: HaveKeptOut
+    Properties:
+      PolicyName: kept-out-of-archive-in-a-box
+      UserName: !Ref KeptOutUser
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Action: s3:*
+            Resource:
+              - !Sub arn:aws:s3:::${CatalogBucket}
+              - !Sub arn:aws:s3:::${CatalogBucket}/*
+              - arn:aws:s3:::aiab-*      # the panel's, the logs', and the records above
+              - arn:aws:s3:::aiab-*/*
+
+Outputs:
+  RecordsBucket: {Value: !Ref Records}
