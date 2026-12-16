@@ -259,33 +259,60 @@ Resources:
       Runtime: python3.12
       Handler: panel.watch_handler
       Code: functions/
-      Role: !GetAtt FunctionRole.Arn
+      Role: !GetAtt WatchFunctionRole.Arn
       Timeout: 120
       MemorySize: 512
-      # The same settings as the panel's function, since it is the same code.
+      # The same code as the panel's function, with only the settings its two jobs read:  it is
+      # given neither the panel's secret for the service nor anything of sign-in, ingest or builds.
       Environment:
         Variables:
           SERVICE_STACK: !Ref ServiceStack
-          SERVICE_URL: !Ref ServiceUrl
-          PANEL_SECRET: !Ref PanelSecret
-          CATALOG_BUCKET: !Ref CatalogBucket
-          CATALOG_PREFIX: !Ref CatalogPrefix
           STATE_BUCKET: !Ref Bucket
-          ECR_PREFIX: !Ref ImagePrefix
-          BUILD_PROJECT: !Ref BuildProject
-          TASK_CAP: !Ref TaskCap
-          INGEST_CLUSTER: !Ref IngestCluster
-          INGEST_TASKDEF: !Sub ${AWS::StackName}-ingest
-          INGEST_SUBNETS: !Join [',', !Ref SubnetIds]
-          INGEST_SG: !Ref IngestSecurityGroup
-          INGEST_LOGS: !Ref IngestLogs
-          SIGN_IN: !Ref SignIn
-          SIGN_IN_HOST: !Sub ${UsersDomain}.auth.${AWS::Region}.amazoncognito.com
-          SIGN_IN_CLIENT: !Ref UsersClient
-          SIGN_IN_POOL: !Ref Users
-          SIGN_IN_RETURN: !If [HaveDomain, !Sub 'https://${DomainName}/', !Ref CallbackUrl]
           ALERT_TOPIC: !Ref AlertTopic
           LOG_BUCKET: !Ref LogBucket
+
+  # What the watch function may do, which is what its two jobs do and nothing else (15 December
+  # 2026;  until then it ran under the panel function's role, with every power the panel has).
+  # The digest reads the panel's kept state, the service's log and the service's task count;  a
+  # report is one file written, and an email when it asks for action.  It can change nothing of
+  # the service, start nothing, and read no catalog, upload or account.  tests/test_watch_role.py
+  # runs both jobs against a stand-in and holds this list to the calls they make:  a call added to
+  # either job needs its line here.
+  WatchFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: digest-and-report
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: ecs:DescribeServices
+                Resource: !Sub arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/${ServiceStack}/*
+              - Effect: Allow
+                Action: logs:FilterLogEvents
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${ServiceStack}:*
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${Bucket.Arn}/state/*
+              # So that a file not yet there reads as not there, and not as refused.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringLike: {s3:prefix: state/*}
+              # The report, and no other file:  an hour of the request log that the panel's timer
+              # has not yet kept is read from the log and left for the timer to keep.
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${Bucket.Arn}/state/reports.json
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
 
   WatchFunctionLogs:
     Type: AWS::Logs::LogGroup
