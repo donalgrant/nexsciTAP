@@ -119,7 +119,10 @@ if [ -n "$HAVE" ] && [ "$HAVE" != "None" ]; then
     aws s3 sync site "s3://$HAVE/site/" --cache-control no-cache --exclude commit.txt
 fi
 
+# By way of the bucket the code went to:  a template over 51,200 bytes is not taken
+# directly, and this one passed that on 15 December 2026.
 aws cloudformation deploy --stack-name "$STACK" --template-file "$OUT/packaged.yaml" \
+    --s3-bucket "$CATALOG_BUCKET" --s3-prefix deploy/panel \
     --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
     --tags Project=archive-in-a-box-pilot --parameter-overrides "${PARAMS[@]}"
 
