@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FARGATE = os.path.join(HERE, '..', 'deploy', 'fargate')
 SITE = os.path.join(FARGATE, 'site')
@@ -370,3 +372,30 @@ def test_the_second_factor_is_a_setting_of_the_pool_and_the_page_knows_it():
     need = mfa[mfa.index('${required()'):mfa.index(': state.mfa')]
     # Where it is required there is no button to stop:  Cognito would take the request and go on asking.
     assert 'id="mfaoff"' not in need and 'id="mfaon"' in need
+
+
+def test_the_authenticators_key_is_shown_as_a_qr_code_made_in_the_page():
+    # David Imel, 16 December 2026:  typing the key by hand was tedious.
+    js = read(SITE, 'account', 'account.js')
+    assert 'window.QR.svg(uri, 240)' in js and '${esc(SecretCode)}' in js        # the key is still there to type
+    html = read(SITE, 'account', 'index.html')
+    assert html.index('/account/qr.js') < html.index('/account/account.js')
+    qr = read(SITE, 'account', 'qr.js')
+    # What the code holds is a secret:  nothing in its maker can send it anywhere or keep it.
+    assert not re.search(r'fetch\(|XMLHttpRequest|sendBeacon|Storage|document\.|https?://(?!www\.w3\.org/2000/svg)', qr)
+
+
+def test_the_qr_codes_are_the_ones_a_reader_read():
+    # Each pattern's fingerprint, taken when codes of versions 1 to 15 from this same code had been read
+    # back whole by a QR reader that is not ours (Apple's CIDetector, 22 of 22, 16 December 2026).
+    import shutil
+    if not shutil.which('node'):
+        pytest.skip('needs Node')
+    key = ('otpauth://totp/Archive%20in%20a%20Box%3Aperson%40example.edu?secret='
+           'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRST&issuer=Archive%20in%20a%20Box')
+    script = ("const Q=require(process.argv[1]),c=require('crypto');let long=false;try{Q.modules('x'.repeat(413))}catch(e){long=true}"
+              "console.log(JSON.stringify([long,...['x',process.argv[2],'y'.repeat(412)].map(t=>{const m=Q.modules(t);"
+              "return [m.length,c.createHash('sha256').update(m.map(r=>r.map(Number).join('')).join('/')).digest('hex').slice(0,16)]})]))")
+    out = subprocess.run(['node', '-e', script, os.path.abspath(os.path.join(SITE, 'account', 'qr.js')), key],
+                         capture_output=True, text=True, check=True, timeout=30).stdout
+    assert json.loads(out) == [True, [21, 'd17fbaa4c91d6671'], [49, '106c9870aab5e3e7'], [77, 'eaf50c72d5ef4f8a']]

@@ -234,9 +234,10 @@ tap = pyvo.dal.TAPService('${esc(service())}/TAP', session=session)</pre>
       const {SecretCode} = await cognito('AssociateSoftwareToken', {});
       const label = encodeURIComponent('Archive in a Box:' + state.user);
       const uri = `otpauth://totp/${label}?secret=${SecretCode}&issuer=${encodeURIComponent('Archive in a Box')}`;
-      box.innerHTML = `<p>In your authenticator app, add an account by its key (or "enter a setup key"), and give it this key:${required() ? '  (The app you use now goes on working until the new one\'s code is checked, and then stops.)' : ''}</p>
-        <p class="secret">${esc(SecretCode)}</p>
-        <p style="font-size:.9em">On a phone, this link may open the app with the key filled in:  <a href="${esc(uri)}">add to an authenticator app</a>.</p>
+      box.innerHTML = `<p>In your authenticator app, add an account and <b>scan this code</b> with your phone.${required() ? '  (The app you use now goes on working until the new one\'s code is checked, and then stops.)' : ''}</p>
+        <p>${window.QR.svg(uri, 240)}</p>
+        <p style="font-size:.9em">On this phone already?  <a href="${esc(uri)}">Open it in your authenticator app</a>.</p>
+        <details style="font-size:.9em"><summary>Cannot scan it?</summary><p>Choose "enter a setup key" in the app, and give it this key:</p><p class="secret">${esc(SecretCode)}</p></details>
         <form class="row" id="verify"><label>The six-digit code the app now shows<input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required style="width:8em"></label>
         <button class="act main">Check it</button><button class="act" type="button" id="cancel">Cancel</button></form><div id="merr"></div>`;
       $('#cancel').onclick = () => show(state);
