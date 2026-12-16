@@ -63,7 +63,12 @@ async function signIn() {
   }
   if (!token()) return goSignIn();
   const out = $('#signout'); out.hidden = false;
-  out.onclick = () => { sessionStorage.removeItem('panelToken'); location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: CONFIG.returnTo})); };
+  out.onclick = async () => {
+    // The sign-in is ended at Cognito too, not only forgotten here.
+    const ended = await sendPost('/api/signout', {}).then((r) => r.ok, () => false);
+    if (!ended && !confirm('The sign-in could not be ended at its source, so it stays good for up to eight hours for anyone who has a copy of it.  Sign out of this page anyway?')) return;
+    sessionStorage.removeItem('panelToken'); location.assign(`https://${CONFIG.host}/logout?` + new URLSearchParams({client_id: CONFIG.client, logout_uri: CONFIG.returnTo}));
+  };
 }
 const withToken = (headers) => (token() ? Object.assign({'X-Panel-Token': token()}, headers || {}) : (headers || {}));
 async function answer(r) {
@@ -86,13 +91,14 @@ async function get(name, params, fresh) {
   return v;
 }
 
-async function post(body) {
+async function sendPost(path, body) {
   const text = JSON.stringify(body);
   const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))).map((b) => b.toString(16).padStart(2, '0')).join('');
   // CloudFront signs what it passes to the functions, and for a request with a body it needs the body's hash from us.
-  return answer(await fetch('/api/control', {method: 'POST', cache: 'no-store', body: text,
-    headers: withToken({'Content-Type': 'application/json', 'X-Panel': '1', 'x-amz-content-sha256': hash})}));
+  return fetch(path, {method: 'POST', cache: 'no-store', body: text,
+    headers: withToken({'Content-Type': 'application/json', 'X-Panel': '1', 'x-amz-content-sha256': hash})});
 }
+async function post(body) { return answer(await sendPost('/api/control', body)); }
 let toastTimer;
 function toast(text) { const t = $('#toast'); t.textContent = text; t.style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = 'none'; }, 6000); }
 async function act(body, done) {
@@ -464,6 +470,11 @@ VIEW.Watch = async function (fresh) {
 };
 // ---- People:  the service's accounts and every access token (panel.py, view_people) ----
 const PERSON_STATE = {FORCE_CHANGE_PASSWORD: 'invited, not signed in yet', CONFIRMED: 'signed in', RESET_REQUIRED: 'must reset the password'};
+// A year on from an account's last day, or from today if that is later:  what a renewal suggests.
+const yearFrom = (x) => {
+  const last = x.until ? Date.parse(x.until) : 0, day = 86400e3;
+  return new Date(Math.min(Math.max(last || 0, Date.now()) + 365 * day, Date.now() + 730 * day)).toISOString().slice(0, 10);
+};
 const ymd = (t) => t ? new Date(t * 1000).toLocaleDateString('en-CA') : '';     // year-month-day, local
 VIEW.People = async function (fresh) {
   const p = await get('people', null, fresh);
@@ -473,16 +484,22 @@ VIEW.People = async function (fresh) {
   setTimeout(() => {
     const inv = $('#pinvite');
     if (inv) inv.onclick = () => {
-      const email = $('#pemail').value.trim(), groups = $('#pgroups').value.trim();
+      const email = $('#pemail').value.trim(), groups = $('#pgroups').value.trim(), until = $('#puntil').value;
       if (!email) { toast('Give the email address first.'); return; }
-      if (!confirm(`Invite ${email}${groups ? ' into ' + groups : ''}?\n\nCognito emails them a temporary password, good for seven days, and the address of the account page.`)) return;
-      act({action: 'people', do: 'invite', email, groups}, (o) => `Invited ${o.invited}.  The email is on its way.`);
+      if (!confirm(`Invite ${email}${groups ? ' into ' + groups : ''}, until ${until || 'a year from today'}?\n\nCognito emails them a temporary password, good for seven days, and the address of the account page.`)) return;
+      act({action: 'people', do: 'invite', email, groups, until}, (o) => `Invited ${o.invited}, until ${o.until}.  The email is on its way.`);
     };
     document.querySelectorAll('[data-pgroups]').forEach((b) => { b.onclick = () => {
       const email = b.dataset.pgroups, now = b.dataset.now;
       const text = prompt(`Groups of ${email}, separated by spaces (letters, digits, _ and -).  Empty for none.\n\nTheir tokens get the new groups;  their sign-in on the account page does at its next sign-in.`, now);
       if (text === null || text.trim() === now) return;
       act({action: 'people', do: 'groups', email, groups: text}, (o) => `${o.email}:  ${o.groups.join(', ') || 'no groups'}.  ${o.tokens} token${o.tokens === 1 ? '' : 's'} changed.`);
+    }; });
+    document.querySelectorAll('[data-puntil]').forEach((b) => { b.onclick = () => {
+      const email = b.dataset.puntil, off = b.dataset.off === '1';
+      const day = prompt(`The last day the account of ${email} is good for (YYYY-MM-DD).  It has ${b.dataset.now || 'none'}.\n\n${off ? 'It is switched off, and this switches it on again, with its groups, password and authenticator.  They make their access tokens anew.' : 'On the day after, it is switched off and kept, and their tokens and sign-ins end.  A token that would outlast the new day is cut to it.'}`, b.dataset.next);
+      if (day === null || !day.trim() || (day.trim() === b.dataset.now && !off)) return;
+      act({action: 'people', do: 'until', email, until: day.trim()}, (o) => `${o.email} is good until ${o.until}${o.switchedOn ? ', and switched on again' : ''}.${o.cut ? `  ${o.cut} cut short.` : ''}`);
     }; });
     document.querySelectorAll('[data-presend]').forEach((b) => { b.onclick = () => {
       if (confirm(`Send ${b.dataset.presend} the invitation again, with a new temporary password?`)) act({action: 'people', do: 'resend', email: b.dataset.presend}, (o) => `Invitation sent again to ${o.reinvited}.`);
@@ -514,10 +531,10 @@ VIEW.People = async function (fresh) {
       if (confirm(`Revoke token ${b.dataset.prevoke} of ${b.dataset.of}?  Whatever uses it is refused within about a minute.`)) act({action: 'people', do: 'revoke', id: b.dataset.prevoke}, (o) => `Revoked ${o.revoked} of ${o.of}.`);
     }; });
   });
-  const people = p.people.length ? '<div class="scroll"><table><tr><th>Person</th><th>State</th><th>Groups</th><th class="num">Tokens in force</th><th>Invited</th><th></th></tr>' +
-    p.people.map((x) => `<tr><td class="mono">${esc(x.email)}</td><td>${esc(PERSON_STATE[x.status] || x.status)}${x.enabled ? '' : ' <span class="warnText">(disabled)</span>'}</td>` +
-      `<td class="mono">${esc(x.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="num">${count[x.email] || 0}</td><td class="note" style="white-space:nowrap">${ymd(x.created)}</td>` +
-      `<td style="white-space:nowrap"><button class="sm" data-pgroups="${esc(x.email)}" data-now="${esc(x.groups.join(' '))}">Groups</button>` +
+  const people = p.people.length ? '<div class="scroll"><table><tr><th>Person</th><th>State</th><th>Groups</th><th class="num">Tokens in force</th><th>Invited</th><th>Good until</th><th></th></tr>' +
+    p.people.map((x) => `<tr><td class="mono">${esc(x.email)}</td><td>${x.enabled ? esc(PERSON_STATE[x.status] || x.status) : `<span class="warnText">${x.ends && x.ends * 1000 < Date.now() ? 'ended, switched off' : 'switched off'}</span>`}</td>` +
+      `<td class="mono">${esc(x.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="num">${count[x.email] || 0}</td><td class="note" style="white-space:nowrap">${ymd(x.created)}</td><td class="${x.ends && x.ends * 1000 - Date.now() > 30 * 86400e3 ? 'note' : 'warnText'}" style="white-space:nowrap">${esc(x.until) || 'no date:  give one'}</td>` +
+      `<td style="white-space:nowrap"><button class="sm" data-pgroups="${esc(x.email)}" data-now="${esc(x.groups.join(' '))}">Groups</button> <button class="sm" data-puntil="${esc(x.email)}" data-now="${esc(x.until)}" data-next="${yearFrom(x)}" data-off="${x.enabled ? 0 : 1}">${x.enabled ? 'Good until' : 'Renew'}</button>` +
       `${x.status === 'FORCE_CHANGE_PASSWORD' ? ` <button class="sm" data-presend="${esc(x.email)}">Invite again</button>` : ` <button class="sm" data-papp="${esc(x.email)}">New authenticator</button>`} <button class="sm" data-premove="${esc(x.email)}">Remove</button></td></tr>`).join('') + '</table></div>'
     : '<p class="note">No one has an account yet.</p>';
   const tokens = p.tokens.length ? '<div class="scroll"><table><tr><th>Owner</th><th>Name</th><th>Groups</th><th>Made</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
@@ -554,9 +571,9 @@ VIEW.People = async function (fresh) {
       (bk.missing ? `<p class="warnText">${num(bk.missing)} token${bk.missing === 1 ? '' : 's'} of that copy ${bk.missing === 1 ? 'is' : 'are'} not in the store now:  revoked since it was made, or lost with the store.</p>` : '') +
       '<div class="form"><button id="prestore">Put back tokens from the backup</button></div>';
   return '<div class="card"><h2>Invite a person</h2><div class="form"><input id="pemail" type="email" placeholder="name@example.edu" style="min-width:18em">' +
-    '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><button id="pinvite" class="go">Invite</button></div>' +
-    '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  An authenticator app is offered to them, not required.  Groups are what a private table is opened to (Datasets, Access).</p></div>' +
-    `<div class="card gap"><h2>People (${num(p.people.length)})</h2>${people}<p class="note">An account does not end by itself:  remove a person who has left, and an invitation never taken up.</p></div>` +
+    '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><label class="note">Good until <input id="puntil" type="date" value="' + yearFrom({}) + '"></label><button id="pinvite" class="go">Invite</button></div>' +
+    '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  The sign-in has them add an authenticator app, which every account needs.  Groups are what a private table is opened to (Datasets, Access).</p></div>' +
+    `<div class="card gap"><h2>People (${num(p.people.length)})</h2>${people}<p class="note">An account ends by itself after its last day:  it is switched off and kept, its tokens and sign-ins end, and \'Renew\' brings it back.  You have an email two weeks before and on the day.  Remove a person who has left, and an invitation never taken up.</p></div>` +
     `<div class="card gap"><h2>Who can see what</h2>${a.problem ? `<p class="note warnText">${esc(a.problem)}</p>` : ''}${privateTables}<h3 style="margin-top:1em">Groups</h3>${groupRows}` +
     '<p class="note">A private table is seen by the people in any of its groups, and by nobody else.  A group can be deleted once nobody is in it and no table is open to it.  Set a table\'s groups in Datasets (Access), a person\'s groups above.</p></div>' +
     `<div class="card gap"><h2>Browser sessions (${num((p.sessions || []).length)})</h2>${sessions}` +

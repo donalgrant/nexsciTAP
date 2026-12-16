@@ -21,6 +21,7 @@ leave, and the service never gives it (it sends no CORS headers), so
 another site's page cannot act here in a signed-in person's name.
 """
 import base64
+import calendar
 import importlib.util
 import json
 import os
@@ -32,7 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / 'deploy' / 'fargate' / 'site' / 'account' / 'config.json'
 HEADER = 'X-Account-Token'
 MOST_TOKENS = 10                # unexpired tokens one person may hold
-DAYS = 90                       # a token's life when none is asked for
+END = 'custom:until'            # the last day a person's account is good for (deploy/people/stack.yaml)
 SHOWN = 12                      # characters of a token's hash that name it on the page
 
 _tool = None
@@ -84,17 +85,35 @@ def ours(said, pool, client):
             and said.get('client_id') == client and said.get('token_use') == 'access')
 
 
+def ends(day):
+    """
+    When an account good until this day ('YYYY-MM-DD') ends, or None for what is not a day.  The
+    day is good everywhere on Earth:  it is last over at noon UTC of the day after.
+    """
+    try:
+        if not re.fullmatch(r'20\d\d-\d\d-\d\d', day or ''):
+            return None
+        return calendar.timegm(time.strptime(day, '%Y-%m-%d')) + 36 * 3600
+    except (TypeError, ValueError):
+        return None
+
+
 def who(token, cognito=None):
     """
     The signed-in person (their email address, in lower case), and whether
     they have an authenticator, or (None, False) if the token is not one of
     ours or Cognito does not vouch for it.
     """
+    return person(token, cognito)[:2]
+
+
+def person(token, cognito=None):
+    """who(), and the last day of the person's account as the pool has it ('' if it has none)."""
     if not token or len(token) > 4096:
-        return None, False
+        return None, False, ''
     pool, client = settings()
     if not ours(claims(token), pool, client):
-        return None, False
+        return None, False, ''
     if cognito is None:
         import boto3
         from botocore import UNSIGNED
@@ -104,17 +123,17 @@ def who(token, cognito=None):
     try:
         user = cognito.get_user(AccessToken=token)
     except Exception:
-        return None, False
+        return None, False, ''
     attrs = {a['Name']: a['Value'] for a in user.get('UserAttributes', [])}
     email = (attrs.get('email') or '').strip().lower()
     # Only an address Cognito has verified:  the pool holds a changed address back until the
     # person proves they receive mail there (deploy/people/stack.yaml), and this holds it too
     # (security review of 12 December 2026).
     if attrs.get('email_verified') != 'true':
-        return None, False
+        return None, False, ''
     if not tool().USER.fullmatch(email) or len(email) > 64:
-        return None, False
-    return email, 'SOFTWARE_TOKEN_MFA' in (user.get('UserMFASettingList') or [])
+        return None, False, ''
+    return email, 'SOFTWARE_TOKEN_MFA' in (user.get('UserMFASettingList') or []), attrs.get(END, '')
 
 
 def groups_of(token):
@@ -130,14 +149,14 @@ SESSIONS_HELD = 5               # a person's sessions at once;  a new one ends t
 SESSION_HOURS = 8               # as long as a sign-in to the people's pool lasts
 
 
-def _new_session(kvs, arn, user, groups, now):
+def _new_session(kvs, arn, user, groups, now, last=None):
     """A session's token, its key and what is kept, and the person's sessions to remove with it."""
     import hashlib
     import secrets
     token = 'aiabs_' + secrets.token_urlsafe(32)
     key = SESSION_KEY + hashlib.sha256(token.encode()).hexdigest()
-    kept = {'user': user, 'groups': list(groups), 'until': now + SESSION_HOURS * 3600, 'made': now,
-            'name': 'browser session'}
+    kept = {'user': user, 'groups': list(groups), 'until': min(now + SESSION_HOURS * 3600, int(last or 1 << 62)),
+            'made': now, 'name': 'browser session'}
     mine = [(k, v) for k, v in sessions(kvs, arn) if v.get('user') == user]
     stale = [k for k, v in mine if v.get('until', 0) <= now]
     # At most SESSIONS_HELD at once, so a person cannot fill the store (security review of
@@ -147,7 +166,7 @@ def _new_session(kvs, arn, user, groups, now):
     return token, key, kept, stale[:40]
 
 
-def start_session(kvs, arn, user, groups=(), now=None, signed=None):
+def start_session(kvs, arn, user, groups=(), now=None, signed=None, last=None):
     """
     A session for this person's browser:  a token of its own kind, which
     the door reads from the cookie SESSION_COOKIE as it reads an access
@@ -155,6 +174,7 @@ def start_session(kvs, arn, user, groups=(), now=None, signed=None):
     scripts cannot read;  the store keeps only its hash.  The person's
     sessions that have expired are removed at the same time.  Returns the
     token (for the cookie only) and the start of its hash (to end it by).
+    last:  when the person's account ends, which the session does not outlast.
     """
     now = int(now or time.time())
     # The person's sessions are read and the new one written as one step:  the write is made
@@ -166,7 +186,7 @@ def start_session(kvs, arn, user, groups=(), now=None, signed=None):
         # here, after the store's state is noted, so a change since refuses the write below.)
         if signed is not None and tool().too_old(kvs, arn, user, signed):
             raise tool().Stale(user)
-        token, key, kept, stale = _new_session(kvs, arn, user, groups, now)
+        token, key, kept, stale = _new_session(kvs, arn, user, groups, now, last)
         try:
             kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': key, 'Value': json.dumps(kept, separators=(',', ':'))}],
                             Deletes=[{'Key': k} for k in stale])
@@ -190,7 +210,7 @@ HANDOFF_SECONDS = 60
 CODE = re.compile(r'[A-Za-z0-9_-]{40,60}')
 
 
-def start_handoff(kvs, arn, user, groups=(), now=None, signed=None):
+def start_handoff(kvs, arn, user, groups=(), now=None, signed=None, last=None):
     """
     A code good once, for HANDOFF_SECONDS, that becomes this person's session where it is redeemed.
     The code carries the time of the sign-in it was made from, for redeem() to hold against the
@@ -204,6 +224,8 @@ def start_handoff(kvs, arn, user, groups=(), now=None, signed=None):
     kept = {'user': user, 'groups': list(groups), 'until': now + HANDOFF_SECONDS}
     if signed is not None:
         kept['signed'] = int(signed or 0)
+    if last is not None:
+        kept['last'] = int(last)
     stale, more = [], {}
     while True:                         # codes never redeemed go with the next one made
         page = kvs.list_keys(KvsARN=arn, **more)
@@ -262,7 +284,11 @@ def redeem(kvs, arn, code, now=None):
         if tool().too_old(kvs, arn, user, kept.get('signed', 0)):
             tool().change(kvs, arn, deletes=[key])
             return None
-        token, skey, skept, stale = _new_session(kvs, arn, user, groups, now)
+        last = kept.get('last')
+        if last is not None and (not isinstance(last, (int, float)) or last <= now):
+            tool().change(kvs, arn, deletes=[key])
+            return None                 # the account ended in the minute since
+        token, skey, skept, stale = _new_session(kvs, arn, user, groups, now, last)
         try:
             kvs.update_keys(KvsARN=arn, IfMatch=etag, Puts=[{'Key': skey, 'Value': json.dumps(skept, separators=(',', ':'))}],
                             Deletes=[{'Key': k} for k in [key] + stale])
@@ -357,7 +383,7 @@ def sweep(kvs, arn, user=None, now=None, most=40):
     return len(gone)
 
 
-def act(kvs, arn, user, asked, groups=(), signed=None):
+def act(kvs, arn, user, asked, groups=(), signed=None, last=None):
     """
     Do what the page asked, for this person.  Returns (status, answer).
     asked is the page's JSON:  {"action": "list"}, {"action": "make",
@@ -367,12 +393,12 @@ def act(kvs, arn, user, asked, groups=(), signed=None):
     action = asked.get('action') if isinstance(asked, dict) else None
     if action == 'list':
         return 200, {'user': user, 'groups': list(groups), 'tokens': theirs(kvs, arn, user), 'most': MOST_TOKENS,
-                     'mostDays': at.MOST_DAYS}
+                     'mostDays': at.MOST_DAYS, 'days': at.DAYS}
     if action == 'make':
         said = str(asked.get('name') or '')
         name = at.plain(said)
         try:
-            days = int(DAYS if asked.get('days') in (None, '') else asked['days'])
+            days = int(at.DAYS if asked.get('days') in (None, '') else asked['days'])
         except (TypeError, ValueError):
             return 400, {'error': 'The days a token lasts must be a whole number.'}
         if not 1 <= days <= at.MOST_DAYS:
@@ -384,7 +410,7 @@ def act(kvs, arn, user, asked, groups=(), signed=None):
         sweep(kvs, arn, user)
         if sum(not t['expired'] for t in theirs(kvs, arn, user)) >= MOST_TOKENS:
             return 400, {'error': f'You have {MOST_TOKENS} tokens in force, the most one person may hold.  Revoke one first.'}
-        token = at.make(kvs, arn, user, list(groups), days, name, signed=signed)
+        token = at.make(kvs, arn, user, list(groups), days, name, signed=signed, ends=last)
         # Requests at once could each have counted room (security review of 12 December 2026,
         # item 5):  count again with this one in, and take it back if the person is now over.
         mine = sorted((kept.get('made', 0), k) for k, kept in at.held(kvs, arn)
@@ -417,12 +443,20 @@ def keep(signed, asked, kvs, arn, cognito=None):
     from the caller.  Returns {"status", "body", "user", "mfa", "note",
     "cookie"}, "cookie" the Set-Cookie value or None.
     """
-    user, mfa = who(signed, cognito)
+    user, mfa, day = person(signed, cognito)
     if not user:
         return {'status': 401, 'body': {'error': 'Sign in again.'}, 'user': '', 'mfa': False,
                 'note': {'err': 'not signed in'}, 'cookie': None}
     action = str(asked.get('action', ''))[:20] if isinstance(asked, dict) else ''
     out = {'user': user, 'mfa': mfa, 'cookie': None}
+    # An account ends (David Imel, 16 December 2026).  The panel's timer switches it off within minutes
+    # of its end;  until it has, and for an account nobody gave an end, nothing is made or shown here.
+    # What takes away (revoke, endsession) is let through.
+    last = ends(day)
+    if action not in ('revoke', 'endsession') and (last is None or last <= time.time()):
+        why = (f'Your account was good until {day}, and has ended.' if last else 'Your account has no end date, so it is not yet in order.')
+        return dict(out, status=403, body={'error': why + '  To go on using it, write to the service\'s administrator.'},
+                    note={'act': action, 'err': 'account ended' if last else 'account without an end'})
     # When the sign-in was made, by its own word (Cognito has vouched for the token whole):  whatever
     # it makes is held against the time the person's groups were last changed.
     try:
@@ -432,23 +466,25 @@ def keep(signed, asked, kvs, arn, cognito=None):
     try:
         if action == 'session':
             # The browser's session:  the token goes in a cookie its pages cannot read, never in the body.
-            token, ident, until = start_session(kvs, arn, user, groups_of(signed), signed=at)
+            token, ident, until = start_session(kvs, arn, user, groups_of(signed), signed=at, last=last)
             return dict(out, status=200, body={'session': ident, 'until': until}, note={'act': action, 'id': ident},
                         cookie=cookie(token, until))
         if action == 'handoff':
             # For the service's host, which sets the session's cookie (above, HANDOFF_KEY).
-            return dict(out, status=200, body={'code': start_handoff(kvs, arn, user, groups_of(signed), signed=at)},
+            return dict(out, status=200, body={'code': start_handoff(kvs, arn, user, groups_of(signed), signed=at, last=last)},
                         note={'act': action})
         if action == 'endsession':
             ended = end_session(kvs, arn, user, asked.get('id'))
             return dict(out, status=200, body={'ended': ended}, cookie=cookie(None),
                         note={'act': action, 'id': str(asked.get('id', ''))[:12]})
-        status, body = act(kvs, arn, user, asked, groups_of(signed), signed=at)
+        status, body = act(kvs, arn, user, asked, groups_of(signed), signed=at, last=last)
     except tool().Stale:
         return dict(out, status=401, body={'error': 'Your groups have been changed since you signed in.  Sign in again.'},
                     note={'act': action, 'err': 'sign-in older than a change of groups'})
     if status == 200:
         body['mfa'] = mfa
+        if last:
+            body.update(goodUntil=day, ends=last)
     note = {'act': action}
     if status != 200:
         note['err'] = body.get('error', '')[:200]

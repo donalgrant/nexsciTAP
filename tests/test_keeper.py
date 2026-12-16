@@ -154,7 +154,7 @@ def test_the_page_api_is_answered_by_the_keeper_itself(monkeypatch, capsys):
     s = Store()
     monkeypatch.setattr(keeper, 'TOKEN_STORE', 'arn')
     monkeypatch.setattr(keeper, 'kvs', lambda: s)
-    monkeypatch.setattr(account, 'who', lambda token, cognito=None: ('alice@example.edu', False) if token == 'good' else (None, False))
+    monkeypatch.setattr(account, 'person', lambda token, cognito=None: ('alice@example.edu', False, '2098-12-31') if token == 'good' else (None, False, ''))
     r = keeper.handler(_url('POST', '/account/api', json.dumps({'action': 'make', 'name': 'laptop'}),
                             x_account_token='good', x_viewer_ip='131.215.1.2'))
     assert r['statusCode'] == 200 and json.loads(r['body'])['token'].startswith('aiab_')
@@ -172,7 +172,7 @@ def test_a_session_from_the_page_comes_back_as_a_cookie_of_the_answer(monkeypatc
     s = Store()
     monkeypatch.setattr(keeper, 'TOKEN_STORE', 'arn')
     monkeypatch.setattr(keeper, 'kvs', lambda: s)
-    monkeypatch.setattr(account, 'who', lambda token, cognito=None: ('alice@example.edu', False))
+    monkeypatch.setattr(account, 'person', lambda token, cognito=None: ('alice@example.edu', False, '2098-12-31'))
     r = keeper.handler(_url('POST', '/account/api', '{"action":"session"}', x_account_token='good'))
     assert r['statusCode'] == 200 and r['cookies'][0].startswith('__Host-aiab_session=aiabs_')
     assert 'aiabs_' not in r['body']

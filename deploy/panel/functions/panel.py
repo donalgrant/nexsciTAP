@@ -4159,6 +4159,10 @@ TOKEN_STORE = os.environ.get('TOKEN_STORE', '')
 TOKEN_KEY = 't-'
 PERSON = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
 GROUP_NAME = re.compile(r'[A-Za-z0-9_-]{1,40}')
+END = 'custom:until'            # the last day an account is good for (deploy/people/stack.yaml;  read by TAP/account.py)
+ACCOUNT_DAYS = 365              # an account's life when no day is given (David Imel, 16 December 2026)
+ACCOUNT_MOST_DAYS = 731         # and the furthest ahead one may be
+ENDING_DAYS = 14                # the administrator is told this long before an account ends
 MOST_GROUPS = 16                # as many as a token carries (tools/access_token.py):  the store keeps 1 KB a key
 
 
@@ -4263,19 +4267,34 @@ def _person(user):
     return (attrs.get('email') or user.get('Username') or '').lower()
 
 
-def people_list():
+def account_ends(day):
+    """
+    When an account good until this day ('YYYY-MM-DD') ends:  at noon UTC of the day after, when the
+    day is over everywhere on Earth.  None for what is not a day.  (As ends() in TAP/account.py.)
+    """
+    try:
+        if not re.fullmatch(r'20\d\d-\d\d-\d\d', day or ''):
+            return None
+        return int((datetime.strptime(day, '%Y-%m-%d').replace(tzinfo=timezone.utc) + timedelta(hours=36)).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def people_list(groups=True):
     pool, out, more = _pool(), [], {}
     while True:
         page = pool.list_users(UserPoolId=PEOPLE_POOL, **more)
         for u in page.get('Users', []):
+            day = next((a.get('Value', '') for a in u.get('Attributes', []) if a['Name'] == END), '')
             out.append({'email': _person(u), 'username': u['Username'], 'status': u.get('UserStatus', ''),
-                        'enabled': u.get('Enabled', True), 'created': u['UserCreateDate'].timestamp()})
+                        'enabled': u.get('Enabled', True), 'created': u['UserCreateDate'].timestamp(),
+                        'until': day, 'ends': account_ends(day)})
         if not page.get('PaginationToken'):
             break
         more = {'PaginationToken': page['PaginationToken']}
-    for p in out:
-        groups = pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=p['username']).get('Groups', [])
-        p['groups'] = sorted(g['GroupName'] for g in groups)
+    for p in out if groups else ():
+        its = pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=p['username']).get('Groups', [])
+        p['groups'] = sorted(g['GroupName'] for g in its)
     return sorted(out, key=lambda p: p['email'])
 
 
@@ -4478,8 +4497,111 @@ def _set_groups(username, email, groups, new=False):
     return len(rewritten)
 
 
+def _end_asked(body):
+    """The last day asked for, 'YYYY-MM-DD':  a year from today if none is."""
+    day = str(body.get('until') or '').strip()
+    if not day:
+        return (now() + timedelta(days=ACCOUNT_DAYS)).strftime('%Y-%m-%d')
+    if account_ends(day) is None:
+        raise Refused(f'Give the last day as YYYY-MM-DD:  {day[:20]!r} is not one.')
+    if day < today():
+        raise Refused(f'{day} is past (today is {today()}, UTC).  To end an account now, remove the person.')
+    if day > (now() + timedelta(days=ACCOUNT_MOST_DAYS)).strftime('%Y-%m-%d'):
+        raise Refused('An account lasts at most two years before it is renewed.')
+    return day
+
+
+def _hold_to(email, ends):
+    """
+    Nothing of this person's outlasts their account:  each token and session that would is cut to its
+    end, and a sign-in code on its way goes.  Returns how many were cut.
+    """
+    cut = set()
+
+    def change(held):
+        puts, deletes = [], []
+        for k, v in held:
+            if not isinstance(v, dict) or v.get('user') != email:
+                continue
+            if k.startswith(HANDOFF_KEY):
+                deletes.append(k)
+            elif v.get('until', 0) > ends:
+                puts.append((k, json.dumps(dict(v, until=ends), separators=(',', ':'))))
+                cut.add(k)
+        return puts, deletes
+    tokens_update(change)
+    return len(cut)
+
+
+def _clear(email):
+    """Remove every token, session and sign-in code of this person, and leave their mark.  Returns the keys that went."""
+    at, mine = int(time.time()), set()
+
+    def change(held):
+        gone = [k for k, v in held if isinstance(v, dict) and v.get('user') == email]
+        mine.update(gone)
+        return ([] if _marked(held, email, at) else [(stale_key(email), str(at))]), gone
+    tokens_update(change)
+    return mine
+
+
+def expire_accounts():
+    """
+    Called by the timer.  An account past its last day is switched off and kept (David Imel, 16
+    December 2026):  its sign-ins end, and its tokens and sessions go and do not come back when it is
+    renewed.  And whatever the store holds that would outlast its owner's account is cut to it (a token
+    put back from the backup, one made by hand).  The administrator is told ENDING_DAYS before, and on
+    the day.  An account with no end is left as it is:  the People tab says so, and the account page
+    makes nothing for it.
+    """
+    if not PEOPLE_POOL or not TOKEN_STORE:
+        return 0
+    at, pool, done = time.time(), _pool(), 0
+    people = [p for p in people_list(groups=False) if p['ends']]
+    held = {}
+    for k, v in tokens_held((TOKEN_KEY, SESSION_KEY, HANDOFF_KEY)):
+        if isinstance(v, dict) and v.get('user'):
+            held.setdefault(v['user'], []).append(v.get('until', 0))
+    for p in people:
+        if p['ends'] <= at:
+            if p['enabled']:
+                pool.admin_disable_user(UserPoolId=PEOPLE_POOL, Username=p['username'])
+                pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=p['username'])
+            # Whenever it holds anything, and not only as it is switched off:  a run cut short between
+            # the two is finished by the next.
+            went = _clear(p['email']) if p['enabled'] or held.get(p['email']) else ()
+            if p['enabled']:
+                record('the timer', 'people', {'account ended': p['email'], 'good until': p['until'],
+                                               'tokens': sum(k.startswith(TOKEN_KEY) for k in went)})
+                done += 1
+        elif any(t > p['ends'] for t in held.get(p['email'], [])):
+            _hold_to(p['email'], p['ends'])
+    _tell_of_endings(people, at)
+    return done
+
+
+def _tell_of_endings(people, at):
+    """One email for each account that is about to end, and one when it has, for each last day it is given."""
+    said = load_state('endings', {})
+    due = {}
+    for p in people:
+        what = 'ended' if p['ends'] <= at else 'ending' if p['ends'] <= at + ENDING_DAYS * 86400 else None
+        if what and said.get(p['email']) != [what, p['until']]:
+            due[p['email']] = [what, p['until']]
+    if due:
+        lines = [f'{who}:  ' + (f'the account was good until {day} and is now switched off.' if what == 'ended' else f'the account is good until {day}.')
+                 for who, (what, day) in sorted(due.items())]
+        announce('accounts ending', '\n'.join(lines) + '\n\nTo renew one, give it a new last day in the People tab.  '
+                 'A renewed account keeps its groups, password and authenticator;  its tokens are made anew.')
+    here = {p['email'] for p in people}
+    new = {k: v for k, v in dict(said, **due).items() if k in here}
+    if new != said:
+        # Written after the email has gone:  one that could not be sent is tried again by the next run.
+        change_state('endings', lambda d: {k: v for k, v in dict(d, **due).items() if k in here}, {})
+
+
 def people_control(body, who):
-    """{"action": "people", "do": invite | resend | newapp | groups | remove | revoke | endsession | delgroup, ...}"""
+    """{"action": "people", "do": invite | until | resend | newapp | groups | remove | revoke | endsession | delgroup, ...}"""
     if not PEOPLE_POOL or not TOKEN_STORE:
         raise Refused('This panel is not told of the people\'s pool or the store of tokens (PeoplePool, TokenStore).')
     do = body.get('do')
@@ -4528,19 +4650,33 @@ def people_control(body, who):
         raise Refused('Give an email address, at most 64 characters.')
     pool = _pool()
     if do == 'invite':
-        groups = _groups_asked(body)
+        groups, day = _groups_asked(body), _end_asked(body)
         if _find(email):
             raise Refused(f'{email} has an account already.')
         pool.admin_create_user(UserPoolId=PEOPLE_POOL, Username=email, DesiredDeliveryMediums=['EMAIL'],
-                               UserAttributes=[{'Name': 'email', 'Value': email}, {'Name': 'email_verified', 'Value': 'true'}])
+                               UserAttributes=[{'Name': 'email', 'Value': email}, {'Name': 'email_verified', 'Value': 'true'},
+                                               {'Name': END, 'Value': day}])
         person = _find(email)
         if groups:
             _set_groups(person['username'], email, groups, new=True)
-        record(who, 'people', {'invited': email, 'groups': groups})
-        return {'invited': email, 'groups': groups}
+        record(who, 'people', {'invited': email, 'groups': groups, 'good until': day})
+        return {'invited': email, 'groups': groups, 'until': day}
     person = _find(email)
     if not person:
         raise Refused(f'{email} has no account.')
+    if do == 'until':
+        # A new last day:  longer, shorter, or for an account that has ended, which this switches on again.
+        day = _end_asked(body)
+        pool.admin_update_user_attributes(UserPoolId=PEOPLE_POOL, Username=person['username'],
+                                          UserAttributes=[{'Name': END, 'Value': day}])
+        if not person['enabled']:
+            # What it held was cleared when it ended;  looked at again, so that nothing from before comes back with it.
+            _clear(email)
+            pool.admin_enable_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
+        cut = _hold_to(email, account_ends(day))
+        record(who, 'people', {'good until of': email, 'before': person['until'] or 'no date', 'after': day,
+                               'switched on': not person['enabled'], 'cut short': cut})
+        return {'email': email, 'until': day, 'switchedOn': not person['enabled'], 'cut': cut}
     if do == 'resend':
         if person['status'] != 'FORCE_CHANGE_PASSWORD':
             raise Refused(f'{email} has signed in already;  there is no invitation to send again.')
@@ -4580,24 +4716,14 @@ def people_control(body, who):
     if do == 'remove':
         if body.get('confirm') != email:
             raise Refused('To remove a person, confirm with their email address.')
-        mine = set()
-
-        def clear():
-            # Everything of theirs goes, and a mark stays:  a request the pool vouched for before the
-            # account went can write nothing after it (found by a reviewer that was not Claude,
-            # 14 December 2026).  Done before the account is deleted and again after, so that a try
-            # cut short in the middle leaves nothing that a second try cannot find.
-            at = int(time.time())
-
-            def change(held):
-                gone = [k for k, v in held if isinstance(v, dict) and v.get('user') == email]
-                mine.update(gone)
-                return ([] if _marked(held, email, at) else [(stale_key(email), str(at))]), gone
-            tokens_update(change)
+        # Everything of theirs goes, and a mark stays:  a request the pool vouched for before the
+        # account went can write nothing after it (found by a reviewer that was not Claude,
+        # 14 December 2026).  Done before the account is deleted and again after, so that a try
+        # cut short in the middle leaves nothing that a second try cannot find.
         pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=person['username'])
-        clear()
+        mine = set(_clear(email))
         pool.admin_delete_user(UserPoolId=PEOPLE_POOL, Username=person['username'])
-        clear()
+        mine |= _clear(email)
         tokens = sum(k.startswith(TOKEN_KEY) for k in mine)
         record(who, 'people', {'removed': email, 'tokens': tokens, 'sessions': sum(k.startswith(SESSION_KEY) for k in mine)})
         return {'removed': email, 'tokens': tokens}
@@ -5051,7 +5177,7 @@ def tick():
     out = {}
     # (ingests:  a conversion that ended with nobody looking at the Datasets tab has its result collected all the same.)
     for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch),
-                       ('sessions', sweep_sessions), ('backup', backup_store), ('ingests', lambda: len(ingests()))):
+                       ('sessions', sweep_sessions), ('accounts', expire_accounts), ('backup', backup_store), ('ingests', lambda: len(ingests()))):
         try:
             out[name] = step()
         except Exception as e:
@@ -5088,6 +5214,22 @@ def handler(event, context):
         user = signed_in(headers)
         if not user:
             return respond(401, {'error': 'Sign in to use the panel.'})
+
+    if http.get('method', 'GET') == 'POST' and name == 'signout':
+        # The sign-in itself ends, in this pool and everywhere the person is signed in to it, and not only
+        # this page's hold on it.  (Another copy of this function may go on knowing it for two minutes:  _known.)
+        if headers.get('x-panel') != '1':
+            return respond(403, {'error': 'Not from the panel page.'})
+        token = headers.get('x-panel-token', '')
+        _known.pop(token, None)
+        if not SIGN_IN:
+            return respond(200, {'signedOut': False})
+        try:
+            aws('cognito-idp').global_sign_out(AccessToken=token)
+        except Exception as e:
+            print(f'sign-out failed: {type(e).__name__}')
+            return respond(502, {'error': 'The sign-in could not be ended.'})
+        return respond(200, {'signedOut': True})
 
     if http.get('method', 'GET') == 'POST' and name == 'control':
         # A page elsewhere cannot add this header to a request it makes the

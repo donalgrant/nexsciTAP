@@ -10,7 +10,7 @@ store and, finding it unexpired, tells the service whose request it is.
 The store holds the hash, the owner, the owner's groups, a name and the
 expiry;  the token itself is shown once, here, and kept nowhere.
 
-    access_token.py make USER [--groups a,b] [--days 90] [--name TEXT]
+    access_token.py make USER [--groups a,b] [--days 30] [--name TEXT]
     access_token.py list [USER]
     access_token.py revoke HASH-PREFIX | --user USER
 
@@ -29,7 +29,8 @@ import time
 
 MOST_KEYS = 50                  # keys in one write to the store (CloudFront's limit)
 PREFIX = 't-'                   # a token's key in the store;  the tasks' addresses are the other keys
-MOST_DAYS = 366
+MOST_DAYS = 90                  # a token needs no second factor when it is used (David Imel, 16 December 2026;  366 before)
+DAYS = 30                       # a token's life when none is asked for
 USER = re.compile(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+')
 GROUP = re.compile(r'[A-Za-z0-9_-]{1,40}')
 MOST_GROUPS = 16                # a token's groups:  with the rest, well inside the store's 1 KB a value
@@ -136,10 +137,11 @@ def held(kvs, arn):
         more = {'NextToken': page['NextToken']}
 
 
-def make(kvs, arn, user, groups=(), days=90, name='', now=None, signed=None):
+def make(kvs, arn, user, groups=(), days=DAYS, name='', now=None, signed=None, ends=None):
     """
     Make a token for the user and return it.  It cannot be had again.  signed:  the time of the
     sign-in it is made from (the account page's), or None for one an administrator makes by hand.
+    ends:  when the person's account ends, which no token of theirs outlasts.
     """
     if not USER.fullmatch(user) or len(user) > 64:
         raise ValueError(f'not an account (written like an email address, at most 64 characters): {user!r}')
@@ -153,7 +155,7 @@ def make(kvs, arn, user, groups=(), days=90, name='', now=None, signed=None):
         raise ValueError(f'a token lasts 1 to {MOST_DAYS} days')
     now = int(now or time.time())
     token = 'aiab_' + secrets.token_urlsafe(32)
-    kept = {'user': user, 'groups': groups, 'until': now + days * 86400, 'made': now,
+    kept = {'user': user, 'groups': groups, 'until': min(now + days * 86400, int(ends or 1 << 62)), 'made': now,
             'name': plain(name)}
     value = json.dumps(kept, separators=(',', ':'))
     if len(value.encode()) > MOST_VALUE:
@@ -210,7 +212,7 @@ def main(argv=None):
     m = sub.add_parser('make')
     m.add_argument('user')
     m.add_argument('--groups', default='')
-    m.add_argument('--days', type=int, default=90)
+    m.add_argument('--days', type=int, default=DAYS)
     m.add_argument('--name', default='')
     ls = sub.add_parser('list')
     ls.add_argument('user', nargs='?')

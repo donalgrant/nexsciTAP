@@ -14,7 +14,7 @@ Description: >-
 #     --tags Project=archive-in-a-box-pilot --profile ipac-mgr --region us-west-2
 # Invite a person:
 #   aws cognito-idp admin-create-user --user-pool-id <People> --username EMAIL \
-#     --user-attributes Name=email,Value=EMAIL Name=email_verified,Value=true \
+#     --user-attributes Name=email,Value=EMAIL Name=email_verified,Value=true Name=custom:until,Value=YYYY-MM-DD \
 #     --desired-delivery-mediums EMAIL --profile ipac-mgr --region us-west-2
 
 Parameters:
@@ -71,6 +71,12 @@ Resources:
       UserPoolTier: ESSENTIALS
       DeletionProtection: ACTIVE
       UsernameAttributes: [email]
+      # The last day an account is good for (YYYY-MM-DD), written by the administrator alone:  the
+      # page's client may not write it (WriteAttributes, below).  The store keeper reads it whenever
+      # the person asks for anything (TAP/account.py), and the panel's timer switches the account off
+      # after it.  An attribute once added to a pool can never be taken out of it.
+      Schema:
+        - {Name: until, AttributeDataType: String, Mutable: true, StringAttributeConstraints: {MinLength: '10', MaxLength: '10'}}
       AutoVerifiedAttributes: [email]
       # A person's address is who they are to the service (TAP/account.py), so a change of it
       # takes effect only once they prove they receive mail there (security review of

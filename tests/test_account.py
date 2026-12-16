@@ -26,8 +26,8 @@ GOOD = dict(iss=f'https://cognito-idp.us-west-2.amazonaws.com/{POOL}', client_id
 
 
 class Cognito:
-    def __init__(self, email='Alice@Example.edu', mfa=False, fails=False, verified='true'):
-        self.email, self.mfa, self.fails, self.verified, self.asked = email, mfa, fails, verified, []
+    def __init__(self, email='Alice@Example.edu', mfa=False, fails=False, verified='true', until='2098-12-31'):
+        self.email, self.mfa, self.fails, self.verified, self.until, self.asked = email, mfa, fails, verified, until, []
 
     def get_user(self, AccessToken):
         self.asked.append(AccessToken)
@@ -36,6 +36,8 @@ class Cognito:
         said = [{'Name': 'email', 'Value': self.email}]
         if self.verified is not None:
             said.append({'Name': 'email_verified', 'Value': self.verified})
+        if self.until is not None:
+            said.append({'Name': 'custom:until', 'Value': self.until})
         return {'Username': 'x', 'UserAttributes': said,
                 'UserMFASettingList': ['SOFTWARE_TOKEN_MFA'] if self.mfa else []}
 
@@ -286,7 +288,7 @@ def test_requests_at_once_cannot_pass_the_cap(monkeypatch):
     at = account.tool()
     make = at.make
 
-    def both(kvs, arn, user, groups, days, name, signed=None):
+    def both(kvs, arn, user, groups, days, name, signed=None, ends=None):
         make(kvs, arn, user, groups, days, 'the other request')       # the other one, written meanwhile
         return make(kvs, arn, user, groups, days, name)
     monkeypatch.setattr(at, 'make', both)

@@ -16,11 +16,11 @@ class Pool:
     """A stand-in for the people's user pool."""
 
     def __init__(self):
-        self.users, self.groups, self.sent = {}, {}, []
+        self.users, self.groups, self.sent, self.until, self.off = {}, {}, [], {}, set()
 
     def list_users(self, UserPoolId, **more):
-        return {'Users': [{'Username': u, 'Attributes': [{'Name': 'email', 'Value': u}], 'UserStatus': st,
-                           'Enabled': True, 'UserCreateDate': datetime(2026, 12, 11, tzinfo=timezone.utc)}
+        return {'Users': [{'Username': u, 'Attributes': [{'Name': 'email', 'Value': u}] + ([{'Name': 'custom:until', 'Value': self.until[u]}] if u in self.until else []),
+                           'UserStatus': st, 'Enabled': u not in self.off, 'UserCreateDate': datetime(2026, 12, 11, tzinfo=timezone.utc)}
                           for u, st in self.users.items()]}
 
     def admin_list_groups_for_user(self, UserPoolId, Username):
@@ -41,9 +41,19 @@ class Pool:
     def admin_create_user(self, UserPoolId, Username, DesiredDeliveryMediums, UserAttributes=None, MessageAction=None):
         self.sent.append((Username, MessageAction or 'INVITE'))
         self.users.setdefault(Username, 'FORCE_CHANGE_PASSWORD')
+        self.until.update({Username: a['Value'] for a in UserAttributes or [] if a['Name'] == 'custom:until'})
 
     def admin_delete_user(self, UserPoolId, Username):
         del self.users[Username]
+
+    def admin_update_user_attributes(self, UserPoolId, Username, UserAttributes):
+        self.until[Username] = UserAttributes[0]['Value']
+
+    def admin_disable_user(self, UserPoolId, Username):
+        self.off.add(Username)
+
+    def admin_enable_user(self, UserPoolId, Username):
+        self.off.discard(Username)
 
     def admin_user_global_sign_out(self, UserPoolId, Username):
         self.sent.append((Username, 'SIGNED_OUT'))
@@ -78,7 +88,7 @@ def test_without_a_pool_the_tab_says_so(panel, monkeypatch):
 def test_an_invitation_makes_the_account_and_its_groups(people):
     panel, pool, kvs, rec = people
     out = panel.people_control({'do': 'invite', 'email': ' Alice@Example.EDU ', 'groups': 'hops_team, cosmos'}, 'me')
-    assert out == {'invited': 'alice@example.edu', 'groups': ['cosmos', 'hops_team']}
+    assert {k: out[k] for k in ('invited', 'groups')} == {'invited': 'alice@example.edu', 'groups': ['cosmos', 'hops_team']}
     assert pool.sent == [('alice@example.edu', 'INVITE')] and pool.groups == {'cosmos': {'alice@example.edu'}, 'hops_team': {'alice@example.edu'}}
     view = panel.view_people({})
     assert view['people'][0]['email'] == 'alice@example.edu' and view['people'][0]['groups'] == ['cosmos', 'hops_team']

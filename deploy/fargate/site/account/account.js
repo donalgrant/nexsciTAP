@@ -189,6 +189,7 @@ tap = pyvo.dal.TAPService('${esc(service())}/TAP', session=session)</pre>
       : '<p class="notice">This browser is not signed in to the service itself, only to this page.  Sign out and in again to have the service know you.</p>';
     const groups = (state.groups || []).length ? `;  groups ${state.groups.map((g) => `<b>${esc(g)}</b>`).join(', ')}` : '';
     main(`<div class="who"><span>Signed in as <b>${esc(state.user)}</b>${groups}</span><button class="act" id="out">Sign out</button></div>
+      ${state.goodUntil ? `<p class="notice${state.ends * 1000 - Date.now() < 30 * 86400e3 ? ' err' : ''}">Your account is good until <b>${esc(state.goodUntil)}</b>.${state.ends * 1000 - Date.now() < 30 * 86400e3 ? '  Write to the service\'s administrator to have it renewed;  your tokens and sign-in stop with it.' : ''}</p>` : ''}
       ${session}
       <section><h2>Access tokens</h2>
         <p>A token stands for you:  whoever holds it can query the service as you, until it expires or you revoke it.  Keep it out of notebooks and code you share.</p>
@@ -196,9 +197,9 @@ tap = pyvo.dal.TAPService('${esc(service())}/TAP', session=session)</pre>
         <div id="err"></div>
         ${tokensTable(state.tokens)}
         <form class="row" id="make"><label>Name<input id="name" maxlength="60" placeholder="laptop, a notebook, a script" required></label>
-          <label>Days it lasts<input id="days" type="number" min="1" max="${state.mostDays}" value="90" style="width:6em"></label>
+          <label>Days it lasts<input id="days" type="number" min="1" max="${state.mostDays}" value="${state.days || 30}" style="width:6em"></label>
           <button class="act main" ${n >= state.most ? 'disabled' : ''}>Make a token</button></form>
-        <p style="color:#666;font-size:.9em">At most ${state.most} tokens in force, each for at most ${state.mostDays} days.  A new or revoked token takes effect within about a minute.</p>
+        <p style="color:#666;font-size:.9em">At most ${state.most} tokens in force, each for at most ${state.mostDays} days, and none past the end of your account.  A new or revoked token takes effect within about a minute.</p>
       </section>
       <section><h2>Authenticator app</h2><div id="mfa">${required()
         ? '<p>Your sign-in asks for a code from your authenticator app, as everyone\'s does.  To move to a new phone or another app, do it here while you still have the old one.  If you have lost it, write to the service\'s administrator.</p><p><button class="act" id="mfaon">Change to another app</button></p>'
