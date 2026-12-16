@@ -16,7 +16,7 @@ class Pool:
     """A stand-in for the people's user pool."""
 
     def __init__(self):
-        self.users, self.groups, self.sent, self.until, self.off = {}, {}, [], {}, set()
+        self.users, self.groups, self.sent, self.until, self.off, self.words = {}, {}, [], {}, set(), {}
 
     def list_users(self, UserPoolId, **more):
         return {'Users': [{'Username': u, 'Attributes': [{'Name': 'email', 'Value': u}] + ([{'Name': 'custom:until', 'Value': self.until[u]}] if u in self.until else []),
@@ -27,10 +27,14 @@ class Pool:
         return {'Groups': [{'GroupName': g} for g, who in self.groups.items() if Username in who]}
 
     def list_groups(self, UserPoolId, Limit):
-        return {'Groups': [{'GroupName': g} for g in self.groups]}
+        return {'Groups': [{'GroupName': g, 'Description': self.words.get(g, '')} for g in self.groups]}
 
     def create_group(self, UserPoolId, GroupName, Description):
         self.groups[GroupName] = set()
+        self.words[GroupName] = Description
+
+    def update_group(self, UserPoolId, GroupName, Description):
+        self.words[GroupName] = Description
 
     def admin_add_user_to_group(self, UserPoolId, Username, GroupName):
         self.groups[GroupName].add(Username)
@@ -87,6 +91,7 @@ def test_without_a_pool_the_tab_says_so(panel, monkeypatch):
 
 def test_an_invitation_makes_the_account_and_its_groups(people):
     panel, pool, kvs, rec = people
+    pool.groups = {g: set() for g in ('hops_team', 'cosmos',)}
     out = panel.people_control({'do': 'invite', 'email': ' Alice@Example.EDU ', 'groups': 'hops_team, cosmos'}, 'me')
     assert {k: out[k] for k in ('invited', 'groups')} == {'invited': 'alice@example.edu', 'groups': ['cosmos', 'hops_team']}
     assert pool.sent == [('alice@example.edu', 'INVITE')] and pool.groups == {'cosmos': {'alice@example.edu'}, 'hops_team': {'alice@example.edu'}}
@@ -108,6 +113,7 @@ def test_what_is_not_right_is_refused(people, body):
 
 def test_a_change_of_groups_reaches_the_persons_tokens_and_no_one_elses(people):
     panel, pool, kvs, _ = people
+    pool.groups = {g: set() for g in ('hops_team',)}
     pool.users['alice@example.edu'] = 'CONFIRMED'
     token(kvs, 'aa' * 32, 'alice@example.edu', ['old'])
     token(kvs, 'bb' * 32, 'bob@example.edu', ['old'])
@@ -157,6 +163,7 @@ def test_any_token_is_revoked_by_the_start_of_its_hash(people):
 
 def test_a_persons_sessions_follow_their_groups_and_go_with_them(people):
     panel, pool, kvs, _ = people
+    pool.groups = {g: set() for g in ('cosmos',)}
     pool.users['alice@example.edu'] = 'CONFIRMED'
     token(kvs, 'aa' * 32, 'alice@example.edu')
     kvs.items['s-' + 'cc' * 32] = json.dumps({'user': 'alice@example.edu', 'groups': [], 'until': 4e9})
@@ -188,6 +195,7 @@ def test_taking_a_person_out_of_a_group_ends_their_sign_in(people):
     # Security review of 12 December 2026:  the account page's sign-in names its groups for
     # 8 hours, and a token made with it would carry a group taken away for a year.
     panel, pool, kvs, _ = people
+    pool.groups = {g: set() for g in ('a', 'b',)}
     pool.users['alice@example.edu'] = 'CONFIRMED'
     # (Since 15 December 2026 every change of groups ends it, an addition too:  a change tried a
     # second time after failing half way has nothing left to take away, and must still end it.)

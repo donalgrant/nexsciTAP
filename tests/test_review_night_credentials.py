@@ -76,6 +76,7 @@ def pool_named(monkeypatch):
 def test_a_change_of_groups_does_not_bring_back_a_token_revoked_meanwhile(people):
     """The tokens were read, then written back with their new groups:  one revoked between the two came back."""
     panel, pool, kvs, _ = people
+    pool.groups = {'new': set()}
     token(kvs, 'aa' * 32, ALICE, ['old'])
     token(kvs, 'cc' * 32, ALICE, ['old'])
     kvs.before_write = lambda: kvs.write('t-' + 'aa' * 32)          # the person revokes it on the account page
@@ -95,6 +96,7 @@ def test_a_token_made_while_groups_change_gets_the_new_groups(people):
 def test_a_token_too_long_for_its_new_groups_loses_its_name_or_goes(people):
     """The store keeps 1 KB under a key.  A write refused for size left every token of the person with the groups taken away."""
     panel, pool, kvs, _ = people
+    pool.groups = {f'{i:02d}' + 'g' * 38: set() for i in range(16)}
     kvs.items['t-' + 'aa' * 32] = json.dumps({'user': ALICE, 'groups': ['old'], 'name': 'é' * 60, 'made': 1, 'until': 4e9})
     groups = [f'{i:02d}' + 'g' * 38 for i in range(16)]
     panel.people_control({'do': 'groups', 'email': ALICE, 'groups': groups}, 'me')

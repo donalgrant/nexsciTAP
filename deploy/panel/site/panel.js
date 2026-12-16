@@ -468,6 +468,55 @@ VIEW.Watch = async function (fresh) {
   h += '<div class="card gap"><h2>Alerts</h2>' + (w.log.length ? '<table><tr><th>When</th><th>Rule</th><th></th><th>What was seen</th></tr>' + w.log.map((a) => `<tr><td class="note" style="white-space:nowrap">${when(a.at)}</td><td>${esc((w.rules.find((r) => r.name === a.rule) || {}).what || a.rule)}</td><td class="${a.state === 'alert' ? 'badText' : 'goodText'}">${a.state === 'alert' ? 'alert' : 'cleared'}</td><td class="note">${esc(a.detail)}</td></tr>`).join('') + '</table>' : '<p class="note">None so far.</p>') + '</div>';
   return h;
 };
+// A question with fields of its own, where prompt() has one line of text.  check(form) says what is wrong with the
+// answer, or nothing;  the question stays until it is right.  Resolves to the form, or null if it was cancelled.
+function question(title, inside, button, check) {
+  return new Promise((done) => {
+    const d = document.createElement('dialog');
+    d.className = 'ask';
+    d.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2>${inside}<p class="badText" data-wrong hidden></p>` +
+      `<div class="form gap"><button class="go" value="ok">${esc(button)}</button><button type="button" data-cancel>Cancel</button></div></form>`;
+    document.body.appendChild(d);
+    const form = d.querySelector('form'), end = (v) => { d.close(); d.remove(); done(v); };
+    d.querySelector('[data-cancel]').onclick = () => end(null);
+    // Ticking a group is choosing "only these groups" (askAccess).
+    form.onchange = (e) => { if (e.target.name === 'group' && e.target.checked && form.who) form.who.value = 'some'; };
+    d.oncancel = (e) => { e.preventDefault(); end(null); };
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const wrong = check ? check(form) : '';
+      const w = d.querySelector('[data-wrong]'); w.hidden = !wrong; w.textContent = wrong || '';
+      if (!wrong) end(form);
+    };
+    d.showModal();
+  });
+}
+// The groups there are, each with a box to tick and what it is for.  One that is named and no longer exists is shown
+// as what it is, unticked:  it opens nothing to anyone.
+function pickGroups(groups, chosen) {
+  const have = groups.filter((g) => g.inPool), gone = chosen.filter((c) => !have.some((g) => g.name === c));
+  return (have.length ? '<div class="picks">' + have.map((g) => `<label><input type="checkbox" name="group" value="${esc(g.name)}" ${chosen.includes(g.name) ? 'checked' : ''}> <span class="mono">${esc(g.name)}</span>` +
+      `${g.description ? ` <span class="note">${esc(g.description)}</span>` : ''}</label>`).join('') + '</div>'
+    : '<p class="note">There are no groups yet.  Make one under Groups on the People tab.</p>') +
+    (gone.length ? `<p class="warnText">No longer a group, and left out when you save:  ${esc(gone.join(', '))}.</p>` : '');
+}
+const picked = (form) => Array.from(form.querySelectorAll('input[name=group]:checked')).map((b) => b.value);
+// Who may see a table:  everyone, or the groups ticked, and until when.  chosen:  null for a new table, which has no answer yet.
+async function askAccess(title, chosen, until, button) {
+  let groups;
+  try { groups = (await get('people')).access.groups; } catch (e) { toast('The groups could not be read:  ' + e.message); return null; }
+  const is = (v) => (chosen && (chosen.length ? 'some' : 'all') === v ? 'checked' : '');
+  const form = await question(title,
+    `<div class="picks"><label><input type="radio" name="who" value="all" ${is('all')}> Everyone who can reach the service</label>` +
+    `<label><input type="radio" name="who" value="some" ${is('some')}> Only people in these groups</label></div>` +
+    `<fieldset data-some>${pickGroups(groups, chosen || [])}` +
+    `<p><label>Private until <input type="date" name="until" value="${esc(until || '')}"></label> <span class="note">Empty for no end.  From 00:00 UTC that day the table is public to everyone, by itself.</span></p></fieldset>` +
+    '<p class="note">To everyone else a private table does not exist:  not listed, and refused as unknown.  The service sees a change within about five minutes.</p>', button,
+    (f) => (!f.who.value ? 'Say who may see it.' : f.who.value === 'some' && !picked(f).length ? 'Tick at least one group, or choose everyone.' : ''));
+  return form && (form.who.value === 'all' ? {groups: [], until: ''} : {groups: picked(form), until: form.until.value});
+}
+const opened = (a) => (a.groups.length ? `open to ${a.groups.join(', ')} only${a.until ? ', until ' + a.until : ''}` : 'open to everyone');
+
 // ---- People:  the service's accounts and every access token (panel.py, view_people) ----
 const PERSON_STATE = {FORCE_CHANGE_PASSWORD: 'invited, not signed in yet', CONFIRMED: 'signed in', RESET_REQUIRED: 'must reset the password'};
 // A year on from an account's last day, or from today if that is later:  what a renewal suggests.
@@ -484,16 +533,31 @@ VIEW.People = async function (fresh) {
   setTimeout(() => {
     const inv = $('#pinvite');
     if (inv) inv.onclick = () => {
-      const email = $('#pemail').value.trim(), groups = $('#pgroups').value.trim(), until = $('#puntil').value;
+      const email = $('#pemail').value.trim(), groups = picked($('#pinvitegroups')), until = $('#puntil').value;
       if (!email) { toast('Give the email address first.'); return; }
-      if (!confirm(`Invite ${email}${groups ? ' into ' + groups : ''}, until ${until || 'a year from today'}?\n\nCognito emails them a temporary password, good for seven days, and the address of the account page.`)) return;
+      if (!confirm(`Invite ${email}${groups.length ? ' into ' + groups.join(', ') : ', in no group'}, until ${until || 'a year from today'}?\n\nCognito emails them a temporary password, good for seven days, and the address of the account page.`)) return;
       act({action: 'people', do: 'invite', email, groups, until}, (o) => `Invited ${o.invited}, until ${o.until}.  The email is on its way.`);
     };
-    document.querySelectorAll('[data-pgroups]').forEach((b) => { b.onclick = () => {
-      const email = b.dataset.pgroups, now = b.dataset.now;
-      const text = prompt(`Groups of ${email}, separated by spaces (letters, digits, _ and -).  Empty for none.\n\nTheir tokens get the new groups;  their sign-in on the account page does at its next sign-in.`, now);
-      if (text === null || text.trim() === now) return;
-      act({action: 'people', do: 'groups', email, groups: text}, (o) => `${o.email}:  ${o.groups.join(', ') || 'no groups'}.  ${o.tokens} token${o.tokens === 1 ? '' : 's'} changed.`);
+    document.querySelectorAll('[data-pgroups]').forEach((b) => { b.onclick = async () => {
+      const email = b.dataset.pgroups, was = b.dataset.now.split(' ').filter(Boolean);
+      const form = await question(`Groups of ${email}`, pickGroups(p.access.groups, was) +
+        '<p class="note">A group decides which private tables they see, and nothing else.  Their access tokens get the new groups at once.  Their sign-in ends, so they sign in again.</p>', 'Save');
+      if (!form) return;
+      const groups = picked(form);
+      if (groups.slice().sort().join(' ') === was.slice().sort().join(' ')) return;
+      act({action: 'people', do: 'groups', email, groups}, (o) => `${o.email}:  ${o.groups.join(', ') || 'no groups'}.  ${o.tokens} token${o.tokens === 1 ? '' : 's'} changed.`);
+    }; });
+    const WORDS = (v) => `<p><label>What it is for<br><input name="words" maxlength="200" value="${esc(v)}" style="width:100%" placeholder="Colleagues trying the pilot, December 2026"></label></p>`;
+    const ng = $('#pnewgroup');
+    if (ng) ng.onclick = async () => {
+      const form = await question('Create a group', '<p><label>Name<br><input name="name" maxlength="40" autocomplete="off" placeholder="hops_team" style="width:100%"></label></p>' + WORDS('') +
+        '<p class="note">Letters, digits, _ and -.  A group cannot be renamed later, only described anew or deleted.  It opens nothing until a table is opened to it (Datasets, Access).</p>', 'Create',
+        (f) => (!/^[A-Za-z0-9_-]{1,40}$/.test(f.elements.name.value.trim()) ? 'A name has only letters, digits, _ and -, at most 40 of them.' : !f.words.value.trim() ? 'Say in a few words what the group is for.' : ''));
+      if (form) act({action: 'people', do: 'newgroup', group: form.elements.name.value.trim(), description: form.words.value.trim()}, (o) => `Made the group ${o.group}.`);
+    };
+    document.querySelectorAll('[data-pdescribe]').forEach((b) => { b.onclick = async () => {
+      const form = await question(`The group ${b.dataset.pdescribe}`, WORDS(b.dataset.words), 'Save', (f) => (f.words.value.trim() ? '' : 'Say in a few words what the group is for.'));
+      if (form && form.words.value.trim() !== b.dataset.words) act({action: 'people', do: 'describegroup', group: b.dataset.pdescribe, description: form.words.value.trim()}, (o) => `Described ${o.group}.`);
     }; });
     document.querySelectorAll('[data-puntil]').forEach((b) => { b.onclick = () => {
       const email = b.dataset.puntil, off = b.dataset.off === '1';
@@ -548,11 +612,11 @@ VIEW.People = async function (fresh) {
   const privateTables = a.tables.length ? '<div class="scroll"><table><tr><th>Private table</th><th>Open to the groups</th><th>People who can see it</th><th>Private until</th><th></th></tr>' +
     a.tables.map((t) => `<tr><td class="mono">${esc(t.table)}</td><td class="mono">${esc(t.groups.join(', ')) || '<span class="note">none</span>'}</td><td class="mono">${few(t.people)}</td><td class="note">${t.until ? esc(t.until) : 'no end'}</td><td>${warn(t.warnings)}</td></tr>`).join('') + '</table></div>'
     : '<p class="note">No table is private:  every served table is open to everyone who can reach the service.</p>';
-  const groupRows = a.groups.length ? '<div class="scroll"><table><tr><th>Group</th><th>People in it</th><th>Tables it opens</th><th class="num">Tokens</th><th class="num">Sessions</th><th></th><th></th></tr>' +
-    a.groups.map((g) => `<tr><td class="mono">${esc(g.name)}</td><td class="mono">${few(g.people)}</td><td class="mono">${esc(g.tables.join(', ')) || '<span class="note">none</span>'}</td>` +
+  const groupRows = a.groups.length ? '<div class="scroll"><table><tr><th>Group</th><th>What it is for</th><th>People in it</th><th>Tables it opens</th><th class="num">Tokens</th><th class="num">Sessions</th><th></th><th></th></tr>' +
+    a.groups.map((g) => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(g.description || '') || '<span class="note">not said</span>'}</td><td class="mono">${few(g.people)}</td><td class="mono">${esc(g.tables.join(', ')) || '<span class="note">none</span>'}</td>` +
       `<td class="num">${num(g.tokens)}</td><td class="num">${num(g.sessions)}</td><td>${warn(g.warnings)}</td>` +
-      `<td>${g.inPool && !g.people.length && !g.tables.length ? `<button class="sm" data-pdelgroup="${esc(g.name)}">Delete</button>` : ''}</td></tr>`).join('') + '</table></div>'
-    : '<p class="note">No groups.  A group is made when it is first named for a person.</p>';
+      `<td style="white-space:nowrap">${g.inPool ? `<button class="sm" data-pdescribe="${esc(g.name)}" data-words="${esc(g.description || '')}">Describe</button>` : ''}${g.inPool && !g.people.length && !g.tables.length ? ` <button class="sm" data-pdelgroup="${esc(g.name)}">Delete</button>` : ''}</td></tr>`).join('') + '</table></div>'
+    : '<p class="note">No groups yet.</p>';
   const sessions = (p.sessions || []).length ? '<div class="scroll"><table><tr><th>Person</th><th>Groups</th><th>Good until</th><th>Hash begins</th><th></th></tr>' +
     p.sessions.map((x) => `<tr><td class="mono">${esc(x.user)}</td><td class="mono">${esc((x.groups || []).join(', '))}</td><td class="note" style="white-space:nowrap">${when(x.until)}</td><td class="mono">${esc(x.id)}</td>` +
       `<td><button class="sm" data-pend="${esc(x.id)}" data-of="${esc(x.user)}">End</button></td></tr>`).join('') + '</table></div>'
@@ -571,10 +635,11 @@ VIEW.People = async function (fresh) {
       (bk.missing ? `<p class="warnText">${num(bk.missing)} token${bk.missing === 1 ? '' : 's'} of that copy ${bk.missing === 1 ? 'is' : 'are'} not in the store now:  revoked since it was made, or lost with the store.</p>` : '') +
       '<div class="form"><button id="prestore">Put back tokens from the backup</button></div>';
   return '<div class="card"><h2>Invite a person</h2><div class="form"><input id="pemail" type="email" placeholder="name@example.edu" style="min-width:18em">' +
-    '<input id="pgroups" placeholder="groups, if any (hops_team cosmos)" style="min-width:16em"><label class="note">Good until <input id="puntil" type="date" value="' + yearFrom({}) + '"></label><button id="pinvite" class="go">Invite</button></div>' +
+    '<label class="note">Good until <input id="puntil" type="date" value="' + yearFrom({}) + '"></label></div>' +
+    '<div id="pinvitegroups"><span class="note">Groups, if any:</span>' + pickGroups(a.groups, []) + '</div><div class="form"><button id="pinvite" class="go">Invite</button></div>' +
     '<p class="note">Cognito emails them a temporary password, good for seven days.  They sign in on the service\'s account page (/account/), choose their own password, and make their own access tokens there.  The sign-in has them add an authenticator app, which every account needs.  Groups are what a private table is opened to (Datasets, Access).</p></div>' +
     `<div class="card gap"><h2>People (${num(p.people.length)})</h2>${people}<p class="note">An account ends by itself after its last day:  it is switched off and kept, its tokens and sign-ins end, and \'Renew\' brings it back.  You have an email two weeks before and on the day.  Remove a person who has left, and an invitation never taken up.</p></div>` +
-    `<div class="card gap"><h2>Who can see what</h2>${a.problem ? `<p class="note warnText">${esc(a.problem)}</p>` : ''}${privateTables}<h3 style="margin-top:1em">Groups</h3>${groupRows}` +
+    `<div class="card gap"><h2>Who can see what</h2>${a.problem ? `<p class="note warnText">${esc(a.problem)}</p>` : ''}${privateTables}<h3 style="margin-top:1em">Groups</h3>${groupRows}<div class="form gap"><button id="pnewgroup">Create group</button></div>` +
     '<p class="note">A private table is seen by the people in any of its groups, and by nobody else.  A group can be deleted once nobody is in it and no table is open to it.  Set a table\'s groups in Datasets (Access), a person\'s groups above.</p></div>' +
     `<div class="card gap"><h2>Browser sessions (${num((p.sessions || []).length)})</h2>${sessions}` +
     '<p class="note">A session starts when a person signs in on the account page and lasts eight hours.  Ending one makes that browser anonymous to the service within about a minute.</p></div>' +
@@ -763,7 +828,6 @@ function stagedCard(r) {
   h += `<details class="gap"><summary class="note">Columns</summary><div class="scroll"><table><tr><th>Column</th><th>Type</th><th>Unit</th><th class="num">Empty</th><th>Description</th></tr>${(r.columns || []).map((c) => `<tr><td class="mono">${esc(c.name)}</td><td class="note">${esc(c.type)}</td><td>${esc(c.unit)}${c.unitProblem ? `<div class="warnText">${esc(c.unitProblem)}</div>` : ''}</td><td class="num">${num(c.nulls)}</td><td class="note">${esc(c.description)}${c.ucd ? `<div class="mono">${esc(c.ucd)}</div>` : ''}${c.ucdProblem ? `<div class="warnText">UCD ${esc(c.ucdProblem)}</div>` : ''}</td></tr>`).join('')}</table></div></details>`;
   return h + `<div class="tools gap"><button class="go" data-publish="${f}" data-replaces="${r.replaces ? 1 : ''}">Publish</button><button data-discard="${f}">Discard</button><span class="note">Converted ${when(r.ended)}${r.mode === 'describe' ? ';  rewritten from the served files, with the same rows' : ''}.</span></div></div>`;
 }
-const UNTIL_ASK = 'Private until when?\n\nLeave this empty for no end.  Or give a date, YYYY-MM-DD:  from 00:00 UTC that day the table is public to everyone, by itself (a proprietary period).';
 function wireDatasets(d) {
   const each = (sel, fn) => document.querySelectorAll(sel).forEach((b) => { b.onclick = (e) => { e.preventDefault(); fn(b.dataset); }; });
   const move = (action, folder, more, done) => act(Object.assign({action, folder}, more || {}), () => done);
@@ -773,28 +837,20 @@ function wireDatasets(d) {
       return;
     }
     // A new table:  who may see it is said now, so that a private one is never public, even for minutes.
-    const groups = prompt(`Publish ${x.publish}?  The service will list it within five minutes.\n\nWho may see it?  Leave this empty for everyone, or give the groups it is open to, separated by spaces (put people in groups on the People tab).  To everyone else a private table does not exist.`, '');
-    if (groups === null) return;
-    let until = '';
-    if (groups.trim()) {
-      until = prompt(UNTIL_ASK, '');
-      if (until === null) return;
-    }
-    move('publish', x.publish, {access: groups.trim(), until: until.trim()}, 'Publishing ' + x.publish + (groups.trim() ? ', open to ' + groups.trim() + ' only' + (until.trim() ? ' until ' + until.trim() : '') + '.' : '.'));
+    askAccess(`Publish ${x.publish}:  who may see it?`, null, '', 'Publish').then((a) => {
+      if (a) move('publish', x.publish, {access: a.groups, until: a.until}, `Publishing ${x.publish}, ${opened(a)}.  The service lists it within five minutes.`);
+    });
   });
   each('[data-discard]', (x) => { if (confirm(`Discard the staged ${x.discard}?  Its converted files are deleted, and so are image files its ingest copied into the bucket;  nothing served changes.`)) move('discard', x.discard, null, 'Discarding.'); });
   each('[data-hide]', (x) => { if (confirm(`Hide ${x.hide}?\n\nThe service stops listing it within five minutes.  Its files are kept and it can be served again.`)) move('hide', x.hide, null, 'Hiding ' + x.hide + '.'); });
   each('[data-unhide]', (x) => { if (confirm(`Serve ${x.unhide} again?\n\nThe service lists it within five minutes, to whoever could see it before it was hidden.`)) move('unhide', x.unhide, null, 'Serving ' + x.unhide + ' again.'); });
   each('[data-access]', (x) => {
-    const text = prompt(`Who may see ${x.access}?\n\nThe groups it is open to, separated by spaces (put people in groups on the People tab).  Leave it empty to make it public.\n\nTo everyone else a private table does not exist:  not listed, and refused as unknown.  The service sees a change within about five minutes.`, x.now);
-    if (text === null) return;
-    let until = '';
-    if (text.trim()) {
-      until = prompt(UNTIL_ASK, x.until || '');
-      if (until === null) return;
-    }
-    if (text.trim() === x.now && until.trim() === (x.until || '')) return;
-    act({action: 'access', folder: x.access, groups: text, until: until.trim()}, (o) => o.groups ? `${o.folder} is open to ${o.groups.join(', ')} only${o.until ? ', until ' + o.until : ''}.  ${o.note}` : `${o.folder} is public.  ${o.note}`);
+    const was = x.now.split(' ').filter(Boolean);
+    askAccess(`Who may see ${x.access}?`, was, x.until, 'Save').then((a) => {
+      if (!a || (a.groups.slice().sort().join(' ') === was.slice().sort().join(' ') && a.until === (x.until || ''))) return;
+      if (was.length && !a.groups.length && !confirm(`Make ${x.access} public?\n\nIt is private now.  Everyone who can reach the service will see it, and what they have fetched cannot be called back.`)) return;
+      act({action: 'access', folder: x.access, groups: a.groups, until: a.until}, (o) => o.groups ? `${o.folder} is open to ${o.groups.join(', ')} only${o.until ? ', until ' + o.until : ''}.  ${o.note}` : `${o.folder} is public.  ${o.note}`);
+    });
   });
   each('[data-remove]', (x) => { const typed = prompt(`Remove ${x.remove} from the service?\n\nIts files are kept as an earlier version and can be restored.  Type the folder name to confirm.`); if (typed !== null) move('remove', x.remove, {confirm: typed.trim()}, 'Removing ' + x.remove + '.'); });
   each('[data-restore]', (x) => { if (confirm(`Serve the version of ${x.restore} kept at ${stampText(x.version)}?\n\nWhat is served now, if anything, is kept as another earlier version.`)) move('restore', x.restore, {version: x.version}, 'Restoring ' + x.restore + '.'); });

@@ -2990,6 +2990,7 @@ def start_move(action, folder, who, **more):
             'started': time.time(), 'status': 'RUNNING', **{k: v for k, v in more.items() if k == 'version'}}
     if action == 'publish' and more.get('access') is not None:
         move['access'] = label_asked(more['access'])     # [] or [groups]:  [] is public
+        _must_exist(move['access'])
         move['until'] = until_asked(more.get('until'))   # and, private, until when (None:  no end)
         if move['access'] is None and move['until']:
             raise Refused('A date needs groups:  it is when the table stops being private to them.')
@@ -4336,7 +4337,7 @@ def access_picture(people, tokens, sessions, pool_groups, private):
     for g in groups.values():
         g['people'].sort()
         if g['tables'] and not g['inPool']:
-            g['warnings'].append('a table is open to it, and the pool has no such group (nobody can be put in it until it is named for a person)')
+            g['warnings'].append('a table is open to it, and the pool has no such group (nobody can be put in it until it is made under Groups)')
         if g['inPool'] and not g['people']:
             g['warnings'].append('nobody is in it')
         if g['people'] and not g['tables']:
@@ -4392,7 +4393,8 @@ def view_people(params):
                'expired': v.get('until', 0) <= now_} for k, v in tokens_held()]
     sessions = [{'id': k[len(SESSION_KEY):len(SESSION_KEY) + 12], 'user': v.get('user', '?'), 'groups': v.get('groups', []),
                  'made': v.get('made', 0), 'until': v.get('until', 0)} for k, v in tokens_held((SESSION_KEY,)) if v.get('until', 0) > now_]
-    groups = [g['GroupName'] for g in _pool().list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])]
+    made = pool_groups()
+    groups = list(made)
     people = people_list()
     untils = {}
     try:
@@ -4404,6 +4406,8 @@ def view_people(params):
     out = {'configured': True, 'people': people, 'tokens': sorted(tokens, key=lambda t: (t['user'], -t['made'])),
            'sessions': sorted(sessions, key=lambda x: (x['user'], -x['until'])),
            'groups': sorted(groups), 'pool': PEOPLE_POOL, 'access': access_picture(people, tokens, sessions, groups, private)}
+    for g in out['access']['groups']:
+        g.update(made.get(g['name']) or {'description': '', 'created': None})
     for t in out['access']['tables']:
         t['until'] = untils.get(t['table'])
     if problem:
@@ -4419,6 +4423,52 @@ def view_people(params):
     return out
 
 
+# Names that would say more than a group is:  a group decides who sees a private table, and nothing else.
+GROUP_RESERVED = {'admin', 'admins', 'administrator', 'administrators', 'root', 'owner', 'panel', 'health', 'firefly', 'all',
+                  'any', 'anyone', 'everyone', 'everybody', 'public', 'nobody', 'none', 'anonymous', 'unverified'}
+GROUP_WORDS_MOST = 200
+
+
+def pool_groups():
+    """The groups the people's pool has:  {name: {"description", "created"}}."""
+    out, more = {}, {}
+    while True:
+        page = _pool().list_groups(UserPoolId=PEOPLE_POOL, Limit=60, **more)
+        for g in page.get('Groups', []):
+            at = g.get('CreationDate')
+            out[g['GroupName']] = {'description': g.get('Description') or '', 'created': at.timestamp() if at else None}
+        if not page.get('NextToken'):
+            return out
+        more = {'NextToken': page['NextToken']}
+
+
+def _must_exist(groups):
+    """
+    Refused unless each of these groups has been made.  A group is made on purpose, under Groups, and
+    never by being named for a person or a table:  a slip of the typing made a new one, which opened
+    nothing for the person it was meant to let in (David Imel, 16 December 2026).
+    """
+    if not groups or not PEOPLE_POOL:
+        return
+    import difflib
+    have = pool_groups()
+    for g in groups:
+        if g not in have:
+            near = difflib.get_close_matches(g, have, 1, 0.75)
+            raise Refused(f'There is no group named {g}.' + (f'  Did you mean {near[0]}?' if near else '')
+                          + '  A group is made first, under Groups on the People tab.')
+
+
+def _group_words(text):
+    """A group's description as it is kept:  one line of printable characters."""
+    words = ' '.join(''.join(c if c.isprintable() else ' ' for c in str(text or '')).split())
+    if not words:
+        raise Refused('Say in a few words what the group is for.')
+    if len(words) > GROUP_WORDS_MOST:
+        raise Refused(f'A group\'s description is at most {GROUP_WORDS_MOST} characters.')
+    return words
+
+
 def _groups_asked(body):
     groups = body.get('groups') or []
     if isinstance(groups, str):
@@ -4429,6 +4479,7 @@ def _groups_asked(body):
             raise Refused(f'Not a group name (letters, digits, _ and -, at most 40):  {g!r}')
     if len(groups) > MOST_GROUPS:
         raise Refused(f'At most {MOST_GROUPS} groups for one person.')
+    _must_exist(groups)
     return groups
 
 
@@ -4455,11 +4506,8 @@ def _set_groups(username, email, groups, new=False):
         # change that failed half way and was tried again found nothing to take away, and ended
         # nothing (found by a reviewer that was not Claude, 14 December 2026).
         pool.admin_user_global_sign_out(UserPoolId=PEOPLE_POOL, Username=username)
-    have = {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}
     now_in = {g['GroupName'] for g in pool.admin_list_groups_for_user(UserPoolId=PEOPLE_POOL, Username=username).get('Groups', [])}
     for g in groups:
-        if g not in have:
-            pool.create_group(UserPoolId=PEOPLE_POOL, GroupName=g, Description='Made in the control panel')
         if g not in now_in:
             pool.admin_add_user_to_group(UserPoolId=PEOPLE_POOL, Username=username, GroupName=g)
     for g in now_in - set(groups):
@@ -4608,7 +4656,7 @@ def _tell_of_endings(people, at):
 
 
 def people_control(body, who):
-    """{"action": "people", "do": invite | until | resend | newapp | groups | remove | revoke | endsession | delgroup, ...}"""
+    """{"action": "people", "do": invite | until | resend | newapp | groups | remove | revoke | endsession | newgroup | describegroup | delgroup, ...}"""
     if not PEOPLE_POOL or not TOKEN_STORE:
         raise Refused('This panel is not told of the people\'s pool or the store of tokens (PeoplePool, TokenStore).')
     do = body.get('do')
@@ -4635,12 +4683,32 @@ def people_control(body, who):
         tokens_change(deletes=[gone[0][0]])
         record(who, 'people', {'session ended': ident, 'of': gone[0][1].get('user')})
         return {'ended': ident, 'of': gone[0][1].get('user')}
+    if do == 'newgroup':
+        name, words = str(body.get('group') or '').strip(), _group_words(body.get('description'))
+        if not GROUP_NAME.fullmatch(name):
+            raise Refused('A group\'s name has only letters, digits, _ and -, at most 40 of them.')
+        if name.lower() in GROUP_RESERVED:
+            raise Refused(f'A group named {name} would look as if it gave powers it does not.  A group decides who sees a private table, and nothing else.')
+        alike = lambda g: re.sub(r'[_-]', '', g).lower()
+        for g in pool_groups():
+            if alike(g) == alike(name):
+                raise Refused(f'There is a group named {g} already.' if g == name else f'{name} is too like the group {g}, which is there already.')
+        _pool().create_group(UserPoolId=PEOPLE_POOL, GroupName=name, Description=words)
+        record(who, 'people', {'group made': name, 'for': words})
+        return {'group': name, 'description': words}
+    if do == 'describegroup':
+        name, words = str(body.get('group') or '').strip(), _group_words(body.get('description'))
+        if name not in pool_groups():
+            raise Refused(f'There is no group named {name[:40]}.')
+        _pool().update_group(UserPoolId=PEOPLE_POOL, GroupName=name, Description=words)
+        record(who, 'people', {'group described': name, 'as': words})
+        return {'group': name, 'description': words}
     if do == 'delgroup':
         name = str(body.get('group') or '').strip()
         if not GROUP_NAME.fullmatch(name):
             raise Refused('Give the group\'s name.')
         pool = _pool()
-        if name not in {g['GroupName'] for g in pool.list_groups(UserPoolId=PEOPLE_POOL, Limit=60).get('Groups', [])}:
+        if name not in pool_groups():
             raise Refused(f'The pool has no group named {name}.')
         members = sorted(p['email'] for p in people_list() if name in p['groups'])
         if members:
@@ -4938,6 +5006,7 @@ def set_access(folder, groups, who, until=None):
     if not any(o['Key'].endswith('.parquet') for o in keys_under(f'{CATALOG_PREFIX}/{folder}/')):
         raise Refused(f'There is no served folder named {folder}.')
     after = label_asked(groups)
+    _must_exist(after)
     date = until_asked(until)
     if after is None and date:
         raise Refused('A date needs groups:  it is when the table stops being private to them.')

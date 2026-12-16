@@ -38,6 +38,12 @@ button.go { border-color: var(--accent); background: var(--accent-soft); }
 button.sm { padding: 1px 9px; }
 label.d { margin-right: 10px; white-space: nowrap; }
 .form { display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center; }
+dialog.ask { background: var(--card); color: var(--ink); border: 1px solid var(--edge); border-radius: 10px; padding: 18px 20px; width: min(34em, 92vw); }
+dialog.ask::backdrop { background: rgba(0, 0, 0, .35); }
+dialog.ask h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; overflow-wrap: anywhere; }
+dialog.ask fieldset { border: 0; border-left: 2px solid var(--rule); margin: 8px 0 0 6px; padding: 0 0 0 14px; }
+.picks { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; }
+.picks input { margin: 0 4px 0 0; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 9px 16px; border-radius: 8px; font-size: 13px; max-width: 80vw; display: none; z-index: 5; }
 nav { display: flex; gap: 22px; margin-top: 12px; overflow-x: auto; }
 nav a { padding: 6px 0 9px; color: var(--quiet); text-decoration: none; border-bottom: 2.5px solid transparent; cursor: pointer; white-space: nowrap; }
