@@ -15,6 +15,9 @@
 #                   neither;  with neither, the container's own role is used as it is
 #   PROXY_SECRET_FILE  where to write a secret only the proxy in front sends;  the
 #                   server then refuses any request without it (unset:  none asked)
+#   VIEWER_KEY_FILE where to write the key with which that proxy signs who a portal's viewer
+#                   is;  the server then believes nothing else a portal says of them (unset:
+#                   the portal's word is taken)
 #   DUCKDB_MEMORY, DUCKDB_THREADS   per-query limits.  Every request in progress may
 #                   use DUCKDB_MEMORY, so the container needs about that times
 #                   the number of heavy queries expected at once
@@ -219,6 +222,14 @@ fi
 if [ -n "${PROXY_SECRET_FILE:-}" ]; then
     ( umask 077; python -c 'import secrets; print(secrets.token_urlsafe(32))' > "${PROXY_SECRET_FILE}.new" )
     mv -f "${PROXY_SECRET_FILE}.new" "${PROXY_SECRET_FILE}"
+fi
+
+# And a key of its own for the proxy's word on who Firefly's viewer is
+# (deploy/fargate/njs/statement.js, TAP/statement.py), in the same volume.  The
+# secret above is sent with every request;  this one is never sent.
+if [ -n "${VIEWER_KEY_FILE:-}" ]; then
+    ( umask 077; python -c 'import secrets; print(secrets.token_urlsafe(32))' > "${VIEWER_KEY_FILE}.new" )
+    mv -f "${VIEWER_KEY_FILE}.new" "${VIEWER_KEY_FILE}"
 fi
 
 # One pre-loaded process that forks per request (TAP/forkserver.py).

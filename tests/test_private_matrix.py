@@ -8,6 +8,10 @@ outsider with an account, an address with nobody named, and the portal asking fo
 for an address or for nobody.  A new endpoint that reads the catalog belongs in PROBES;  a new
 way of saying who is asking belongs in ASKERS.  (Written 13 December 2026, after the image
 search's own description was found to answer before it knew who was asking.)
+
+The server is as it is deployed, with a key for the proxy's statements of whom the portal asks for
+(TAP/statement.py;  since 15 December 2026):  the portal's bare word that it asks for a member is
+among the askers, and shows nothing.
 """
 import re
 import time
@@ -16,27 +20,49 @@ from pathlib import Path
 import pytest
 import requests
 
+from tests._helpers import STATEMENT_KEY, viewer_statement
 from tests.test_forkserver import _fake_s3, _private_images, _serve
 
 PORTAL = '10.7.7.7'
+
+
+def _portal(name='', groups='', bearer=None, beside=None, **how):
+    """What Firefly sends for a person:  the bearer name and the groups beside it, and the proxy's statement of them."""
+    who = {'X-Viewer-IP': PORTAL, 'Authorization': 'Bearer ' + (bearer or name), 'X-Portal-Groups': groups if beside is None else beside}
+    if name:
+        who['X-Portal-Statement'] = viewer_statement(name, groups, **how)
+    return who
+
 
 # Who asks, by the headers the door and the portal would send, and whether they are in group g.
 ASKERS = {
     'member':               ({'X-Viewer-IP': '10.1.2.3', 'X-User': 'alice@example.edu', 'X-Groups': 'g'}, True),
     'member of two':        ({'X-Viewer-IP': '10.1.2.3', 'X-User': 'carol@example.edu', 'X-Groups': 'other,g'}, True),
-    'portal for member':    ({'X-Viewer-IP': PORTAL, 'Authorization': 'Bearer alice@example.edu', 'X-Portal-Groups': 'g'}, True),
+    'portal for member':    (_portal('alice@example.edu', 'g'), True),
     'outsider':             ({'X-Viewer-IP': '10.1.2.4', 'X-User': 'bob@example.edu', 'X-Groups': 'other'}, False),
     'account, no groups':   ({'X-Viewer-IP': '10.1.2.4', 'X-User': 'dan@example.edu'}, False),
     'nobody':               ({'X-Viewer-IP': '10.1.2.5'}, False),
-    'portal for outsider':  ({'X-Viewer-IP': PORTAL, 'Authorization': 'Bearer bob@example.edu', 'X-Portal-Groups': 'other'}, False),
-    'portal for address':   ({'X-Viewer-IP': PORTAL, 'Authorization': 'Bearer 10.1.2.5', 'X-Portal-Groups': 'g'}, False),
+    'portal for outsider':  (_portal('bob@example.edu', 'other'), False),
+    'portal for address':   (_portal('10.1.2.5', 'g'), False),
     'portal, nobody':       ({'X-Viewer-IP': PORTAL}, False),
+    # Whoever controls the portal's container, naming a member (15 December 2026):  its word is not enough.
+    'portal naming a member, unsigned': (_portal(bearer='alice@example.edu', beside='g'), False),
+    'portal naming a member, forged':   (_portal('alice@example.edu', 'g', key='another-key-of-the-right-length-0123'), False),
+    'portal naming a member, expired':  (_portal('alice@example.edu', 'g', until=int(time.time()) - 1), False),
+    'portal naming a member, for ever': (_portal('alice@example.edu', 'g', until=9999999999), False),
+    "an outsider's statement, a member's name and groups beside it": (_portal('bob@example.edu', 'other', bearer='alice@example.edu', beside='g'), False),
+    "an outsider's statement, its groups rewritten": (dict(_portal(bearer='bob@example.edu', beside='g'), **{
+        'X-Portal-Statement': viewer_statement('bob@example.edu', 'other').replace(';other;', ';g;')}), False),
+    "a member's statement, an outsider's name beside it": (_portal('alice@example.edu', 'g', bearer='bob@example.edu', beside='other'), True),
+    "a member's statement, not from the portal": (dict(_portal('alice@example.edu', 'g'), **{'X-Viewer-IP': '10.1.2.6'}), False),
     # What a client might write itself and the door would have taken off:  believed from nobody but the portal.
     'own X-Portal-Groups':  ({'X-Viewer-IP': '10.1.2.6', 'X-Portal-Groups': 'g', 'Authorization': 'Bearer alice@example.edu'}, False),
     'groups without a name': ({'X-Viewer-IP': '10.1.2.6', 'X-Groups': 'g'}, False),
     'a name that ends in the group': ({'X-Viewer-IP': '10.1.2.8', 'X-User': 'fay@example.edu', 'X-Groups': 'team.g,x/g'}, False),
     'group in another case': ({'X-Viewer-IP': '10.1.2.7', 'X-User': 'eve@example.edu', 'X-Groups': 'G'}, False),
 }
+# Those who are one person, who started the job below.
+ALICE = ('member', 'portal for member', "a member's statement, an outsider's name beside it")
 
 ID = 'ivo://t/secret#0'
 MISSING = 'No image of this service has that ID'
@@ -186,8 +212,9 @@ def private_service(tmp_path_factory):
     pytest.importorskip('duckdb')
     pytest.importorskip('boto3')
     root = tmp_path_factory.mktemp('private-matrix')
+    (root / 'viewer-key').write_text(STATEMENT_KEY + '\n')
     s3 = _fake_s3({'hops', 'secret'}, {'images/hops/t/a.fits': 1000, 'images/secret/t/a.fits': 1000})
-    environ = {'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
+    environ = {'VIEWER_KEY_FILE': str(root / 'viewer-key'), 'DATA_FILES': 's3://b/images/', 'CATALOG_PREFIX': 's3://b/catalogs/', 'AWS_ACCESS_KEY_ID': 'AKIAEXAMPLE',
                'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2',
                'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
     there = _private_images(root, 'catalog')
@@ -246,7 +273,7 @@ def test_a_members_job_and_its_result_are_theirs(private_service):
     result = requests.get(job + '/results/result', headers=member, timeout=30)
     assert result.status_code == 200 and result.text.strip().splitlines()[-1].strip('"') == 'a'
     for name, (who, is_member) in ASKERS.items():
-        if who.get('X-User') == 'alice@example.edu' or who.get('Authorization') == 'Bearer alice@example.edu' and who.get('X-Viewer-IP') == PORTAL:
+        if name in ALICE:
             continue
         for path in ('', '/phase', '/results/result', '/error'):
             got = requests.get(job + path, headers=who, timeout=30)

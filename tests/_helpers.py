@@ -42,3 +42,14 @@ def raw_get(server: str, path: str) -> bytes:
                 break
             chunks.append(b)
     return b"".join(chunks)
+
+
+STATEMENT_KEY = 'a-key-for-the-tests-and-nothing-else-0123'
+
+
+def viewer_statement(name, groups='', until=None, key=STATEMENT_KEY):
+    """What the proxy signs for Firefly of who its viewer is (deploy/fargate/njs/statement.js), made here."""
+    import hmac
+    import time
+    body = f'v1;{name};{groups};{int(until if until is not None else (time.time() // 3600 + 3) * 3600)}'
+    return body + ';' + hmac.new(key.encode(), body.encode(), 'sha256').hexdigest()

@@ -165,7 +165,7 @@ def test_the_front_page_leads_to_the_account_page():
 def test_the_proxy_believes_only_an_address_or_the_panel_as_the_viewer():
     """Insurance for a path to the service other than CloudFront:  no client may call itself the portal or "health"."""
     conf = read(FARGATE, 'nginx.conf.template')
-    m = re.search(r'map "\$remote_addr\|\$http_x_viewer_ip" \$viewer_ip \{(.*?)\n\}', conf, re.S)
+    m = re.search(r'map "\$from_inside\|\$http_x_viewer_ip" \$viewer_ip \{(.*?)\n\}', conf, re.S)
     assert m and 'default                                                "unverified";' in m.group(1)
     rules = [(k.strip('"'), v) for k, v in re.findall(r'\n\s+("[^"]+")\s+("[^"]*"|\$\w+);', m.group(1))]
     def viewer(remote, said):
@@ -174,13 +174,13 @@ def test_the_proxy_believes_only_an_address_or_the_panel_as_the_viewer():
             if hit:
                 return hit.group('said') if value == '$said' else value.strip('"')
         return 'unverified'
-    assert viewer('127.0.0.1', '') == ''                      # Firefly's own requests:  the portal
+    assert viewer('inside', '') == ''                      # Firefly's own requests:  the portal
     for said in ('panel', '131.215.9.9', 'health'):           # and whatever a request inside the task says of itself
-        assert viewer('127.0.0.1', said) == '', said
-    assert viewer('172.31.1.2', '131.215.9.9') == '131.215.9.9'
-    assert viewer('172.31.1.2', 'panel') == 'panel'
+        assert viewer('inside', said) == '', said
+    assert viewer('outside', '131.215.9.9') == '131.215.9.9'
+    assert viewer('outside', 'panel') == 'panel'
     for said in ('', 'health', '127.0.0.1x', 'firefly', 'a@b.edu', '1.2.3.4, 5.6.7.8'):
-        assert viewer('172.31.1.2', said) == 'unverified', said
+        assert viewer('outside', said) == 'unverified', said
     # Every route to the TAP server sends what the map made of it.
     assert conf.count('proxy_pass http://127.0.0.1:8081;') == conf.count('proxy_pass http://127.0.0.1:8081;\n        proxy_set_header X-Viewer-IP $viewer_ip;')
     # And what only the door may say goes on from the door's side alone, on every such route (13 December 2026).
@@ -188,7 +188,7 @@ def test_the_proxy_believes_only_an_address_or_the_panel_as_the_viewer():
              '        proxy_set_header X-Groups $door_groups;\n        proxy_set_header X-Panel-Anonymous $door_anonymous;')
     assert conf.count(named) == conf.count('proxy_set_header X-Viewer-IP $viewer_ip;') >= conf.count('proxy_pass http://127.0.0.1:8081;')
     for name, header in (('door_user', 'http_x_user'), ('door_groups', 'http_x_groups'), ('door_anonymous', 'http_x_panel_anonymous')):
-        assert f'map $remote_addr ${name} {{\n    "127.0.0.1"   "";\n    default       ${header};\n}}' in conf
+        assert f'map $from_inside ${name} {{\n    "outside"     ${header};\n    default       "";\n}}' in conf
 
 
 def test_https_to_the_load_balancer_is_off_until_both_settings_are_given():
@@ -217,8 +217,8 @@ def test_firefly_never_takes_its_host_from_the_viewer():
 def test_whom_the_portal_asks_for_passes_only_from_inside_the_task():
     # Security review of 12 December 2026:  the TAP server believes a bearer name and X-Portal-Groups from the portal.
     conf = open(os.path.join(FARGATE, 'nginx.conf.template')).read()
-    assert re.search(r'map \$remote_addr \$inside_authorization \{\s+"127\.0\.0\.1"\s+\$http_authorization;\s+default\s+"";', conf)
-    assert re.search(r'map \$remote_addr \$inside_portal_groups \{\s+"127\.0\.0\.1"\s+\$http_x_portal_groups;\s+default\s+"";', conf)
+    assert re.search(r'map \$from_inside \$inside_authorization \{\s+"inside"\s+\$http_authorization;\s+default\s+"";', conf)
+    assert re.search(r'map \$from_inside \$inside_portal_groups \{\s+"inside"\s+\$http_x_portal_groups;\s+default\s+"";', conf)
     blocks = conf.split('location ')
     to_tap = [b for b in blocks if 'proxy_pass http://127.0.0.1:8081;' in b]
     assert len(to_tap) >= 8

@@ -45,9 +45,13 @@ server {
         client_max_body_size 16k;
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP \$viewer_ip;
+        proxy_set_header X-User \$door_user;
+        proxy_set_header X-Groups \$door_groups;
+        proxy_set_header X-Panel-Anonymous \$door_anonymous;
         proxy_set_header X-Proxy-Secret \$tap_secret;
         proxy_set_header Authorization "";
         proxy_set_header X-Portal-Groups "";
+        proxy_set_header X-Portal-Statement "";
         proxy_set_header Host \$http_host;
     }
     location /account/back/ { return 301 $scheme://$public\$request_uri; }
@@ -68,9 +72,13 @@ server {
     location = /workspace/banner.json {
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP \$viewer_ip;
+        proxy_set_header X-User \$door_user;
+        proxy_set_header X-Groups \$door_groups;
+        proxy_set_header X-Panel-Anonymous \$door_anonymous;
         proxy_set_header X-Proxy-Secret \$tap_secret;
         proxy_set_header Authorization "";
         proxy_set_header X-Portal-Groups "";
+        proxy_set_header X-Portal-Statement "";
         proxy_set_header Host \$http_host;
     }
     location / {

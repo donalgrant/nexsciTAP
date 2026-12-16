@@ -28,6 +28,11 @@ import java.util.Arrays;
  * files, which is keyed by the headers sent, keeps one person's apart
  * from another's.
  *
+ * And, as X-Portal-Statement, unchanged, what the proxy wrote in
+ * X-Forwarded-Statement:  the name and groups signed with a key Firefly does
+ * not have.  The TAP server believes that and not the other two, so nothing
+ * running here can name a person who is not there (15 December 2026).
+ *
  * Named to Firefly by the property sso.framework.adapter.
  */
 public class PortalUserAdapter extends AuthOpenidcMod {
@@ -39,6 +44,8 @@ public class PortalUserAdapter extends AuthOpenidcMod {
 
     private static final String GROUPS_IN = "x-forwarded-groups";
     private static final String GROUPS_OUT = "X-Portal-Groups";
+    private static final String STATEMENT_IN = "x-forwarded-statement";
+    private static final String STATEMENT_OUT = "X-Portal-Statement";
 
     @Override
     public void setAuthCredential(HttpServiceInput inputs) {
@@ -46,18 +53,22 @@ public class PortalUserAdapter extends AuthOpenidcMod {
         if (token != null && token.getId() != null
                 && SsoAdapter.requireAuthCredential(inputs.getRequestUrl(), HOSTS)) {
             inputs.setHeader("Authorization", "Bearer " + token.getId());
-            String groups = groups();
+            String groups = told(GROUPS_IN).replaceAll("[^A-Za-z0-9_,-]", "");
             if (!groups.isEmpty()) {
                 inputs.setHeader(GROUPS_OUT, groups);
+            }
+            String statement = told(STATEMENT_IN);
+            if (!statement.isEmpty()) {
+                inputs.setHeader(STATEMENT_OUT, statement);
             }
         }
     }
 
-    private static String groups() {
+    private static String told(String header) {
         try {
             RequestAgent ra = ServerContext.getRequestOwner().getRequestAgent();
-            String said = ra == null ? null : ra.getHeader(GROUPS_IN, "");
-            return said == null ? "" : said.replaceAll("[^A-Za-z0-9_,-]", "");
+            String said = ra == null ? null : ra.getHeader(header, "");
+            return said == null ? "" : said;
         } catch (Exception e) {
             return "";
         }

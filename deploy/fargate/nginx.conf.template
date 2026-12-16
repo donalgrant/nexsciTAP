@@ -26,28 +26,29 @@ server_tokens off;
 # November):  a value that is not one of those becomes "unverified", an ordinary
 # client, so nobody can call themselves "health" or the portal.  Only Firefly's own
 # requests, from inside the task with none, go on without it and count as the portal's.
-map "$remote_addr|$http_x_viewer_ip" $viewer_ip {
+map "$from_inside|$http_x_viewer_ip" $viewer_ip {
     # From inside the task, whatever it says of itself:  a request there that called itself
     # "panel" would have seen every private table (review of 13 December 2026).
-    "~^127\.0\.0\.1\|"                                   "";
-    "~^[^|]*\|(?<said>(\d{1,3}\.){3}\d{1,3}|panel)$"        $said;
+    "~^inside\|"                                             "";
+    "~^outside\|(?<said>(\d{1,3}\.){3}\d{1,3}|panel)$"        $said;
     default                                                "unverified";
 }
 
 # What only the door may say (X-User, X-Groups:  the account of a good token or session;
 # X-Panel-Anonymous:  the panel asking as nobody) passes from the door's side alone.  From
 # inside the task nothing sets them rightly, so they are taken off (the same review).
-map $remote_addr $door_user {
-    "127.0.0.1"   "";
-    default       $http_x_user;
+# $from_inside is made at start, by own-addresses.sh, which says how the two are told apart.
+map $from_inside $door_user {
+    "outside"     $http_x_user;
+    default       "";
 }
-map $remote_addr $door_groups {
-    "127.0.0.1"   "";
-    default       $http_x_groups;
+map $from_inside $door_groups {
+    "outside"     $http_x_groups;
+    default       "";
 }
-map $remote_addr $door_anonymous {
-    "127.0.0.1"   "";
-    default       $http_x_panel_anonymous;
+map $from_inside $door_anonymous {
+    "outside"     $http_x_panel_anonymous;
+    default       "";
 }
 
 # Who Firefly is told its viewer is:  the account, for a request with a good
@@ -64,16 +65,26 @@ map $door_user $portal_groups {
     default $door_groups;
 }
 
-# Whom the portal asks for (Firefly's adapter:  a bearer name and X-Portal-Groups) is
-# believed by the TAP server from the portal alone, so it passes only from inside the
-# task.  From anywhere else the door has already taken both off;  this holds without
-# the door too (security review of 12 December 2026).  An empty value sends none.
-map $remote_addr $inside_authorization {
-    "127.0.0.1"   $http_authorization;
+# And both, signed (njs/statement.js), for the TAP server to check when Firefly asks it for
+# this viewer:  Firefly's word alone is not enough, since whoever controlled its container
+# could name anyone.  Made for a request from outside only.
+js_import statement from /etc/nginx/njs/statement.js;
+js_set $viewer_statement statement.make;
+
+# Whom the portal asks for (Firefly's adapter:  a bearer name, X-Portal-Groups and the
+# statement) is believed by the TAP server from the portal alone, so it passes only from
+# inside the task.  From anywhere else the door has already taken the first two off;  this
+# holds without the door too (security review of 12 December 2026).  An empty value sends none.
+map $from_inside $inside_authorization {
+    "inside"      $http_authorization;
     default       "";
 }
-map $remote_addr $inside_portal_groups {
-    "127.0.0.1"   $http_x_portal_groups;
+map $from_inside $inside_portal_groups {
+    "inside"      $http_x_portal_groups;
+    default       "";
+}
+map $from_inside $inside_portal_statement {
+    "inside"      $http_x_portal_statement;
     default       "";
 }
 
@@ -130,6 +141,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
     }
     # With the account page on a host of its own (ACCOUNT_HOST, account-host.sh;
@@ -147,6 +159,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
     }
     location /account/back/ {
@@ -204,6 +217,12 @@ server {
         # Their groups, which Firefly's adapter passes on as X-Portal-Groups, so a
         # private table is theirs through Firefly as at the door (AUTH-DESIGN.md, phase 3).
         proxy_set_header X-Forwarded-Groups $portal_groups;
+        # The two of them signed, over whatever a viewer sent under that name.
+        proxy_set_header X-Forwarded-Statement $viewer_statement;
+        # What CloudFront says to the load balancer is not Firefly's to know:  with it, anyone
+        # could put a CloudFront distribution of their own in front of the load balancer, with
+        # no door, and call themselves the control panel.  It was passed on until 15 December 2026.
+        proxy_set_header X-Origin-Secret "";
         # Firefly sees plain HTTP and writes its redirects that way.
         proxy_redirect ~^http://([^/]+)/(.*)$ ${PUBLIC_SCHEME}://$1/$2;
         proxy_set_header Upgrade $http_upgrade;
@@ -243,6 +262,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         # A request's body is taken whole here before the request is passed on (nginx's default).
@@ -262,6 +282,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
     }
 
@@ -278,6 +299,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 900s;
@@ -295,6 +317,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
         proxy_buffering off;
         proxy_read_timeout 900s;
@@ -312,6 +335,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
     }
 
@@ -330,6 +354,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
         proxy_read_timeout 600s;
     }
@@ -346,6 +371,7 @@ server {
         proxy_set_header X-Proxy-Secret $tap_secret;
         proxy_set_header Authorization $inside_authorization;
         proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
         proxy_set_header Host $http_host;
     }
 }

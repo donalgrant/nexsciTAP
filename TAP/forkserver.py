@@ -51,6 +51,7 @@ There is no TLS and no authentication:  run it behind a reverse proxy.
 """
 
 import argparse
+import fcntl
 import fnmatch
 import grp
 import hmac
@@ -70,6 +71,8 @@ import tempfile
 import time
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from xml.sax.saxutils import escape as _xml_escape
+
+from TAP import statement
 
 PRIVATE_FILES = ('upload_*.vot', 'worker', 'abort')
 
@@ -180,6 +183,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     client_header = ''
     user_header = ''
     proxy_secret = ''       # what only the proxy in front sends (PROXY_SECRET_FILE);  '' asks nothing
+    viewer_key = b''        # what the proxy signs the portal's word with (VIEWER_KEY_FILE);  b'' takes it unsigned
+    unbelieved = None       # a file every request's process shares:  when one was last said not to be believed
+    _judged = None
     client_limit = 0
     unlimited_clients = ()
     shared_clients = ()
@@ -229,7 +235,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # passes on (deploy/fargate/firefly-adapter).  Read from a shared client only, and only
         # with an account named:  a person browsing anonymously has their address as their name.
         if client in self.shared_clients and '@' in _FOR:
-            groups = _groups(self.headers.get('X-Portal-Groups', ''))
+            groups = _groups(self._portal_says()[1])
             os.environ['TAP_GROUPS'] = ','.join(sorted(set(groups))[:20])
         return client
 
@@ -243,18 +249,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
         adapter;  tried 11 December 2026), and the proxy writes the
         viewer's address there.  So the name is the proxy's word, as the
         client's is, and it is read only from a shared client:  from any
-        other, an Authorization header says nothing here.
+        other, an Authorization header says nothing here.  With a key
+        (VIEWER_KEY_FILE) it is not read at all:  see _portal_says.
         """
         if client not in self.shared_clients:
             return ''
-        said = self.headers.get('Authorization', '') or ''
-        if said[:7].lower() != 'bearer ':
-            return ''
         # (As for a client:  the name becomes a directory's.)
-        user = re.sub(r'[^0-9A-Za-z.:@_+-]', '', said[7:].strip())[:64].strip('.')
+        user = re.sub(r'[^0-9A-Za-z.:@_+-]', '', self._portal_says()[0])[:64].strip('.')
         if user in self.shared_clients or user in self.unlimited_clients or user in self.total_exempt:
             return ''                   # a user is never one of the names that have rules of their own
         return user
+
+    def _portal_says(self):
+        """
+        (name, groups) of the person a shared client asks for, as text not yet judged.
+
+        With a key, from the statement the proxy signed (TAP/statement.py) and from nothing
+        else:  the bearer name and X-Portal-Groups are the portal's own word, and whoever
+        controls the portal could write any.  Without a statement to be believed the request
+        is the portal's with nobody named, which sees public tables only.  Settled once for a
+        request, so that a statement that ends while it runs does not change whose it is.
+        """
+        if not self.viewer_key:
+            said = self.headers.get('Authorization', '') or ''
+            return (said[7:].strip() if said[:7].lower() == 'bearer ' else ''), self.headers.get('X-Portal-Groups', '')
+        if self._judged is None:
+            try:
+                self._judged = statement.read(self.headers.get_all('X-Portal-Statement') or [], self.viewer_key, time.time())
+            except statement.NotBelieved as e:
+                self._judged = ('', '')
+                self._say_unbelieved(str(e))
+        return self._judged
+
+    def _say_unbelieved(self, why):
+        """
+        A line in the log, at most one a minute from all the requests together.  Each request
+        is a process of its own, so the time of the last is kept in a file they share, under a
+        lock that goes with the process that holds it.
+        """
+        if self.unbelieved is not None:
+            try:
+                fd = self.unbelieved.fileno()
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    last = float(os.pread(fd, 32, 0) or 0)
+                    if 0 <= time.time() - last < 60:
+                        return
+                    os.pwrite(fd, b'%-31.3f' % time.time(), 0)
+                finally:
+                    fcntl.lockf(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                return                  # another request is saying it
+            except (OSError, ValueError):
+                pass                    # better said too often than not at all
+        sys.stderr.write(f'portal: a request was taken as nobody\'s:  {why}\n')
+        sys.stderr.flush()
 
     def _limit(self, client):
         """Requests this client may have in progress at once (0: no limit)."""
@@ -2102,6 +2151,15 @@ def main():
             Handler.proxy_secret = f.read().strip()
         if len(Handler.proxy_secret) < 16:
             raise SystemExit(f'{secret_file} holds no secret')
+    # The key of the proxy's statements of whom the portal asks for, the same way.
+    key_file = os.environ.get('VIEWER_KEY_FILE', '').strip()
+    if key_file:
+        with open(key_file) as f:
+            key = f.read().strip()
+        if not statement.KEY.fullmatch(key):
+            raise SystemExit(f'{key_file} holds no key')
+        Handler.viewer_key = key.encode('ascii')
+        Handler.unbelieved = tempfile.TemporaryFile()
     Handler.client_limit = int(str(web.get('CLIENT_LIMIT', '') or 0).strip() or 0)
     unlimited = web.get('UNLIMITED_CLIENTS', '')
     if isinstance(unlimited, str):

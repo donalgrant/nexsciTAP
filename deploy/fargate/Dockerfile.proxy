@@ -7,9 +7,16 @@ FROM public.ecr.aws/nginx/nginx:1.30-alpine
 RUN apk upgrade --no-cache
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY site /usr/share/nginx/aiab
+COPY njs /etc/nginx/njs
+# njs, nginx's JavaScript, makes the statement of who Firefly's viewer is
+# (njs/statement.js).  The image has the module;  a module is loaded at the
+# top of nginx's own file, above anything a template can reach.
+RUN { echo 'load_module modules/ngx_http_js_module.so;'; cat /etc/nginx/nginx.conf; } > /tmp/nginx.conf \
+ && cat /tmp/nginx.conf > /etc/nginx/nginx.conf && rm /tmp/nginx.conf
+COPY own-addresses.sh /docker-entrypoint.d/29-aiab-own-addresses.sh
 COPY proxy-secret.sh /docker-entrypoint.d/30-aiab-proxy-secret.sh
 COPY account-host.sh /docker-entrypoint.d/31-aiab-account-host.sh
-RUN chmod 755 /docker-entrypoint.d/30-aiab-proxy-secret.sh /docker-entrypoint.d/31-aiab-account-host.sh
+RUN chmod 755 /docker-entrypoint.d/29-aiab-own-addresses.sh /docker-entrypoint.d/30-aiab-proxy-secret.sh /docker-entrypoint.d/31-aiab-account-host.sh
 
 # Defaults for a deployment with no TLS in front of it.  One that is served
 # over HTTPS sets PUBLIC_SCHEME=https and turns the cookie line into a comment.
@@ -19,11 +26,15 @@ ENV PUBLIC_SCHEME=http \
     PROXY_COOKIE_FLAGS="proxy_cookie_flags ~ nosecure samesite=lax;"
 
 # The configuration as the container makes it at start, checked by nginx itself,
-# with and without the account page's own host (account-host.sh):  a fault here
-# fails the build, not the service.  What the check writes is removed again.
-RUN set -e; for acct in "" acct.example.org; do \
-      env PUBLIC_HOST=svc.example.org ACCOUNT_HOST="$acct" HIPS_URL=https://hips.example.org/x \
+# with and without the account page's own host (account-host.sh) and the key that
+# signs who Firefly's viewer is:  a fault here fails the build, not the service.
+# What the check writes is removed again.
+RUN set -e; echo only-for-the-check-at-build-time-000 > /tmp/viewer-key; \
+    for acct in "" acct.example.org; do for key in "" /tmp/viewer-key; do \
+      env PUBLIC_HOST=svc.example.org ACCOUNT_HOST="$acct" VIEWER_KEY_FILE="$key" HIPS_URL=https://hips.example.org/x \
           HSTS_HEADER='add_header Strict-Transport-Security "max-age=31536000" always;' \
           PROXY_COOKIE_FLAGS='# none' /docker-entrypoint.sh nginx -t; \
-    done; \
-    rm -f /etc/nginx/conf.d/*.conf
+    done; done; \
+    rm -f /etc/nginx/conf.d/*.conf /tmp/viewer-key
+# And the script that signs it, run by nginx, with a request from inside refused.
+RUN sh /etc/nginx/njs/check.sh

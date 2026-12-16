@@ -1225,7 +1225,8 @@ Resources:
               IAM: ENABLED
         # The TAP server's secret, which only the proxy sends it (security review of
         # 12 December 2026, item 4):  a volume of the task's own, mounted in the tap
-        # and proxy containers and not in Firefly's, made new with each task.
+        # and proxy containers and not in Firefly's, made new with each task.  With it, the key
+        # that signs who Firefly's viewer is (njs/statement.js), for the same two.
         - Name: handshake
       ContainerDefinitions:
         # The load balancer asks only the proxy whether the task is well, and
@@ -1266,6 +1267,7 @@ Resources:
             - {Name: HTTP_HOSTS, Value: 'http://localhost'}
             - {Name: TAP_PORT, Value: '8081'}
             - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
+            - {Name: VIEWER_KEY_FILE, Value: /handshake/viewer-key}
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
             - {Name: PRIVATE_FILES, Value: !Ref PrivateFiles}
@@ -1372,6 +1374,7 @@ Resources:
               Value: 'add_header Strict-Transport-Security "max-age=31536000" always;'
             - {Name: HIPS_URL, Value: !Ref HipsUrl}
             - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
+            - {Name: VIEWER_KEY_FILE, Value: /handshake/viewer-key}
             - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
           MountPoints:
             - {SourceVolume: handshake, ContainerPath: /handshake, ReadOnly: true}
