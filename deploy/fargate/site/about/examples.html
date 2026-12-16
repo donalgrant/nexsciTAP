@@ -17,7 +17,7 @@
   <h1>Using the TAP service</h1>
   <p class="lede">The service speaks the IVOA Table Access Protocol, so any TAP client works with it.  Queries are written in ADQL.</p>
   <div class="addr"><code class="tapurl">https://aiab.ipac.caltech.edu/TAP</code><button class="copy" type="button">Copy</button></div>
-  <p class="toc"><a href="#pyvo">pyvo</a><a href="#upload">Your own table</a><a href="#astroquery">astroquery</a><a href="#curl">curl</a><a href="#topcat">TOPCAT</a><a href="#images">Images</a><a href="#async">Sync and async</a><a href="#refused">Refusals</a><a href="#know">Worth knowing</a></p>
+  <p class="toc"><a href="#pyvo">pyvo</a><a href="#everything">Every catalog at once</a><a href="#upload">Your own table</a><a href="#astroquery">astroquery</a><a href="#curl">curl</a><a href="#topcat">TOPCAT</a><a href="#images">Images</a><a href="#async">Sync and async</a><a href="#refused">Refusals</a><a href="#know">Worth knowing</a></p>
 
   <section id="pyvo">
     <h2>pyvo</h2>
@@ -36,6 +36,17 @@ cone = tap.search("""
     WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 43.457, -73.135, 0.5)) = 1
 """).to_table()</pre>
     <p>That cone returns 15,662 sources.  Boxes and polygons work the same way, with <code>BOX</code> and <code>POLYGON</code> in place of <code>CIRCLE</code>.</p>
+  </section>
+
+  <section id="everything">
+    <h2>Every catalog at once</h2>
+    <p>What does each catalog have at one position?  The front page asks this, and so can a program.  It is this service's own, not part of TAP.  <code>TARGET</code> is a name or a position, <code>RADIUS</code> is in arcminutes (at most 60), and the answer is JSON.</p>
+<pre>import requests
+r = requests.get('https://aiab.ipac.caltech.edu/TAP/search-all',
+                 params={'TARGET': 'M51', 'RADIUS': 10}).json()
+for t in r['tables']:
+    print(t['table'], t['n'], t.get('nearest'))</pre>
+    <p><code>n</code> is the number of sources within the radius, or of images that cover the position.  Where it is 0, <code>nearest</code> is how far away the nearest one is, in degrees, or null if there is none within 30.  <code>adql</code> is the query that returns the rows.</p>
   </section>
 
   <section id="upload">

@@ -178,7 +178,14 @@ def _p_preview_forged(base, who):
     return MISSING not in text, text
 
 
+def _p_everywhere(base, who):
+    r = requests.get(base + '/TAP/search-all', params={'TARGET': '150 20', 'RADIUS': '5'}, headers=who, timeout=60)
+    assert r.status_code == 200 and 'hops' in [t['table'] for t in r.json()['tables']], r.text
+    return 'secret' in [t['table'] for t in r.json()['tables']], r.text
+
+
 PROBES = {
+    'the search of every catalog': _p_everywhere,
     'a count of the table': _p_count,
     'TAP_SCHEMA.tables': _p_schema,
     'TAP_SCHEMA.columns': _p_columns,
@@ -204,7 +211,7 @@ PROBES = {
 # private files are, and the names the catalog gives them.  (The table's own name and the ID are
 # theirs if they sent them, so those are looked for only by the probes that do not send them.)
 NEVER = ('/data/secret/', 'images/secret', 'catalogs/secret', 's3://', 'p.parquet', '_access.json', 'aiab_groups', 'aiab_all')
-UNASKED = ('TAP_SCHEMA.tables', '/TAP/tables', 'the image search by position', "the image search's menu")
+UNASKED = ('the search of every catalog', 'TAP_SCHEMA.tables', '/TAP/tables', 'the image search by position', "the image search's menu")
 
 
 @pytest.fixture(scope='module')

@@ -686,6 +686,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith(self.workurl + '/'):
             return self._static(unquote(path[len(self.workurl) + 1:]))
 
+        if path.rstrip('/') == '/TAP/search-all':
+            return self._everywhere(parts.query)
+
         if path == '/TAP' or path.startswith('/TAP/'):
             return self._tap(path[len('/TAP'):], parts.query)
 
@@ -1106,6 +1109,79 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._sent(client, sent)
                 log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=sent, note={'q': asked, 'n': len(found)})
         finally:
+            self._release()
+
+    def _everywhere(self, query):
+        """
+        What every catalog has at one position (TAP/everywhere.py), as JSON.
+        One request of its client's, with one place in the limits, however
+        many tables it asks;  recorded like the others.
+        """
+        if self.command != 'GET':
+            return self.send_error(405)
+        from TAP import duckdbsupport, everywhere
+        from TAP.configparam import configParam
+        started = time.time()
+        client = self._client()
+        asked = {k.upper(): v.strip() for k, v in parse_qsl(query, keep_blank_values=True)}
+        target = asked.get('TARGET', '')[:500]
+        note = {'q': f"{target} {asked.get('RADIUS', '')[:20]}".strip()}
+
+        def answer(status, out):
+            body = json.dumps(out, separators=(',', ':')).encode()
+            sent = 0
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            self._sent(client, sent)
+            log_query(self.command, '/search-all', client, started, 0, None, False, sent=sent, note=note)
+
+        def wrong(message, status):
+            note['err'] = message
+            answer(status, {'error': message})
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 90))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        conn = None
+        try:
+            if self._over_volume(client):
+                return
+            if not target:
+                return wrong('Give the name of an object, or a position.', 400)
+            radius = everywhere.radius_of(asked.get('RADIUS'))
+            at = everywhere.position(target)
+            at = {'lon': at[0], 'lat': at[1]} if at else everywhere.resolve(target)
+            conf = configParam(self.conf)
+            info = dict(conf.connectInfo)
+            if str(info.get('dbms', '')).lower() != 'duckdb':
+                return self.send_error(404)
+            info['query_timeout'] = min(float(info.get('query_timeout') or 50), 50)      # CloudFront waits 60 s
+            vector = [conf.adqlparam.get(k) or k[0] for k in ('xcol', 'ycol', 'zcol')]
+            conn = duckdbsupport.connect(info)
+            tables = everywhere.search(conn, vector, at['lon'], at['lat'], radius)
+            note['n'] = sum(1 for t in tables if t['n'])
+            answer(200, {'target': target, 'ra': at['lon'], 'dec': at['lat'], 'name': at.get('name'), 'by': at.get('by'),
+                         'radius': radius * 60, 'looked': everywhere.LOOKED, 'tables': tables})
+        except everywhere.Problem as e:
+            wrong(str(e), e.status)
+        except duckdbsupport.QueryTimeout:
+            wrong('The search took too long and was stopped.  Try a smaller radius.', 504)
+        except Exception as e:
+            sys.stderr.write(f'search-all: {e!r}\n')
+            wrong('The catalogs could not be searched just now.  Try again shortly.', 503)
+        finally:
+            if conn is not None:
+                conn.close()
             self._release()
 
     def _signing_key(self, earlier=False):

@@ -1,0 +1,95 @@
+// "What do we have on your object?":  one question of every catalog at once (/TAP/search-all, TAP/everywhere.py).
+// Everything from the service is written as text, never as markup.
+(function () {
+    var form = document.getElementById('find'), out = document.getElementById('found');
+    if (!form) return;
+    var target = form.elements.target, radius = form.elements.radius, go = form.querySelector('button');
+
+    function el(name, text, kind) {
+        var e = document.createElement(name);
+        if (text) e.textContent = text;
+        if (kind) e.className = kind;
+        return e;
+    }
+    function far(deg) {
+        return deg < 1 / 60 ? (deg * 3600).toPrecision(2) + '″' : deg < 1 ? (deg * 60).toPrecision(2) + '′' : deg < 10 ? deg.toFixed(1) + '°' : Math.round(deg) + '°';
+    }
+    function count(n, one, many) { return n.toLocaleString('en-US') + ' ' + (n === 1 ? one : many); }
+    // Firefly with the rows counted:  its own address for a TAP search.  (It reaches the service from beside it.)
+    function firefly(adql) {
+        return '/firefly/?api=tap&service=' + encodeURIComponent('http://localhost/TAP') + '&adql=' + encodeURIComponent(adql) + '&execute=true';
+    }
+    function nothing(t) {
+        if (t.n === null) return 'Could not be searched just now.  Try again shortly.';
+        var what = t.kind === 'images' ? 'image' : 'source';
+        if (t.nearest === null) return 'No data in this part of the sky:  nothing within 30°.';
+        if (t.nearest > 10) return 'No data in this part of the sky:  the nearest ' + what + ' is ' + far(t.nearest) + ' away.';
+        return (t.kind === 'images' ? 'No image covers it.  The nearest image\'s center is ' : 'None.  The nearest source is ') + far(t.nearest) + ' away.';
+    }
+
+    function show(a) {
+        out.textContent = '';
+        var where = el('p', '', 'where');
+        if (a.name) { where.appendChild(el('b', a.name)); where.appendChild(document.createTextNode(', from ' + a.by + ':  ')); }
+        where.appendChild(document.createTextNode('RA ' + a.ra.toFixed(5) + ', Dec ' + a.dec.toFixed(5)));
+        out.appendChild(where);
+        var some = a.tables.filter(function (t) { return t.n; }), none = a.tables.filter(function (t) { return !t.n; });
+        if (some.length) {
+            var table = el('table'), body = el('tbody');
+            some.forEach(function (t) {
+                var tr = el('tr'), name = el('td'), says = el('td'), open = el('td', '', 'open'), link = el('a', 'Open in Firefly');
+                name.appendChild(el('code', t.table));
+                says.textContent = t.kind === 'images' ? count(t.n, 'image covers it', 'images cover it') : count(t.n, 'source', 'sources');
+                link.href = firefly(t.adql); link.target = '_blank'; link.rel = 'noopener';
+                open.appendChild(link);
+                [name, says, open].forEach(function (c) { tr.appendChild(c); });
+                body.appendChild(tr);
+            });
+            table.appendChild(body); out.appendChild(table);
+        } else out.appendChild(el('p', 'No catalog here has anything within this radius.'));
+        if (none.length) {
+            var more = el('table', '', 'none'), rest = el('tbody');
+            none.forEach(function (t) {
+                var tr = el('tr'), name = el('td');
+                name.appendChild(el('code', t.table));
+                tr.appendChild(name); tr.appendChild(el('td', nothing(t)));
+                rest.appendChild(tr);
+            });
+            more.appendChild(rest); out.appendChild(more);
+        }
+    }
+
+    var latest = 0;
+    function search() {
+        var mine = ++latest, t = target.value.trim();
+        if (!t) { target.focus(); return; }
+        go.disabled = true;
+        out.textContent = ''; out.appendChild(el('p', 'Asking every catalog…'));
+        fetch('/TAP/search-all?TARGET=' + encodeURIComponent(t) + '&RADIUS=' + encodeURIComponent(radius.value))
+            .then(function (r) {
+                return r.json().catch(function () {
+                    throw new Error(r.status === 429 ? 'Too many requests at once.  Try again shortly.' : 'The service did not answer.  Try again shortly.');
+                });
+            })
+            .then(function (a) {
+                if (mine !== latest) return;
+                if (a.error) throw new Error(a.error);
+                show(a);
+            })
+            .catch(function (e) {
+                if (mine !== latest) return;
+                out.textContent = ''; out.appendChild(el('p', e.message || 'The service did not answer.  Try again shortly.', 'wrong'));
+            })
+            .then(function () { if (mine === latest) go.disabled = false; });
+        // The address says what was asked, so it can be kept or sent to someone.
+        history.replaceState(null, '', '/?target=' + encodeURIComponent(t) + '&radius=' + encodeURIComponent(radius.value));
+    }
+    form.addEventListener('submit', function (e) { e.preventDefault(); search(); });
+
+    var asked = new URLSearchParams(location.search);
+    if (asked.get('target')) {
+        target.value = asked.get('target').slice(0, 80);
+        if (Array.prototype.some.call(radius.options, function (o) { return o.value === asked.get('radius'); })) radius.value = asked.get('radius');
+        search();
+    }
+})();

@@ -399,3 +399,17 @@ def test_the_qr_codes_are_the_ones_a_reader_read():
     out = subprocess.run(['node', '-e', script, os.path.abspath(os.path.join(SITE, 'account', 'qr.js')), key],
                          capture_output=True, text=True, check=True, timeout=30).stdout
     assert json.loads(out) == [True, [21, 'd17fbaa4c91d6671'], [49, '106c9870aab5e3e7'], [77, 'eaf50c72d5ef4f8a']]
+
+
+def test_the_front_page_searches_every_catalog_at_once():
+    page, js = read(SITE, 'index.html'), read(SITE, 'about', 'find.js')
+    assert '<script src="/about/find.js"></script>' in page and 'id="find"' in page and 'id="found"' in page
+    assert "fetch('/TAP/search-all?TARGET='" in js
+    # What the service or the address says is written as text:  a name is anyone's words.
+    for way in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval('):
+        assert way not in js, way
+    # The radii offered are all within what the service takes.
+    from TAP import everywhere
+    form = page[page.index('id="find"'):page.index('id="found"')]
+    for value in re.findall(r'<option value="([^"]+)"', form):
+        everywhere.radius_of(value)

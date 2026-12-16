@@ -5090,6 +5090,12 @@ def hidden_ways(table):
         ways.append(('a query on it', False))
     else:
         raise ServiceError(f'a query on it as nobody was answered {status}, neither with rows nor as an unknown table')
+    # The search of every catalog at once lists each table the person asking may see, wherever they ask.
+    status, body = service_get('/TAP/search-all', {'TARGET': '10 10', 'RADIUS': '1'}, timeout=60, anonymous=True)
+    if status == 200:
+        ways.append(('the search of every catalog', f'"{table}"'.encode() not in body))
+    elif status != 404:                                     # (an image from before it had one)
+        raise ServiceError(f'the search of every catalog as nobody was answered {status}')
     # Whether it is an image collection is read from its columns.  A failed question is a failure of
     # the check;  it used to pass for "not an image collection", and the image ways went untried.
     cols, _ = tap(f"SELECT column_name FROM TAP_SCHEMA.columns WHERE table_name = '{table}'", timeout=30)

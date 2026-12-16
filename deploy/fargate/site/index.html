@@ -27,6 +27,18 @@
 
 <main><div class="wrap grid">
   <div class="stack">
+    <section id="object">
+      <h2>What do we have on your object?</h2>
+      <form id="find">
+        <input name="target" aria-label="Object or position" placeholder="M51, TRAPPIST-1, or 202.47 +47.20" maxlength="80" autocomplete="off" spellcheck="false">
+        <label>within <select name="radius" aria-label="Radius">
+          <option value="0.0833333">5″</option><option value="0.5">30″</option><option value="1">1′</option><option value="5" selected>5′</option>
+          <option value="10">10′</option><option value="30">30′</option><option value="60">1°</option></select></label>
+        <button type="submit">Search every catalog</button>
+      </form>
+      <div id="found" role="status"></div>
+      <p class="more">Signed in, you search your groups' private tables too.  A name is looked up at Simbad, then NED, so they see the name and not who asked.</p>
+    </section>
     <section>
       <h2>Catalogs</h2>
       <table id="catalogs">
@@ -89,6 +101,7 @@ cone = tap.search("""
   <p class="credit">Archive in a Box is a pilot of IPAC at Caltech.  It is built on nexsciTAP, from the NASA Exoplanet Science Institute (NExScI), and on Firefly, from the NASA/IPAC Infrared Science Archive (IRSA).</p>
 </div></footer>
 <script src="/about/site.js"></script>
+<script src="/about/find.js"></script>
 <script src="/about/banner.js"></script>
 </body>
 </html>

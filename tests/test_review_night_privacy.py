@@ -221,7 +221,8 @@ def test_a_private_table_is_looked_for_by_the_name_the_service_gives_it(panel, m
 
 def test_a_failed_look_at_an_image_collection_is_not_taken_for_no_images(panel, monkeypatch):
     """Any failure of the panel's own question passed for 'not an image collection', and the image ways went untried."""
-    monkeypatch.setattr(panel, 'service_get', lambda *a, **k: (403, b'The table x is not available for querying'))
+    monkeypatch.setattr(panel, 'service_get', lambda path, *a, **k: (200, b'{"tables":[]}') if path == '/TAP/search-all'
+                        else (403, b'The table x is not available for querying'))
 
     def tap(q, timeout=40, anonymous=False):
         if 'TAP_SCHEMA.columns' in q:
@@ -235,4 +236,4 @@ def test_a_failed_look_at_an_image_collection_is_not_taken_for_no_images(panel, 
         assert 'TAP_SCHEMA.columns' in q, 'a table with no image columns is asked nothing more'
         return [{'column_name': 'ra'}, {'column_name': 'dec'}], 0.01
     monkeypatch.setattr(panel, 'tap', plain)
-    assert panel.hidden_ways('secret_table') == [('a query on it', True)]
+    assert panel.hidden_ways('secret_table') == [('a query on it', True), ('the search of every catalog', True)]

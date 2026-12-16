@@ -35,6 +35,7 @@ table { width:100%; border-collapse:collapse; font-size:14.5px; }
 th, td { text-align:left; padding:6px 8px 6px 0; border-bottom:1px solid #e8ecf1; vertical-align:top; }
 th { font-size:12.5px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); font-weight:600; }
 td code { color:var(--navy); font-weight:600; }
+#catalogs td:last-child { overflow-wrap:anywhere; }
 #catalogs td:first-child { white-space:nowrap; padding-right:16px; }
 .more { margin:10px 0 0; font-size:14px; }
 .addr { display:flex; gap:8px; align-items:center; background:var(--lblue); border-radius:8px; padding:9px 12px; margin-bottom:12px; overflow-x:auto; }
@@ -55,6 +56,21 @@ footer { margin-top:30px; border-top:1px solid var(--line); background:var(--bg)
 .marks img.caltech { height:30px; }
 .marks img.tall { height:46px; }
 .credit { font-size:13.5px; color:var(--muted); max-width:60em; margin:0; }
+/* One search of every catalog (find.js). */
+#find { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+#find input { flex:1 1 15em; min-width:0; }
+#find input, #find select { font:inherit; font-size:15px; padding:7px 10px; border:1px solid #b5bfca; border-radius:6px; background:#fff; color:var(--text); }
+#find label { font-size:14.5px; color:var(--muted); }
+#find button { font:inherit; font-size:15px; font-weight:600; padding:7px 14px; border:1px solid var(--blue); border-radius:6px; background:var(--blue); color:#fff; cursor:pointer; }
+#find button:disabled { opacity:.55; cursor:default; }
+#found:not(:empty) { margin-top:14px; }
+#found .where { font-size:14.5px; margin-bottom:6px; }
+#found td:first-child { white-space:nowrap; padding-right:16px; }
+#found .open { text-align:right; white-space:nowrap; }
+#found table.none { margin-top:10px; font-size:13.5px; }
+#found table.none td { color:var(--muted); border-bottom:0; padding-top:3px; padding-bottom:3px; }
+#found table.none code { color:var(--muted); font-weight:400; }
+#found .wrong { color:#9b2c1c; }
 @media (max-width:760px) {
   .doors, .grid { grid-template-columns:1fr; }
   h1 { font-size:27px; }
