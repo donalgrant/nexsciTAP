@@ -141,7 +141,7 @@ def test_every_image_takes_its_base_packages_current_fixes():
     """Firefly's image had no such step, and its scan listed 113 high-graded findings (13 December 2026)."""
     firefly = read(FARGATE, 'Dockerfile.firefly')
     last = firefly[firefly.rindex('\nFROM firefly\n'):]
-    assert re.search(r'USER root\nRUN apt-get update .*?apt-get -y [^\n]*upgrade.*?\nUSER tomcat\n', last, re.S)
+    assert re.search(r'USER root\n(?:#[^\n]*\n)*RUN .*?apt-get update .*?apt-get -y [^\n]*upgrade.*?\nUSER tomcat\n', last, re.S)
     # Firefly runs as the release's own user, not as root.
     assert last.rindex('USER tomcat') > last.rindex('USER root')
     assert 'RUN apk upgrade --no-cache' in read(FARGATE, 'Dockerfile.proxy')

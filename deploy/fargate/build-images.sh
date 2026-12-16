@@ -14,6 +14,11 @@
 # Each image is pushed under the commit it was built from and under "live",
 # the tag the task definition names.  Restarting the service therefore runs
 # what was just built, and the commit tag records what that was.
+#
+# The order matters.  Every image is built first;  then each is sent under its
+# commit's tag, which nothing runs;  and only then are the tags a starting task
+# reads moved, all together.  A failure before that leaves the service, and any
+# task that has to be replaced meanwhile, on the images it had.
 set -euo pipefail
 
 : "${REGISTRY:?}" "${IMAGE_PREFIX:?}" "${SPATIAL_REPO:?}" "${SPATIAL_REF:?}" "${FIREFLY_SOURCE:?}"
@@ -30,13 +35,14 @@ TAP="$REGISTRY/$IMAGE_PREFIX-tap"
 PROXY="$REGISTRY/$IMAGE_PREFIX-proxy"
 FIREFLY="$REGISTRY/$IMAGE_PREFIX-firefly"
 
-# The TAP image's build context is the directory holding both source trees.
-docker build --quiet -t "$TAP:$COMMIT" -t "$TAP:live" -f nexsciTAP/deploy/ec2/Dockerfile.tap .
-docker build --quiet -t "$PROXY:$COMMIT" -t "$PROXY:live" -f nexsciTAP/deploy/fargate/Dockerfile.proxy nexsciTAP/deploy/fargate
+# A build's output is kept to itself unless it fails:  then its end is shown, which is where the reason is.
+build() {
+    docker build --progress=plain "$@" > build.log 2>&1 || { echo "THE BUILD FAILED:  docker build $*" >&2; tail -60 build.log >&2; return 1; }
+}
 
-for image in "$TAP:$COMMIT" "$TAP:live" "$PROXY:$COMMIT" "$PROXY:live"; do
-    docker push --quiet "$image"
-done
+# The TAP image's build context is the directory holding both source trees.
+build -t "$TAP:$COMMIT" -t "$TAP:live" -f nexsciTAP/deploy/ec2/Dockerfile.tap .
+build -t "$PROXY:$COMMIT" -t "$PROXY:live" -f nexsciTAP/deploy/fargate/Dockerfile.proxy nexsciTAP/deploy/fargate
 
 # Firefly as released; keep a copy of the requested version in ECR
 # so that starting a task does not depend on Docker Hub.
@@ -55,11 +61,17 @@ fi
 # names whichever of the two the stack's FireflyImage says:  <version> is
 # Firefly untouched, <version>-aiab has the adapter.
 # (Built on the copy in ECR, so that a build does not depend on Docker Hub.)
-docker build --quiet --build-arg "FIREFLY_SOURCE=$FIREFLY:$FIREFLY_TAG" \
+build --build-arg "FIREFLY_SOURCE=$FIREFLY:$FIREFLY_TAG" \
     -t "$FIREFLY:$FIREFLY_TAG-aiab" -t "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT" \
     -f nexsciTAP/deploy/fargate/Dockerfile.firefly nexsciTAP/deploy/fargate
-docker push --quiet "$FIREFLY:$FIREFLY_TAG-aiab"
-docker push --quiet "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT"
+
+# All three are built.  Send them under tags that nothing runs, then move the ones a starting task reads.
+for image in "$TAP:$COMMIT" "$PROXY:$COMMIT" "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT"; do
+    docker push --quiet "$image"
+done
+for image in "$TAP:live" "$PROXY:live" "$FIREFLY:$FIREFLY_TAG-aiab"; do
+    docker push --quiet "$image"
+done
 
 if [ -n "${ECS_CLUSTER:-}" ] && [ -n "${ECS_SERVICE:-}" ]; then
     echo "Restarting $ECS_SERVICE on the new images"

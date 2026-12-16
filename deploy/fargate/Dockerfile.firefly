@@ -23,8 +23,11 @@ FROM firefly
 # this image listed 113 high-graded findings, every one in such a package.
 # Firefly, Tomcat and Java are not packages and stay as released.
 USER root
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade \
+# (Tried up to three times:  on 16 December 2026 it failed, and passed in the next build with nothing changed.)
+RUN for try in 1 2 3; do \
+        apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Acquire::Retries=3 -o Dpkg::Options::=--force-confold upgrade && break; \
+        [ "$try" = 3 ] && exit 1; echo "the package update failed;  trying again"; sleep 20; \
+    done \
  && rm -rf /var/lib/apt/lists/*
 USER tomcat
 COPY --from=adapter /build/firefly.war /usr/local/tomcat/webapps-ref/firefly.war

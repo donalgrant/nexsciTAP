@@ -13,9 +13,12 @@ FROM public.ecr.aws/docker/library/python:3.12-slim-bookworm
 
 # The base image's own packages are brought up to Debian's current fixes at
 # each build (ECR's scan of 23 November 2026 listed 15 high findings in them).
-RUN apt-get update \
- && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends build-essential ca-certificates util-linux \
+# (Tried up to three times, as in Dockerfile.firefly:  a package server may fail for a moment.)
+RUN for try in 1 2 3; do \
+        apt-get update && apt-get -o Acquire::Retries=3 upgrade -y \
+        && apt-get -o Acquire::Retries=3 install -y --no-install-recommends build-essential ca-certificates util-linux && break; \
+        [ "$try" = 3 ] && exit 1; echo "the package update failed;  trying again"; sleep 20; \
+    done \
  && rm -rf /var/lib/apt/lists/*
 
 # Exact versions, so that a rebuild changes nothing it was not asked to change.
