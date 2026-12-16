@@ -132,6 +132,50 @@ def test_the_secret_goes_to_the_tap_container_and_to_no_other(service):
     assert SERVICE.count('DataRoleSecret') == 4          # the policy above, the trust, its own name, and the container
 
 
+@pytest.mark.parametrize('name, then', [
+    ('firefly', ['python3', './entrypoint.py']),
+    ('proxy', ['/docker-entrypoint.sh', 'nginx', '-g', 'daemon off;'])])
+def test_the_containers_that_need_no_keys_never_have_their_address(service, name, then):
+    """Started as ECS would, the first program of the container has nothing that leads to the task's keys."""
+    tasks = service['Resources']['TaskDefinition']['Properties']['ContainerDefinitions']
+    c = [c for c in tasks if c['Name'] == name][0]
+    line = c['EntryPoint'] + c.get('Command', [])
+    assert line[0] == '/usr/bin/env' and line[-len(then):] == then
+    assert 'HealthCheck' not in c       # ECS would start it here with the whole environment, every few seconds
+    # env itself, with what it would start replaced by a look at what it was given.
+    given = {'PATH': os.environ['PATH'], 'KEPT': 'yes', 'ADMIN_PASSWORD': 'kept too',
+             'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI': URI, 'AWS_CONTAINER_CREDENTIALS_FULL_URI': 'http://x' + URI,
+             'ECS_CONTAINER_METADATA_URI': 'http://x/v3/y', 'ECS_CONTAINER_METADATA_URI_V4': 'http://x/v4/y',
+             'ECS_AGENT_URI': 'http://x/api/y'}
+    out = subprocess.run(line[:-len(then)] + [sys.executable, '-c', 'import json, os; print(json.dumps(dict(os.environ)))'],
+                         env=given, capture_output=True, text=True, check=True).stdout
+    left = json.loads(out)
+    assert left['KEPT'] == 'yes' and left['ADMIN_PASSWORD'] == 'kept too'
+    assert not [k for k in left if k.startswith(('AWS_CONTAINER', 'ECS_'))]
+    assert URI not in out
+
+
+def test_firefly_is_asked_after_from_the_tap_container(service):
+    """So a Firefly that has stopped still makes the task unwell, and the proxy still waits for both."""
+    cs = {c['Name']: c for c in service['Resources']['TaskDefinition']['Properties']['ContainerDefinitions']}
+    asks = ' '.join(cs['tap']['HealthCheck']['Command'])
+    assert ':8081/TAP/availability' in asks and ':8080/firefly/healthz' in asks
+    code = re.search(r'python -c "(.*)"', asks, re.S).group(1)
+    compile(code, 'health', 'exec')
+    waits = sum(int(t) for t in re.findall(r'timeout=(\d+)', code))
+    assert waits < cs['tap']['HealthCheck']['Timeout']
+    assert {'ContainerName': 'tap', 'Condition': 'HEALTHY'} in cs['proxy']['DependsOn']
+
+
+def test_the_work_area_is_mounted_with_the_tasks_role_and_takes_no_one_without(service):
+    """The other half:  with no keys the file system refuses, because it has a policy and the mount names the role."""
+    r = service['Resources']
+    work = [v for v in r['TaskDefinition']['Properties']['Volumes'] if v['Name'] == 'work'][0]['EFSVolumeConfiguration']
+    assert work['AuthorizationConfig']['IAM'] == 'ENABLED'
+    policy = r['WorkFileSystem']['Properties']['FileSystemPolicy']['Statement']
+    assert policy and all(st['Effect'] == 'Deny' for st in policy)      # an Allow here could let in a client with no keys
+
+
 def test_nothing_in_the_service_template_waits_on_itself(service):
     """The two roles name each other;  CloudFormation refuses a circle."""
     names = set(service['Resources'])

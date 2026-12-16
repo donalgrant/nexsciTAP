@@ -505,6 +505,8 @@ Resources:
   # whatever address its user gives it, and is not our code.  So this role is left
   # with what ECS itself uses it for, mounting the work area, and the right to
   # take DataRole, which is worth nothing without that role's secret.
+  # Firefly and the proxy are also started without the address where the credentials
+  # are had (their EntryPoint), so that mounting the work area is out of their reach too.
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -1231,8 +1233,8 @@ Resources:
       ContainerDefinitions:
         # The load balancer asks only the proxy whether the task is well, and
         # the proxy answers for itself.  So the proxy starts last, once TAP and
-        # Firefly each say they are ready (the HealthCheck of each, and the
-        # proxy's DependsOn).  Without this a new task took requests while TAP
+        # Firefly are both ready (the tap container's HealthCheck, which asks
+        # both, and the proxy's DependsOn).  Without this a new task took requests while TAP
         # was still starting, and a restart answered a few of them with 502
         # (seen 20 November 2026).  It also stops the proxy first.
         # Capabilities no container here uses are dropped from all three.
@@ -1246,13 +1248,18 @@ Resources:
             Command:
               - CMD-SHELL
               # It names itself, so that it is not counted with Firefly's
-              # requests, which come from the same address.
+              # requests, which come from the same address.  And it asks after
+              # Firefly too:  a health check of Firefly's own would be started by ECS
+              # inside Firefly's container, as Firefly's user, every few seconds, with
+              # the address of the task's keys in its environment for that user to read
+              # (seen in a trial, 15 December 2026;  Firefly's EntryPoint, below).
               - >-
                 python -c "import urllib.request as u;
                 u.urlopen(u.Request('http://127.0.0.1:8081/TAP/availability', headers=dict([('X-Viewer-IP', 'health'),
-                ('X-Proxy-Secret', open('/handshake/proxy-secret').read().strip())])), timeout=4)"
+                ('X-Proxy-Secret', open('/handshake/proxy-secret').read().strip())])), timeout=4);
+                u.urlopen('http://127.0.0.1:8080/firefly/healthz', timeout=4)"
             Interval: 10
-            Timeout: 5
+            Timeout: 10
             Retries: 3
             # Taking the data role may itself be tried for a minute, before the catalog is made.
             StartPeriod: 120
@@ -1322,16 +1329,31 @@ Resources:
               awslogs-stream-prefix: task
         - Name: firefly
           Image: !Ref FireflyImage
+          # The address where the task's own keys are had is taken out of this container's
+          # environment before anything of it runs.  Those keys open the work area
+          # (TaskRole), where people's results are, and any container of the task may ask for them;
+          # but the address ends in a random number that ECS gives in the environment and nowhere
+          # else, and the work area refuses a client with no keys (both tried, 15 December 2026).
+          # The last two are the release's own entry point:  look at it again on an upgrade.
+          EntryPoint:
+            - /usr/bin/env
+            - -u
+            - AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+            - -u
+            - AWS_CONTAINER_CREDENTIALS_FULL_URI
+            - -u
+            - ECS_CONTAINER_METADATA_URI
+            - -u
+            - ECS_CONTAINER_METADATA_URI_V4
+            - -u
+            - ECS_AGENT_URI
+            - python3
+            - ./entrypoint.py
           LinuxParameters:
             Capabilities: {Drop: [NET_RAW, MKNOD, AUDIT_WRITE, SYS_CHROOT, SETFCAP]}
           Essential: true
           Memory: 3584
-          HealthCheck:
-            Command: [CMD-SHELL, 'curl -fs -o /dev/null http://127.0.0.1:8080/firefly/healthz']
-            Interval: 10
-            Timeout: 5
-            Retries: 3
-            StartPeriod: 120
+          # (No HealthCheck here, on purpose:  the tap container's asks after Firefly.)
           Secrets:
             - {Name: ADMIN_PASSWORD, ValueFrom: !Ref FireflyAdminSecret}
           Environment:
@@ -1357,13 +1379,30 @@ Resources:
               awslogs-stream-prefix: task
         - Name: proxy
           Image: !Ref ProxyImage
+          # The address where the task's own keys are had is taken out of this container's
+          # environment before anything of it runs.  As Firefly's:  it has no use for them.  The rest is
+          # nginx's own entry point and command, which must be said again once the first is replaced.
+          EntryPoint:
+            - /usr/bin/env
+            - -u
+            - AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+            - -u
+            - AWS_CONTAINER_CREDENTIALS_FULL_URI
+            - -u
+            - ECS_CONTAINER_METADATA_URI
+            - -u
+            - ECS_CONTAINER_METADATA_URI_V4
+            - -u
+            - ECS_AGENT_URI
+            - /docker-entrypoint.sh
+          Command: [nginx, -g, 'daemon off;']
           LinuxParameters:
             Capabilities: {Drop: [NET_RAW, MKNOD, AUDIT_WRITE, SYS_CHROOT, SETFCAP]}
           Essential: true
           Memory: 256
           DependsOn:
             - {ContainerName: tap, Condition: HEALTHY}
-            - {ContainerName: firefly, Condition: HEALTHY}
+            - {ContainerName: firefly, Condition: START}
           PortMappings:
             - {ContainerPort: 80}
           Environment:
