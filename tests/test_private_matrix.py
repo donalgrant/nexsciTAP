@@ -194,7 +194,8 @@ def _p_coverage(base, who):
 
 def _p_coverage_list(base, who):
     r = requests.get(base + '/TAP/coverage/mocs.csv', headers=who, timeout=60)
-    assert r.status_code == 200 and 'hops.fits' in r.text
+    line = next(x for x in r.text.splitlines() if x.endswith('hops.fits')).split(',')
+    assert r.status_code == 200 and 0 < float(line[0]) < 0.01 and line[2] == 'hops (Archive in a Box)'
     return 'secret' in r.text, r.text
 
 

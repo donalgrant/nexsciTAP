@@ -1179,7 +1179,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         about.pop(table, None)
                 if what == '/mocs.csv':
                     rows = ['coverage,waveband,title,order,release,info_url,moc_url']
-                    rows += [f'{100 * a["fraction"]:.4g},,Archive in a Box:  where {t} has data,{a["order"]},,,{t}.fits' for t, a in about.items()]
+                    # (A fraction, which Firefly shows in percent;  and the name first, since its legend is short.)
+                    rows += [f'{a["fraction"]:.4g},,{t} (Archive in a Box),{a["order"]},,,{t}.fits' for t, a in about.items()]
                     body, kind = ('\n'.join(rows) + '\n').encode(), 'text/csv'
                 else:
                     body, kind = json.dumps({'tables': about}, separators=(',', ':')).encode(), 'application/json'
