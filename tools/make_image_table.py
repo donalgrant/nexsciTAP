@@ -965,7 +965,7 @@ def _spectra_of(source, f, units, settings):
             'obs_collection': settings['collection'], 'obs_id': f"{_first(kw['obs_id'], primary) or stem}:{name}",
             'dataproduct_type': 'spectrum', 'calib_level': settings['calib_level'],
             'target_name': _first(kw['target_name'], h, primary) or name,
-            'ra': ra, 'dec': dec, 's_ra': ra, 's_dec': dec, 's_fov': 2 * r,
+            'ra': ra, 'dec': dec, 's_ra': ra, 's_dec': dec, 's_fov': 2 * r * math.sqrt(2) * 1.001,      # (the circle about the square:  to its corners)
             's_region': 'POLYGON ICRS ' + ' '.join(f'{a:.7f} {b:.7f}' for a, b in corners),
             's_xel1': 1, 's_xel2': 1, 's_pixel_scale': None, 't_min': _mjd(_first(kw['t_min'], h, primary)),
             't_max': _mjd(_first(kw['t_max'], h, primary)), 't_exptime': None, 't_xel': None,

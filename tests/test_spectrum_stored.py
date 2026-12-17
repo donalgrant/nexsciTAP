@@ -142,3 +142,15 @@ def test_a_spectrum_s_links_are_itself_and_no_picture(service):
     did = rows_by['stor'][0]['obs_publisher_did']
     text = requests.get(base + '/datalink/links', params={'ID': did}, headers=tpp.ANON, timeout=30).text
     assert '#this' in text and '/spectrum?ID=' in text and '#preview' not in text and '#cutout' not in text
+
+
+def test_the_bounding_circle_reaches_the_corners_of_the_square():
+    """A spectrum's footprint is a square, and s_fov the diameter of the circle that holds it (found by the ingest's own search test, 16 December 2026)."""
+    from TAP import footprint
+    corners = mit._square(57.7, -51.1, 0.5 / 3600)
+    r = 0.5 / 3600 * np.sqrt(2) * 1.001
+    for lon, lat in corners:
+        d = np.degrees(np.arccos(np.clip(np.sin(np.radians(lat)) * np.sin(np.radians(-51.1)) + np.cos(np.radians(lat)) * np.cos(np.radians(-51.1))
+                                         * np.cos(np.radians(lon - 57.7)), -1, 1)))
+        assert d <= r
+    assert footprint.covers(corners, 57.7, -51.1)
