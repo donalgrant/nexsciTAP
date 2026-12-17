@@ -160,3 +160,57 @@ def test_the_tool_makes_each_map_once_and_again_when_the_files_change(tmp_path):
                                                  (0.00011, False, '0.011% of the sky'), (0.001, True, 'scattered over the sky')])
 def test_how_much_of_the_sky_in_words(part, points, words):
     assert coverage.in_words({'fraction': part, 'points': points}) == words
+
+
+# ---- shading by how much each place holds (asked for on 16 December 2026)
+
+def test_a_denser_part_is_drawn_darker_and_its_range_is_given():
+    rows = sky(60000, low=-1.0, high=0.0) + sky(600000, seed=4, low=0.0, high=1.0)      # ten times as dense in the north
+    cells, n = cells_of(rows)
+    order, chosen, points = coverage.moc(cells, n)
+    unit, dense, light, dark = coverage.shading(order, chosen, (cells, n))
+    per = len(rows) / 11 / (41253 / 2)
+    assert light == pytest.approx(per, rel=0.35) and dark == pytest.approx(10 * per, rel=0.35)
+    words = coverage.shade_words({'kind': 'sources', 'light': light, 'dark': dark})
+    assert words.startswith('darker where denser') and 'square degree' in words
+    im = pixels(coverage.picture(order, chosen, points, (cells, n)))
+    north, south = im[coverage.HIGH // 4, coverage.WIDE // 2, :3].astype(int), im[3 * coverage.HIGH // 4, coverage.WIDE // 2, :3].astype(int)
+    assert north.sum() < south.sum() - 100                                              # darker is less light
+
+
+def test_an_even_table_and_a_thin_one_are_not_shaded():
+    cells, n = cells_of(sky(300000))
+    order, chosen, _ = coverage.moc(cells, n)
+    assert coverage.shading(order, chosen, (cells, n))[2:] == (None, None)
+    im = pixels(coverage.picture(order, chosen, False, (cells, n)))
+    assert (im[coverage.HIGH // 2, coverage.WIDE // 2, :3] == coverage.FULL).all()
+    cells, n = cells_of(sky(3000))                                                       # chance alone, in a few rows
+    order, chosen, _ = coverage.moc(cells, n)
+    assert coverage.shading(order, chosen, (cells, n))[2:] == (None, None)
+    assert coverage.shade_words({'kind': 'sources', 'light': None, 'dark': None}) is None
+
+
+def test_images_are_shaded_by_how_many_overlap():
+    square = 'POLYGON ICRS {0} 19 {0} 21 {1} 21 {1} 19'
+    cells, counts = coverage.outlines([square.format(151, 149), square.format(152, 150), square.format(151, 149)],
+                                      [(150, 20), (151, 20), (150, 20)], [2.9, 2.9, 2.9], counts=True)
+    assert counts.max() == 3 and counts.min() == 1
+    assert set(cells) == set(coverage.outlines([square.format(151, 149), square.format(152, 150)], [(150, 20), (151, 20)], [2.9, 2.9]))
+    words = coverage.shade_words({'kind': 'images', 'light': 1, 'dark': 3})
+    assert words == 'darker where more images overlap:  1 to 3 deep'
+
+
+def test_the_search_page_marks_the_place_where_the_map_draws_it():
+    import re
+    import shutil
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('no node')
+    js = (REPO / 'deploy/fargate/site/about/find.js').read_text()
+    body = re.search(r'(var lat = dec.*?var x = .*?;)', js, re.S).group(1)
+    places = [(0, 0), (90, 30), (200, -60), (359, 80), (45, -1)]
+    out = subprocess.run([node, '-e', 'var r=[];' + ''.join(f'(function(ra,dec){{{body} r.push([x,y]);}})({a},{b});' for a, b in places)
+                          + 'console.log(JSON.stringify(r))'], capture_output=True, text=True, check=True).stdout
+    for (x, y), (a, b) in zip(json.loads(out), places):
+        px, py = coverage._project([a], [b])
+        assert x == pytest.approx(px[0], abs=1e-6) and y == pytest.approx(py[0], abs=1e-6)

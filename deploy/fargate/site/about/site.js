@@ -73,6 +73,7 @@ if (list) {
                 a.href = '/TAP/coverage/' + encodeURIComponent(t) + '.png'; a.className = 'sky'; a.title = 'Where ' + t + ' has data.  Click for a larger map.';
                 img.src = 'data:image/png;base64,' + m.png; img.alt = 'Map of the sky:  ' + t + ' has data in ' + m.words; img.width = 132; img.height = 66;
                 words.textContent = m.words;
+                if (typeof m.shade === 'string') a.title = 'Where ' + t + ' has data:  ' + m.shade + '.  Click for a larger map.';
                 a.appendChild(img); a.appendChild(words); cells[t].appendChild(a);
                 any = true;
             });

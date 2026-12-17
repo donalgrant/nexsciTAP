@@ -38,6 +38,7 @@ td code { color:var(--navy); font-weight:600; }
 #catalogs td:last-child { overflow-wrap:anywhere; }
 #catalogs .sky { display:block; width:132px; margin-top:6px; text-decoration:none; color:var(--muted); font-size:12px; line-height:1.3; white-space:normal; text-align:center; }
 #catalogs .sky img { display:block; width:132px; height:66px; }
+#catalogs .sky .shade { display:block; font-size:11px; }
 #catalogs td:first-child { white-space:nowrap; padding-right:16px; }
 .more { margin:10px 0 0; font-size:14px; }
 .addr { display:flex; gap:8px; align-items:center; background:var(--lblue); border-radius:8px; padding:9px 12px; margin-bottom:12px; overflow-x:auto; }
@@ -73,6 +74,11 @@ footer { margin-top:30px; border-top:1px solid var(--line); background:var(--bg)
 #found table.none td { color:var(--muted); border-bottom:0; padding-top:3px; padding-bottom:3px; }
 #found table.none code { color:var(--muted); font-weight:400; }
 #found .wrong { color:#9b2c1c; }
+#found .sky { position:relative; display:block; width:96px; height:48px; margin-top:4px; }
+#found .sky img { display:block; width:96px; height:48px; }
+#found .sky .mark { position:absolute; width:11px; height:11px; margin:-6px 0 0 -6px; pointer-events:none;
+  background:linear-gradient(#d0261b,#d0261b) center/100% 2px no-repeat, linear-gradient(#d0261b,#d0261b) center/2px 100% no-repeat; }
+#found table.none .sky { opacity:.85; }
 @media (max-width:760px) {
   .doors, .grid { grid-template-columns:1fr; }
   h1 { font-size:27px; }

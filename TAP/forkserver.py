@@ -1173,6 +1173,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     try:
                         about[table] = json.loads(read(table, '.json'))
                         about[table]['words'] = coverage.in_words(about[table])
+                        about[table]['shade'] = coverage.shade_words(about[table])
                         if what != '/mocs.csv':
                             about[table]['png'] = base64.b64encode(read(table, '.png')).decode()
                     except (OSError, ValueError):

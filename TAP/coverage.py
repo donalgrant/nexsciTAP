@@ -11,6 +11,9 @@ large make a small field look like a twelfth of the sky.  So the cells are the s
 `ENOUGH` rows each on the average (with six, one cell in four hundred of an evenly filled region is
 empty by chance).  A table too thin for that even in cells of 15 degrees is shown as points.
 
+The picture is shaded by how much each place holds, on a scale of the table's own (`shading`):  sources a
+square degree for a catalog, how many images overlap for a collection of images.
+
 Asked for by a tester, Rachel Akeson, 16 December 2026.
 """
 import io
@@ -22,7 +25,7 @@ FINEST, COARSEST = 9, 2                 # HEALPix orders:  cells of 7 arcminutes
 ENOUGH = 6                              # rows in a cell, on the average
 POINTS = 5                              # the order of the cells of a table shown as points (1.8 degrees)
 WIDE, HIGH = 720, 360                   # the picture, in pixels
-VERSION = 1                             # raise it when a map would come out otherwise:  they are then made again
+VERSION = 2                             # raise it when a map would come out otherwise:  they are then made again
 
 
 def moc(cells, counts):
@@ -39,25 +42,31 @@ def moc(cells, counts):
     return POINTS, np.unique(cells >> (2 * (FINEST - POINTS))), True
 
 
-def outlines(regions, centers, fields):
-    """The cells of order FINEST that the footprints of images cover, given their s_region, centers and s_fov."""
+def outlines(regions, centers, fields, counts=False):
+    """
+    The cells of order FINEST that the footprints of images cover, given their s_region, centers and
+    s_fov;  with counts, also how many images cover each.
+    """
+    from collections import Counter
     import numpy as np
     from astropy import units as u
     from astropy_healpix import HEALPix
     from TAP import footprint
     grid = HEALPix(nside=2 ** FINEST, order='nested')
-    out = set()
+    out = Counter()
     for region, (lon, lat), fov in zip(regions, centers, fields):
         if lon is None or lat is None or not (math.isfinite(lon) and abs(lat) <= 90):
             continue
         corners = footprint.corners_of(region) if region else None
         at = np.array([(lon, lat)] + (corners or []))
-        out.update(int(c) for c in grid.lonlat_to_healpix(at[:, 0] * u.deg, at[:, 1] * u.deg))
+        mine = {int(c) for c in grid.lonlat_to_healpix(at[:, 0] * u.deg, at[:, 1] * u.deg)}
         if corners:
             near = grid.cone_search_lonlat(lon * u.deg, lat * u.deg, min(60.0, (fov or 0) / 2 + 0.1) * u.deg)
             x, y = grid.healpix_to_lonlat(near)
-            out.update(int(c) for c, a, b in zip(near, x.deg, y.deg) if footprint.covers(corners, a, b))
-    return np.array(sorted(out), dtype=np.int64)
+            mine.update(int(c) for c, a, b in zip(near, x.deg, y.deg) if footprint.covers(corners, a, b))
+        out.update(mine)                                    # (each image once in each cell)
+    cells = np.array(sorted(out), dtype=np.int64)
+    return (cells, np.array([out[int(c)] for c in cells], dtype=np.int64)) if counts else cells
 
 
 def fraction(order, cells):
@@ -137,15 +146,71 @@ def _groups(lon, lat, within):
     return out
 
 
+CELL_DEG2 = 4 * 180 ** 2 / math.pi / (12 * 4 ** FINEST)     # square degrees in a cell of order FINEST
+MANY = 100                                                  # rows in each place shaded, as the median (chance:  10 percent)
+LEAST_UNIT = 3
+DRAWN = 6                                                   # cells of 0.9 degrees, about two pixels
+SPREAD = 0.3                                                # decades:  less than this between light and dark is not shaded,
+                                                            # nor less than 1.5 times what chance gives
+
+
+def shading(order, cells, rows, images=False):
+    """
+    How densely each place of the map is filled:  (unit, {cell of order `unit`: density}, light, dark),
+    `rows` being (cells of order FINEST, rows in each).  A density is sources a square degree of what
+    is covered, or for images how many cover a place on the average.  `light` and `dark` are the ends of
+    the scale (its 5th and 99th hundredths, of the area covered);  None for both when the table is near
+    enough even (less than SPREAD decades between them), and drawn all dark.
+    """
+    import numpy as np
+    cells = np.unique(np.asarray(cells, dtype=np.int64))
+    c9, n9 = np.asarray(rows[0], dtype=np.int64), np.asarray(rows[1], dtype=float)
+    unit = min(order, DRAWN)
+    if not images:
+        # Places large enough to hold MANY rows each, so that the shading is not chance;  none smaller than order 3 (7 degrees).
+        while True:
+            held = np.unique(c9 >> (2 * (FINEST - unit)), return_counts=False)
+            per = np.bincount(np.searchsorted(held, c9 >> (2 * (FINEST - unit))), weights=n9)
+            if np.median(per) >= MANY or unit <= LEAST_UNIT:
+                break
+            unit -= 1
+        if np.median(per) < MANY:
+            return unit, {}, None, None
+    u, area = np.unique(cells >> (2 * (order - unit)), return_counts=True)
+    area = area * 4.0 ** (FINEST - order)                   # in cells of order FINEST
+    sums = {}
+    for k, n in zip((c9 >> (2 * (FINEST - unit))).tolist(), n9.tolist()):
+        sums[k] = sums.get(k, 0.0) + n
+    per = 1.0 if images else CELL_DEG2
+    dense = {int(k): sums.get(int(k), 0.0) / (a * per) for k, a in zip(u, area)}
+    values = np.array([v for v in dense.values() if v > 0])
+    if not len(values):
+        return unit, dense, None, None
+    weights = np.array([a for k, a in zip(u, area) if dense[int(k)] > 0])
+    order_ = np.argsort(values)
+    cum = np.cumsum(weights[order_]) / weights.sum()
+    light, dark = (float(values[order_][min(np.searchsorted(cum, q), len(values) - 1)]) for q in (0.05, 0.99))
+    # How far apart chance alone puts them, with so few rows in a place:  a thin table's shading would be noise.
+    m = float(np.median([sums.get(int(k), 0.0) for k in u]))
+    chance = 0.0 if images else math.log10((m + 2.33 * math.sqrt(m)) / max(m - 1.64 * math.sqrt(m), 1.0)) if m > 0 else 9.0
+    if not (light > 0 and math.log10(dark / light) >= max(SPREAD, 1.5 * chance)):
+        return unit, dense, None, None
+    return unit, dense, light, dark
+
+
 SKY, LINES, FULL, THIN, PLANE, RING = (244, 246, 249), (214, 220, 228), (31, 88, 148), (176, 203, 230), (150, 150, 158), (232, 115, 12)
+PALE = (198, 220, 242)
 
 
-def picture(order, cells, points=False):
-    """A PNG of the whole sky with the cells on it:  the darker, the more of that place is covered."""
+def picture(order, cells, points=False, rows=None, images=False):
+    """
+    A PNG of the whole sky with the cells on it, shaded by how densely each place is filled (`shading`)
+    if `rows` are given;  at the edge of what is covered, by how much of the place is.
+    """
     import numpy as np
     from astropy import units as u
     from astropy_healpix import HEALPix
-    drawn = 6                                               # cells of 0.9 degrees, about two pixels
+    drawn = DRAWN
     cells = np.unique(np.asarray(cells, dtype=np.int64))
     part = np.zeros(12 * 4 ** drawn)
     if order >= drawn:
@@ -184,8 +249,16 @@ def picture(order, cells, points=False):
         at = np.zeros(sky.shape)
         at[sky] = part[grid.lonlat_to_healpix(lon[sky] * u.deg, lat[sky] * u.deg)]
         some = at > 0
-        shade = np.sqrt(np.clip(at[some], 0, 1))[:, None]
-        out[some, :3] = np.round(np.array(THIN) + (np.array(FULL) - np.array(THIN)) * shade).astype(np.uint8)
+        color = np.tile(np.array(FULL, dtype=float), (int(some.sum()), 1))
+        if rows is not None:
+            unit, dense, light, dark = shading(order, cells, rows, images)
+            if light is not None:
+                here = grid.lonlat_to_healpix(lon[some] * u.deg, lat[some] * u.deg) >> (2 * (drawn - unit))
+                d = np.array([dense.get(int(k), 0.0) for k in here])
+                t = np.clip((np.log10(np.maximum(d, 1e-30)) - math.log10(light)) / math.log10(dark / light), 0, 1)[:, None]
+                color = np.array(PALE) + (np.array(FULL) - np.array(PALE)) * (0.08 + 0.92 * t)
+        edge = np.clip(np.sqrt(at[some]) * 1.6, 0, 1)[:, None]          # (part of a place covered, at an edge)
+        out[some, :3] = np.round(np.array(SKY) + (color - np.array(SKY)) * edge).astype(np.uint8)
 
     # The plane of the Galaxy, for bearings.
     from astropy.coordinates import SkyCoord
@@ -234,3 +307,16 @@ def in_words(about):
     if part >= 99.5:
         return 'the whole sky'
     return f'{part:.0f}% of the sky' if part >= 9.5 else f'{part:.1f}% of the sky' if part >= 0.95 else f'{part:.2g}% of the sky'
+
+
+def shade_words(about):
+    """What the shading of a map means, for a person;  None if it is not shaded."""
+    light, dark = about.get('light'), about.get('dark')
+    if light is None or dark is None:
+        return None
+
+    def n(v):
+        return f'{v:,.0f}' if v >= 10 else f'{v:.2g}'
+    if about.get('kind') == 'images':
+        return f'darker where more images overlap:  {n(light)} to {n(dark)} deep'
+    return f'darker where denser:  about {n(light)} to {n(dark)} sources a square degree'

@@ -35,16 +35,20 @@ def put(path, data):
 
 
 def make(con, path, index):
-    """(order, cells, whether only points, 'images' or 'sources') of the table whose files are at `path`."""
+    """
+    (order, cells, whether only points, 'images' or 'sources', (cells of order FINEST, rows in each)) of
+    the table whose files are at `path`.
+    """
     import numpy as np
     cols = {r[0] for r in con.execute('DESCRIBE SELECT * FROM read_parquet(?)', [path]).fetchall()}
     if {'s_region', 's_fov', 'ra', 'dec'} <= cols:
         rows = con.execute('SELECT s_region, ra, dec, s_fov FROM read_parquet(?)', [path]).fetchall()
-        cells = coverage.outlines([r[0] for r in rows], [(r[1], r[2]) for r in rows], [r[3] for r in rows])
-        return coverage.FINEST, cells, False, 'images'
+        cells, counts = coverage.outlines([r[0] for r in rows], [(r[1], r[2]) for r in rows], [r[3] for r in rows], counts=True)
+        return coverage.FINEST, cells, False, 'images', (cells, counts)
     shift = 2 * (29 - coverage.FINEST)
     got = con.execute(f'SELECT "{index}" >> {shift} AS c, count(*) AS n FROM read_parquet(?) WHERE "{index}" IS NOT NULL GROUP BY 1', [path]).fetchnumpy()
-    return (*coverage.moc(np.asarray(got['c'], dtype=np.int64), np.asarray(got['n'], dtype=np.int64)), 'sources')
+    c, n = np.asarray(got['c'], dtype=np.int64), np.asarray(got['n'], dtype=np.int64)
+    return (*coverage.moc(c, n), 'sources', (c, n))
 
 
 def main():
@@ -81,12 +85,14 @@ def main():
                         if stmt.strip():
                             con.execute(stmt)
                     con.execute('SET threads = 1')
-                order, cells, points, kind = make(con, path, args.index)
+                order, cells, points, kind, rows = make(con, path, args.index)
                 if not len(cells):
                     raise ValueError('no positions')
                 put(base + '.fits', coverage.fits(order, cells, table))
-                put(base + '.png', coverage.picture(order, cells, points))
+                put(base + '.png', coverage.picture(order, cells, points, rows, kind == 'images'))
                 about = {'table': table, 'kind': kind, 'order': order, 'points': points, 'fraction': coverage.fraction(order, cells)}
+                if not points:
+                    _, _, about['light'], about['dark'] = coverage.shading(order, cells, rows, kind == 'images')
                 put(base + '.json', json.dumps(about).encode())         # last:  a map is there when this is
                 print(f'coverage: {table}, {coverage.in_words(about)}, cells of order {order}, {time.time() - started:.1f} s', flush=True)
             except Exception as e:
