@@ -69,7 +69,8 @@ def test_an_image_in_an_extension_and_two_images_in_one_file(tmp_path):
     assert report["ok"] and [r["hdu"] for r in rows] == [1, 2]
     assert all(r["facility_name"] == "Herschel" and r["obs_id"] == "1342" for r in rows)     # from the primary header
     # The plane named "error" beside one named "image" is that image's companion, not a row and not a note.
-    assert json.loads(rows[0]["companions"]) == {"error": 3} and rows[1]["companions"] is None
+    comp = json.loads(rows[0]["companions"])
+    assert set(comp.pop("layout")) == {"1", "3"} and comp == {"error": 3} and rows[1]["companions"] is None
     assert not any("have no sky coordinates" in n for n in report["notes"])
 
 

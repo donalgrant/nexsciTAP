@@ -556,6 +556,26 @@ def _tables(units, names):
     return out
 
 
+def _layout(unit):
+    """Where a header-data unit's data are, and how they are written:  for reading a few of its rows later."""
+    _, h, start, nbytes = unit
+    out = {'start': start, 'bytes': nbytes}
+    if h.get('ZIMAGE'):
+        out['packed'] = {'rowbytes': int(h.get('NAXIS1', 0)), 'rows': int(h.get('NAXIS2', 0)),
+                         'theap': int(h.get('THEAP', int(h.get('NAXIS1', 0)) * int(h.get('NAXIS2', 0)))),
+                         'form': str(h.get('TFORM1', '')).strip(), 'type': str(h.get('ZCMPTYPE', '')).strip(),
+                         'zbitpix': int(h.get('ZBITPIX', 0)), 'tile': [int(h.get('ZTILE1', 0)), int(h.get('ZTILE2', 1))],
+                         'z': {str(h.get(f'ZNAME{i}', '')).strip().upper(): h.get(f'ZVAL{i}') for i in range(1, 10) if h.get(f'ZNAME{i}')}}
+        out['dims'] = [int(h.get(f'ZNAXIS{i}', 0)) for i in range(1, int(h.get('ZNAXIS', 0)) + 1)]
+    else:
+        out['bitpix'] = int(h.get('BITPIX', 0))
+        out['dims'] = [int(h.get(f'NAXIS{i}', 0)) for i in range(1, int(h.get('NAXIS', 0)) + 1)]
+        for k in ('BSCALE', 'BZERO', 'BLANK'):
+            if k in h:
+                out[k.lower()] = h[k]
+    return out
+
+
 def _bad_mask(h):
     """The bits of a flag plane, by the names its header gives them, that mark a pixel unusable."""
     mask = 0
@@ -807,10 +827,15 @@ def rows_of(source, f, settings):
         if spec:
             row.update(em_min=spec['em_min'], em_max=spec['em_max'], em_res_power=spec['em_res_power'],
                        em_xel=spec['n'] if spec['kind'] == 'cube' else None)
+        with_roles = {}
         if roles and h.get('EXTNAME', '').strip().upper() in SCIENCE_NAMES:
             with_roles = dict(roles)
             if 'flags' in roles:
                 with_roles['flag_bad'] = _bad_mask(units[roles['flags']][1])
+        if with_roles or spec:
+            # Where each plane's data are in the file, so that a spectrum read from hundreds of images
+            # walks no headers:  a few rows of each, by byte range (TAP/spectrum.py).
+            with_roles['layout'] = {str(i): _layout(units[i]) for i in [index] + [v for k, v in with_roles.items() if k in COMPANION_NAMES]}
             row['companions'] = json.dumps(with_roles, separators=(',', ':'))
         where = (f['name'] + ' ' + str(filt or '')).lower()
         for band in settings['bands']:

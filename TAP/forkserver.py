@@ -707,6 +707,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/datalink/'):
             return self._datalink(path[len('/datalink'):].rstrip('/'), parts.query)
 
+        if path == '/spectrum' or path.startswith('/spectrum/'):
+            return self._spectrum(path[len('/spectrum'):].rstrip('/'), parts.query)
+
         if path.startswith('/preview/'):
             return self._preview(path[len('/preview'):].rstrip('/'), parts.query)
 
@@ -1047,6 +1050,218 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=sent, note=note)
         finally:
             self._release()
+
+    def _spectrum(self, what, query):
+        """
+        A spectrum at a position (TAP/spectrum.py), from the spectral images and cubes this person may
+        see:  POS (ra dec, degrees);  and COLLECTION, ID (one image or cube), BAND (meters), RADIUS (the
+        aperture, arcseconds) and MAXREC (images, at most spectrum.MOST_IMAGES).  A Spectrum DM VOTable.
+        Limits, volume and record as for a cutout;  what is read counts as volume.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+        if what not in ('', '/sync') or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+        import concurrent.futures as cf
+        import math as _math
+        from TAP import cutout, footprint, spectrum as spm
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/spectrum', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        given = {}
+        for k, v in pairs:
+            if v is not None and v.strip():
+                given.setdefault(k.upper(), []).append(v.strip())
+        try:
+            pos = (given.get('POS') or [''])[0].replace(',', ' ').split()
+            if pos and pos[0].upper() == 'CIRCLE':
+                pos = pos[1:3]
+            ra, dec = float(pos[0]), float(pos[1])
+            if not (_math.isfinite(ra) and _math.isfinite(dec) and -90 <= dec <= 90):
+                raise ValueError
+            ra %= 360.0
+        except (ValueError, IndexError):
+            return refuse('A spectrum is asked for at a position:  POS=ra dec, in degrees (ICRS).', 400)
+        try:
+            band = cutout.band_of(pairs)
+        except cutout.CutoutError as e:
+            return refuse(str(e), 400)
+        try:
+            radius_arcsec = float(given['RADIUS'][0]) if 'RADIUS' in given else None
+            if radius_arcsec is not None and not 0 < radius_arcsec <= 120:
+                raise ValueError
+            most = min(int(given['MAXREC'][0]) if 'MAXREC' in given else spm.DEFAULT_IMAGES, spm.MOST_IMAGES)
+            if most < 1:
+                raise ValueError
+        except ValueError:
+            return refuse(f'RADIUS is the aperture in arcseconds (above 0, at most 120);  MAXREC the images to read (1 to {spm.MOST_IMAGES}).', 400)
+        collections = given.get('COLLECTION', [])[:20]
+        ident = (given.get('ID') or [None])[0]
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        total = {'read': 0}
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                rows = self._spectral_rows(ra, dec, collections, ident, band, most)
+            except Exception as e:
+                sys.stderr.write(f'spectrum: the images were not looked up: {e!r}\n')
+                return refuse('The images could not be looked up.  Try again shortly.', 503)
+            if not self._admit_image():
+                return refuse('This service is making as many cutouts, previews and spectra as it makes at once.  Try again shortly.', 503)
+            self._out_of_time('/spectrum', client, started, asked, type('R', (), {'count': property(lambda _: total['read'])})())
+
+            # Whether each file may be read, one at a time:  the check asks the database, whose connections
+            # are not to be opened from several threads at once (found by the tests).
+            readable = {}
+            for row in rows:
+                url = row['access_url'] or ''
+                if url not in readable:
+                    readable[url] = bool(url) and not cutout._BAD_IN_URL.search(url) and self._own_file_named(url)
+
+            def one(row):
+                if not readable.get(row['access_url'] or ''):
+                    return [], 'not readable'
+                read, _ = cutout.reader(row['access_url'], self.own_hosts, served=self._table_served)
+                try:
+                    rpix = spm.APERTURE
+                    if radius_arcsec and row.get('scale'):
+                        rpix = max(0.5, radius_arcsec / row['scale'])
+                    ann = (max(spm.ANNULUS[0], rpix * 2), max(spm.ANNULUS[1], rpix * 3))
+                    if row['dataproduct_type'] == 'cube':
+                        got = spm.from_cube(read, row, ra, dec, rpix, ann, band)
+                    else:
+                        q = spm.from_image(read, row, ra, dec, rpix, ann)
+                        got = [q] if q else []
+                    return got, None
+                finally:
+                    total['read'] += getattr(read, 'count', 0)
+
+            points, failed = [], 0
+            with cf.ThreadPoolExecutor(16) as pool:
+                for got, problem in pool.map(lambda r: self._spectrum_one(one, r), rows):
+                    if problem:
+                        failed += 1
+                    points += got
+            if band:
+                points = [q for q in points if band[0] <= q['wave'] <= band[1]]
+            said = []
+            if not rows:
+                said.append('No spectral image or cube that this service holds covers this position.')
+            if failed:
+                said.append(f'{failed} of {len(rows)} images could not be read and are left out.')
+            if len(rows) >= most:
+                said.append(f'At most {most} images are read for one spectrum (MAXREC);  there may be more.  BAND or COLLECTION narrows them.')
+            rp = f'{radius_arcsec:g} arcseconds' if radius_arcsec else f'{spm.APERTURE:g} pixels'
+            body = spm.votable(points, ra, dec, spm.ABOUT.format(r=spm.APERTURE, a=spm.ANNULUS[0], b=spm.ANNULUS[1]).replace(
+                f'a circle of {spm.APERTURE:g} pixels', f'a circle of {rp}'), said)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-votable+xml')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent + total['read'])
+                log_query(self.command, '/spectrum', client, started, 0, None, False, sent=sent,
+                          note={'q': asked, 'points': len(points), 'images': len(rows), 'failed': failed, 'read': total['read']})
+        finally:
+            self._release()
+
+    @staticmethod
+    def _spectrum_one(one, row):
+        try:
+            return one(row)
+        except Exception as e:
+            sys.stderr.write(f'spectrum: {row.get("obs_publisher_did")}: {e!r}\n')
+            return [], 'failed'
+
+    def _spectral_rows(self, ra, dec, collections, ident, band, most):
+        """
+        The spectral images and cubes of ivoa.obscore covering a position, as this person may see them,
+        newest first:  [{obs_publisher_did, access_url, hdu, dataproduct_type, t_min, bunit, spectral,
+        companions, sky_wcs, scale}].
+        """
+        import math as _math
+        from TAP import duckdbsupport, footprint
+        from TAP.configparam import configParam
+        info = configParam(self.conf).connectInfo
+        if str(info.get('dbms', '')).lower() != 'duckdb':
+            return []
+        conn = duckdbsupport.connect(info)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore'")
+            has = {r[0] for r in cursor.fetchall()}
+            if not {'aiab_table', 'hdu'} <= has:
+                return []
+            r0, d0 = _math.radians(ra), _math.radians(dec)
+            where = ["sin(radians(s_dec)) * ? + cos(radians(s_dec)) * ? * cos(radians(s_ra) - ?) >= cos(radians(least(s_fov, 179) / 2))",
+                     "dataproduct_type IN ('image', 'cube')"]
+            args = [_math.sin(d0), _math.cos(d0), r0]
+            if collections:
+                where.append(f"obs_collection IN ({', '.join('?' for _ in collections)})")
+                args += collections
+            if ident:
+                where.append('obs_publisher_did = ?')
+                args.append(ident)
+            if band:
+                where.append('(em_max IS NULL OR em_max >= ?) AND (em_min IS NULL OR em_min <= ?)')
+                args += [band[0], band[1]]
+            cursor.execute('SELECT obs_publisher_did, access_url, hdu, dataproduct_type, t_min, s_region, aiab_table '
+                           f'FROM ivoa.obscore WHERE {" AND ".join(where)} ORDER BY t_min DESC NULLS LAST LIMIT ?', args + [most * 3])
+            found = []
+            for did, url, hdu, kind, tmin, region, table in cursor.fetchall():
+                corners = footprint.corners_of(region)
+                if corners and not footprint.covers(corners, ra, dec):
+                    continue
+                found.append({'obs_publisher_did': did, 'access_url': url, 'hdu': hdu, 'dataproduct_type': kind,
+                              't_min': tmin, 'table': table})
+            out = []
+            for table in sorted({f['table'] for f in found}):
+                if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', str(table)):
+                    continue
+                cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ?", [table])
+                cols = {r[0] for r in cursor.fetchall()}
+                if not {'spectral', 'companions', 'sky_wcs'} <= cols:
+                    continue
+                mine = [f for f in found if f['table'] == table]
+                marks = ', '.join('?' for _ in mine)
+                scale = 's_pixel_scale' if 's_pixel_scale' in cols else 'NULL'
+                bunit = 'bunit' if 'bunit' in cols else 'NULL'
+                cursor.execute(f'SELECT obs_publisher_did, spectral, companions, sky_wcs, {bunit}, {scale} FROM main."{table}" '
+                               f'WHERE obs_publisher_did IN ({marks})', [f['obs_publisher_did'] for f in mine])
+                more = {r[0]: r[1:] for r in cursor.fetchall()}
+                for f in mine:
+                    m = more.get(f['obs_publisher_did'])
+                    if not m or not m[0] or not m[1] or not m[2]:
+                        continue
+                    kind = json.loads(m[0]).get('kind')
+                    if kind not in ('spectral image', 'cube'):
+                        continue
+                    f.update(spectral=m[0], companions=m[1], sky_wcs=m[2], bunit=m[3], scale=m[4])
+                    out.append(f)
+            out.sort(key=lambda f: -(f['t_min'] or 0))
+            return out[:most]
+        finally:
+            conn.close()
 
     def _datalink(self, what, query):
         """

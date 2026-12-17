@@ -136,7 +136,8 @@ def test_a_spectral_image_has_each_pixel_s_wavelength_as_astropy_has_it(tmp_path
     assert report["ok"], report
     r, = rows
     assert r["dataproduct_type"] == "image" and r["em_xel"] is None
-    assert json.loads(r["companions"]) == {"variance": 2}
+    comp = json.loads(r["companions"])
+    assert comp["variance"] == 2 and comp["layout"]["1"]["dims"] == [64, 48] and comp["layout"]["2"]["bitpix"] == -32
     rng = np.random.default_rng(5)
     x, y = rng.uniform(0, 63, 300), rng.uniform(0, 47, 300)
     wave, width = sp.at_pixels(r["spectral"], x, y)
