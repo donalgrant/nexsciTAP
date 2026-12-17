@@ -2632,7 +2632,8 @@ def upload_slot(body):
 
 
 # What the task is told in its environment.  Where its inputs are it learns from its job's manifest, not from here.
-TASK_SETTINGS = ('MODE', 'NAME', 'DESCRIPTION', 'RA', 'DEC', 'RENAME', 'ROW_GROUP', 'COLLECTION', 'CALIB_LEVEL', 'SKIP_BAD')
+TASK_SETTINGS = ('MODE', 'NAME', 'DESCRIPTION', 'RA', 'DEC', 'RENAME', 'ROW_GROUP', 'COLLECTION', 'CALIB_LEVEL', 'SKIP_BAD',
+                 'SERVICE_URL')      # (the panel's own:  a stored spectrum's address is /spectrum on the service)
 SOURCE_SETTINGS = ('MODE', 'SRC_BUCKET', 'SRC_KEY', 'SRC_PREFIX', 'SCHEMA_BUCKET', 'SCHEMA_KEY', 'MAPPING_KEY')
 
 
