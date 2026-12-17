@@ -225,6 +225,7 @@ const VIEW = {
         s.canary.history.map((c) => `<i class="${c.ok === null ? 'skip' : c.ok ? '' : 'bad'}" title="${when(c.at)}: ${c.ok === null ? 'skipped' : c.ok ? 'passed, ' + ms(c.ms) : 'failed'}"></i>`).join('') +
         `</div>${(s.canaryTables || []).filter((t) => !t.on).map((t) => `<p class="note warnText">No check on <span class="mono">${esc(t.table)}</span>:  ${esc(t.why || 'switched off')}.</p>`).join('')}<p class="note">${num(s.canary.day.runs)} runs in the last 24 hours, ${num(s.canary.day.failed)} failed${s.canary.day.skipped ? ', ' + num(s.canary.day.skipped) + ' skipped' : ''}.</p>` + canaryDetail(s.canary.last) + '</div>';
     }
+    h += reachCard(s);
     h += bannerCard(s);
     h += scheduleCard(s);
     h += '<div class="card gap"><h2>Service events</h2><table>' + s.events.map((e) => `<tr><td class="note" style="white-space:nowrap">${when(e.at)}</td><td>${esc(e.message)}</td></tr>`).join('') + '</table></div>';
@@ -662,6 +663,52 @@ function detail(e) {
   return JSON.stringify(d);
 }
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+function reachCard(s) {
+  const r = s.reach || {};
+  if (r.error) return `<div class="card gap"><h2>Who may reach the service</h2><p class="note warnText">${esc(r.error)}</p></div>`;
+  setTimeout(() => {
+    const add = $('#radd');
+    if (add) add.onclick = () => {
+      const range = $('#rrange').value.trim(), note = $('#rnote').value.trim();
+      if (!range || !note) { toast('Give the range, and what it is for.'); return; }
+      const cidr = range.includes('/') ? range : range + '/32';
+      if (!confirm(`Let ${cidr} reach the service, as Caltech's addresses do?\n\nAnyone there may then search and download without signing in, within the limits for each address.  The door has it within about a minute.\n\nFor:  ${note}`)) return;
+      act({action: 'reach', do: 'add', range, note, confirm: cidr}, () => `${cidr} let in.  The door has it within about a minute.`);
+    };
+    document.querySelectorAll('[data-rdrop]').forEach((b) => { b.onclick = () => {
+      const cidr = b.dataset.rdrop;
+      if (confirm(`Take ${cidr} away?  The door stops letting it in within about a minute.`)) act({action: 'reach', do: 'drop', range: cidr}, () => `${cidr} taken away.`);
+    }; });
+    const open = $('#ropen');
+    if (open) open.onclick = () => {
+      const hours = +$('#rhours').value, note = $('#rwhy').value.trim();
+      if (!note) { toast('Say what the opening is for.'); return; }
+      if (!confirm(`Open the service to people OUTSIDE Caltech who sign in, for ${hours >= 24 ? hours / 24 + ' day(s)' : hours + ' hour(s)'}?\n\nWithout a sign-in nobody outside gets in.  It closes by itself, and you are emailed when it opens and closes.\n\nFor:  ${note}`)) return;
+      act({action: 'reach', do: 'open', hours, note, confirm: 'open'}, () => 'Outside access is open.  The door has it within about a minute.');
+    };
+    const close = $('#rclose');
+    if (close) close.onclick = () => { if (confirm('Close outside access now?')) act({action: 'reach', do: 'close'}, () => 'Outside access closed.  The door has it within about a minute.'); };
+  });
+  const ranges = r.ranges || [], inStore = r.inStore || [];
+  const differs = ranges.map((x) => x.cidr).join(' ') !== inStore.join(' ');
+  let h = '<div class="card gap"><h2>Who may reach the service</h2>';
+  h += `<p class="note">Always, without a sign-in:  ${(r.fixed || []).map((c) => `<span class="mono">${esc(c)}</span>`).join(' and ')} (Caltech and IPAC;  the service's stack).  The control panel itself has ranges of its own.</p>`;
+  h += '<table><tr><th>Also let in</th><th>For</th><th>Added</th><th></th></tr>' +
+    (ranges.length ? ranges.map((x) => `<tr><td class="mono">${esc(x.cidr)}</td><td>${esc(x.note)}</td><td class="note">${when(x.at)}, ${esc(x.by)}</td><td><button data-rdrop="${esc(x.cidr)}">Take away</button></td></tr>`).join('')
+                   : '<tr><td colspan="4" class="note">No other range.</td></tr>') + '</table>';
+  if (differs) h += `<p class="note warnText">The door's store holds ${inStore.length ? inStore.map(esc).join(', ') : 'no range'}, which is not this list.  Adding or taking away a range writes the list again.</p>`;
+  h += `<div class="form"><input id="rrange" placeholder="128.149.0.0/16" size="18"><input id="rnote" placeholder="What it is for, e.g. JPL, for the testers there" style="flex:1;min-width:16em" maxlength="120"><button id="radd">Let it in</button></div>`;
+  h += `<p class="note">A range as wide as /${num(r.widest || 12)} at most, ${num(r.most || 20)} in all.  Everyone at such an address comes in as from Caltech:  no sign-in, the same limits for each address.  To find an organization's ranges, look up its name at ARIN (search.arin.net), or ask its network people.</p>`;
+  h += '<h3>Outside access, with a sign-in</h3>';
+  if (r.mode === 'on') h += '<p class="note">Open all the time, by the service\'s stack (<span class="mono">OutsideAccess=on</span>).</p>';
+  else if (r.mode !== 'panel') h += '<p class="note">Closed, and the panel cannot open it:  the service\'s stack has <span class="mono">OutsideAccess=off</span>.  <span class="mono">tools/stack-set.sh OutsideAccess=panel</span> lets this card open it for a time;  that alone opens nothing.</p>';
+  else if (r.open) h += `<p class="note warnText"><b>Open</b> until ${when(r.open.until)}, opened ${when(r.open.at)} by ${esc(r.open.by)}:  ${esc(r.open.note)}.  It closes by itself then.</p><div class="form"><button id="rclose">Close it now</button></div>`;
+  else h += '<p class="note">Closed.  Anyone outside Caltech is refused.</p>' +
+    '<div class="form"><select id="rhours"><option value="1">for 1 hour</option><option value="4">for 4 hours</option><option value="8">for 8 hours</option><option value="24" selected>for a day</option><option value="72">for 3 days</option><option value="168">for a week</option><option value="336">for 2 weeks</option></select>' +
+    '<input id="rwhy" placeholder="What for, e.g. the testers away from Caltech" style="flex:1;min-width:16em" maxlength="120"><button id="ropen">Open it</button></div>' +
+    '<p class="note">Opened, a person outside comes in only with an account\'s sign-in or access token;  anyone else gets the sign-in page, or 401.  There is no way here to let the whole world in without a sign-in.</p>';
+  return h + '</div>';
+}
 function bannerCard(s) {
   const b = s.banner || {}, most = Math.floor(Number(s.bannerMost)) || 300;
   setTimeout(() => {

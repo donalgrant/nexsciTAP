@@ -186,7 +186,7 @@ def test_an_address_range_is_a_real_one(stack, name):
 def test_outside_access_cannot_be_switched_on_without_its_conditions():
     text = (ROOT / 'deploy' / 'fargate' / 'stack.yaml').read_text()
     rule = text[text.index('\nRules:\n'):text.index('\nConditions:\n')]
-    assert "RuleCondition: !Equals [!Ref OutsideAccess, 'on']" in rule
+    assert "RuleCondition: !Not [!Equals [!Ref OutsideAccess, 'off']]" in rule      # 'on' and 'panel' alike
     for needed in ('OriginDomainName', 'OriginCertificateArn', 'StoreKeeper'):
         assert f"- Assert: !Not [!Equals [!Ref {needed}, '']]" in rule
 
@@ -204,11 +204,11 @@ def test_the_door_names_nobody_from_a_bad_record_and_strips_the_panels_requests(
     # The groups are worked out before the owner is named:  a record whose groups are not a list names nobody.
     assert named.index("(held.groups || []).join(',')") < named.index("request.headers['x-user'] =")
     panel = code[code.index("{ value: 'panel' }"):]
-    panel = panel[:panel.index('return event.request;')]
-    assert 'delete event.request.headers.authorization;' in panel and 'event.request.cookies = {};' in panel
+    panel = panel[:panel.index('return request;')]
+    assert 'delete h.authorization;' in panel and 'request.cookies = {};' in panel
     # CloudFront takes 10,240 bytes of function, with its settings filled in.
     body = textwrap.dedent(code.split('\n', 1)[1])
     for name, value in (('AllowedCidr1', '255.255.255.255/32'), ('AllowedCidr2', '255.255.255.255/32'), ('PanelSecretHash', 'a' * 64),
-                        ('AccountDomainName', 'aiab-account.ipac.caltech.edu'), ('OutsideAccess', 'off')):
+                        ('AccountDomainName', 'aiab-account.ipac.caltech.edu'), ('OutsideAccess', 'panel')):
         body = body.replace('${' + name + '}', value)
     assert '${' not in body and len(body.encode()) <= 10240, len(body.encode())

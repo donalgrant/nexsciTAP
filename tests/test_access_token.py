@@ -73,10 +73,11 @@ def test_the_door_names_nobody_a_client_names():
     """Its text in the template.  (Its behavior is tried in CloudFront itself.)"""
     code = _door()
     handler = code[code.index("async function handler(event)"):]
+    assert "var request = event.request, h = request.headers;" in handler
     for header in ('x-user', 'x-groups', 'x-viewer-ip'):
-        assert f"delete event.request.headers['{header}'];" in handler
+        assert f"delete h['{header}'];" in handler
     # ...before anything is let through.
-    assert handler.index("delete event.request.headers['x-user']") < handler.index("return event.request")
+    assert handler.index("delete h['x-user']") < handler.index("return request")
     known = code[code.index("async function known(request)"):code.index("async function handler(event)")]
     # The token goes no further than the door, good or not.
     assert known.index("delete request.headers.authorization;") < known.index("named(request, 't-', token)")
@@ -85,8 +86,8 @@ def test_the_door_names_nobody_a_client_names():
     looked = code[code.index("async function named(request, prefix, token)"):code.index("async function known(request)")]
     assert "held.until > Date.now() / 1000" in looked and "statusCode: 401" in known
     # Only an allowed address reaches the token check:  outside is refused as before, token or not.
-    assert handler.count("known(event.request)") == 1
-    assert handler.index("inRange(ip, allowed[i])") < handler.index("known(event.request)")
+    assert handler.count("known(request)") == 1
+    assert handler.index("inRange(ip, r)") < handler.index("if (inside)") < handler.index("known(request)")
     # Nothing CloudFormation would fill in, but the account page's own host, whose pages may send a session's request (13 December 2026).
     assert "${" not in known.replace("${AllowedCidr", "").replace("'https://${AccountDomainName}'", "")
 

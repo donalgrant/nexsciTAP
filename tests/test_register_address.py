@@ -58,15 +58,19 @@ def test_the_check_lets_a_task_in_for_data_only_and_only_lately():
     code = text[text.index("async function handler(event)"):text.index("  Distribution:")]
     task = code[code.index("if (((/^\\/data\\/"):]
     # Only a path of plain file names:  "/data/../firefly/x" starts with /data/ and is routed elsewhere.
-    gate = re.search(r"if \(\(\((/\^.*?/)\.test\(event\.request\.uri\) && event\.request\.uri\.indexOf\('\.\.'\) < 0\)", task).group(1)
+    gate = re.search(r"if \(\(\((/\^.*?/)\.test\(u\) && u\.indexOf\('\.\.'\) < 0\)", task).group(1)
     # Or an image's picture, by its one exact path;  and only fetched.
-    assert "|| event.request.uri === '/preview/image') && (event.request.method === 'GET' || event.request.method === 'HEAD')" in task
+    assert "|| u === '/preview/image')" in task and "&& (request.method === 'GET' || request.method === 'HEAD')" in task
     pattern = re.compile(gate[1:-1].replace('\\/', '/'))
     assert pattern.match('/data/hops/20261211T000000Z/sub/a+b.fits.gz')
     for bad in ('/data/%2e%2e/firefly/x', '/data/', '/data/.hidden', '/data/a b', '/datax/a', '/data/a?b', '/data/a\\b'):
         assert not pattern.match(bad), bad
-    assert "cf.kvs().get(event.viewer.ip.replace(/\\./g, '-'))" in task and "< 420" in task          # seven minutes;  the task writes every five
-    assert "value: '127.0.0.1'" in task and task.count("return event.request") == 1
-    assert code.count("cf.kvs()") == 1                        # nowhere but under the /data/ test
+    assert "await kept(event.viewer.ip.replace(/\\./g, '-'))" in task and "< 420" in task          # seven minutes;  the task writes every five
+    assert "value: '127.0.0.1'" in task and task[:task.index("var open")].count("return request") == 1
+    # The store is read for the ranges kept there (only outside the two), for a task's address (only
+    # under the /data/ test) and for an opening (only with OutsideAccess=panel):  17 December 2026.
+    assert code.count("await kept(") == 3 and "cf.kvs()" not in code
+    assert code.index("if (!inside)") < code.index("await kept('a-ranges')")
+    assert code.index("=== 'panel'") < code.index("await kept('a-open')")
     assert re.search(r"return \{ statusCode: 403", code)
     assert ra.key_of('44.1.2.3') == '44-1-2-3'

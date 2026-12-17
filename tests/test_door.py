@@ -36,7 +36,7 @@ def _store():
             '44-1-1-1': str(now)}
 
 
-def _run(outside, cases, tmp_path):
+def _run(outside, cases, tmp_path, store=None):
     text = open(STACK).read()
     code = text[text.index("      FunctionCode: !Sub |\n") + len("      FunctionCode: !Sub |\n"):text.index("  Distribution:")]
     code = (textwrap.dedent(code).replace('${AllowedCidr1}', '134.4.0.0/16').replace('${AllowedCidr2}', '131.215.0.0/16')
@@ -44,7 +44,7 @@ def _run(outside, cases, tmp_path):
     assert '${' not in code
     code = code.replace("import cf from 'cloudfront';",
                         "const STORE = %s;\nconst cf = {kvs: () => ({get: async (k) => { if (k in STORE) return STORE[k]; throw new Error('not found'); }})};"
-                        % json.dumps(_store()))
+                        % json.dumps(dict(_store(), **(store or {}))))
     events = []
     for ip, uri, headers in cases:
         events.append({'viewer': {'ip': ip}, 'request': {
@@ -52,7 +52,7 @@ def _run(outside, cases, tmp_path):
             'headers': dict({'host': {'value': 'aiab.ipac.caltech.edu'}}, **{h: {'value': v} for h, v in headers.items() if not h.startswith(('cookie:', ':'))}),
             'cookies': {h[7:]: {'value': v} for h, v in headers.items() if h.startswith('cookie:')}}})
     code += '\nconst out = [];\nfor (const e of %s) { out.push(await handler(e)); }\nconsole.log(JSON.stringify(out));\n' % json.dumps(events)
-    path = tmp_path / ('door_%s.mjs' % outside)
+    path = tmp_path / ('door_%s_%d.mjs' % (outside, len(store or {})))
     path.write_text(code)
     got = json.loads(subprocess.run(['node', str(path)], capture_output=True, text=True, check=True, timeout=30).stdout)
     said = []
@@ -171,4 +171,59 @@ def test_the_switch_is_a_stack_setting_and_off_by_default():
     text = open(STACK).read()
     i = text.index('  OutsideAccess:')
     block = text[i:text.index('\n  ', i + 20)]
-    assert "Default: 'off'" in text[i:i + 200] and "AllowedValues: ['off', 'on']" in text[i:i + 200], block
+    assert "Default: 'off'" in text[i:i + 200] and "AllowedValues: ['off', 'on', 'panel']" in text[i:i + 200], block
+
+
+# 17 December 2026:  the panel keeps more address ranges in the store, and may open the door to the
+# outside until a time it keeps there, when the stack's setting is 'panel'.
+
+def test_with_panel_and_nothing_kept_the_door_is_as_off(tmp_path):
+    assert _run('panel', CASES, tmp_path) == _run('off', CASES, tmp_path)
+
+
+def test_with_panel_and_a_time_to_come_the_door_is_as_on(tmp_path):
+    later = str(int(time.time()) + 3600)
+    assert _run('panel', CASES, tmp_path, {'a-open': later}) == _run('on', CASES, tmp_path)
+
+
+def test_with_panel_and_a_time_gone_by_or_unreadable_the_door_is_shut(tmp_path):
+    off = _run('off', CASES, tmp_path)
+    assert _run('panel', CASES, tmp_path, {'a-open': str(int(time.time()) - 5)}) == off
+    assert _run('panel', CASES, tmp_path, {'a-open': 'soon'}) == off
+
+
+def test_a_time_kept_in_the_store_means_nothing_unless_the_stack_says_panel(tmp_path):
+    later = str(int(time.time()) + 3600)
+    assert _run('off', CASES, tmp_path, {'a-open': later}) == _run('off', CASES, tmp_path)
+
+
+RANGES = [
+    ('192.0.2.77', '/TAP/sync', {}),                                         # 0 in a kept range, nobody
+    ('192.0.2.77', '/TAP/sync', {'authorization': 'Bearer ' + GOOD}),        # 1 the same, a token
+    ('192.0.2.77', '/TAP/sync', {'authorization': 'Bearer ' + OLD}),         # 2 the same, an expired token
+    ('198.51.100.9', '/TAP/sync', {}),                                       # 3 in a kept range written /33:  ignored
+    ('203.0.113.200', '/TAP/sync', {}),                                      # 4 in a kept range of one address
+    ('203.0.113.201', '/TAP/sync', {}),                                      # 5 beside it
+    ('8.8.8.8', '/firefly/', {}),                                            # 6 outside every range
+    ('192.0.2.77', '/TAP/sync', {'x-user': 'alice@example.edu'}),            # 7 a kept range, a forged name
+]
+
+
+def test_a_range_kept_in_the_store_is_let_in_as_caltech_is(tmp_path):
+    kept = {'a-ranges': '192.0.2.0/24 198.51.100.0/33 nonsense 203.0.113.200/32'}
+    said = _run('off', RANGES, tmp_path, kept)
+    assert said[0] == ('in', None, None, '192.0.2.77')
+    assert said[1] == ('in', 'alice@example.edu', 'hops_team', '192.0.2.77')
+    assert said[2][0] == 401
+    assert said[3] == (403, None)                     # "/33" would have been read as "/1"
+    assert said[4] == ('in', None, None, '203.0.113.200') and said[5] == (403, None)
+    assert said[6] == (403, None)
+    assert said[7] == ('in', None, None, '192.0.2.77')
+    # With none kept, the same addresses are outside.
+    assert all(s == (403, None) for s in _run('off', RANGES, tmp_path)[:6] if s[0] != 'in')
+    assert _run('off', RANGES, tmp_path)[0] == (403, None)
+
+
+def test_spectra_outside_need_a_sign_in(tmp_path):
+    said = _run('on', [('8.8.8.8', '/spectrum', {}), ('8.8.8.8', '/spectrum/', {})], tmp_path)
+    assert said == [(401, None), (401, None)]            # a script is challenged, not sent to the account page

@@ -531,10 +531,15 @@ def view_status(params):
     except Exception as e:
         print(f'banner: {e!r}')
         notice = {'error': str(e)[:200]}
+    try:
+        reach = view_reach()
+    except Exception as e:
+        print(f'reach: {e!r}')
+        reach = {'error': str(e)[:200]}
 
     return {
         'state': state, 'desired': desired, 'running': running, 'pending': svc.get('pendingCount', 0),
-        'banner': notice, 'bannerMost': BANNER_MOST,
+        'banner': notice, 'bannerMost': BANNER_MOST, 'reach': reach,
         'taskCap': TASK_CAP, 'serviceUrl': SERVICE_URL, 'paused': paused,
         'schedule': load_state('schedule', dict(DEFAULT_SCHEDULE)), 'scheduleNow': scheduled_state(),
         'canaryTables': [{'table': k, **v} for k, v in sorted(load_state('canary_tables', {}).items())],
@@ -1563,6 +1568,203 @@ def set_banner(body, who):
     return {'banner': doc if want['message'] else None, 'paused': paused}
 
 
+# ---- who may reach the service (17 December 2026) ---------------------------
+#
+# Two things the door (AccessFunction in deploy/fargate/stack.yaml) reads from its store, beside the
+# tokens and the tasks' addresses, so that they change in a minute with no stack update:
+#   "a-ranges":  address ranges let in as Caltech's two are, separated by spaces;
+#   "a-open":    the time (seconds since 1970) until which a person outside every range may come in
+#                with a sign-in, read only when the service's stack has OutsideAccess=panel.
+# The store holds what the door needs and nothing else;  what each range is for, and who set what,
+# is kept here (state "reach") and in the Record.  The door reads the time itself, so an opening
+# ends on time even if this timer does not run;  the timer takes the key away after, and says so.
+
+RANGES_KEY = 'a-ranges'
+OPEN_KEY = 'a-open'
+RANGES_MOST = 20                # each is about 18 bytes, and the store keeps 1 KB under a key
+RANGE_WIDEST = 12               # a /12 is a million addresses;  JPL's two are /16
+OPEN_MOST_HOURS = 14 * 24
+NOTE_MOST = 120
+
+
+def _reach_range(text):
+    """A range the door can let in, as '128.149.0.0/16';  Refused if it is not one."""
+    import ipaddress
+    t = str(text or '').strip()
+    try:
+        net = ipaddress.ip_network(t if '/' in t else t + '/32', strict=False)
+    except ValueError:
+        raise Refused('A range is written like 128.149.0.0/16, or one address alone.')
+    if net.version != 4:
+        raise Refused('Only IPv4:  the service takes requests over IPv4 alone.')
+    if net.prefixlen < RANGE_WIDEST:
+        raise Refused(f'A range may be no wider than /{RANGE_WIDEST} (about a million addresses).  '
+                      'To let anyone in with a sign-in, open outside access for a time instead.')
+    if not net.is_global:
+        raise Refused(f'{net} is private or reserved:  no request reaches CloudFront from it.')
+    return str(net)
+
+
+def _what_for(text):
+    t = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not t:
+        raise Refused('Say what it is for (who it lets in, or why), for the Record and for whoever looks next.')
+    if len(t) > NOTE_MOST or re.search(r'[\x00-\x1f<>]', t):
+        raise Refused(f'What it is for:  plain text, at most {NOTE_MOST} characters.')
+    return t
+
+
+def _reach_kept():
+    """What the door's store holds of these two keys now:  {key: value}."""
+    out, more = {}, {}
+    while True:
+        page = _kvs().list_keys(KvsARN=TOKEN_STORE, **more)
+        for item in page.get('Items', []):
+            if item['Key'] in (RANGES_KEY, OPEN_KEY):
+                out[item['Key']] = item['Value']
+        if not page.get('NextToken'):
+            return out
+        more = {'NextToken': page['NextToken']}
+
+
+def _reach_fixed():
+    params = stack_parameters()
+    return [c for c in (params.get('AllowedCidr1'), params.get('AllowedCidr2')) if c], params.get('OutsideAccess', 'off')
+
+
+def view_reach():
+    if not TOKEN_STORE:
+        return {'error': "The panel has no door's store to keep ranges in (its stack's TokenStore is empty)."}
+    fixed, mode = _reach_fixed()
+    held = load_state('reach', {})
+    kept = _reach_kept()
+    in_store = [r for r in kept.get(RANGES_KEY, '').split(' ') if r]
+    opened = held.get('open')
+    until = None
+    try:
+        until = int(kept.get(OPEN_KEY, '')) or None
+    except ValueError:
+        pass
+    return {'fixed': fixed, 'mode': mode, 'ranges': held.get('ranges', []), 'inStore': in_store,
+            'open': opened if until and until > time.time() else None, 'openInStore': until,
+            'most': RANGES_MOST, 'widest': RANGE_WIDEST, 'openMostHours': OPEN_MOST_HOURS,
+            'last': (held.get('history') or [])[-8:]}
+
+
+def _tell(subject, text):
+    """An email to the administrator;  a change already made is not undone because the email could not go."""
+    try:
+        announce(subject, text)
+    except Exception as e:
+        print(f'reach: not told:  {e!r}')
+
+
+def _write_ranges(ranges):
+    cidrs = ' '.join(r['cidr'] for r in ranges)
+    if cidrs:
+        tokens_change(puts=[(RANGES_KEY, cidrs)])
+    else:
+        tokens_change(deletes=[RANGES_KEY])
+
+
+def _reach_history(d, what):
+    return (d.get('history', []) + [dict(what, at=time.time())])[-50:]
+
+
+def reach_control(body, who):
+    """Add or take away a range;  open outside access for a time, or close it."""
+    if not TOKEN_STORE:
+        raise Refused("The panel has no door's store to keep these in.")
+    do = body.get('do')
+    fixed, mode = _reach_fixed()
+    if do == 'add':
+        cidr, note = _reach_range(body.get('range')), _what_for(body.get('note'))
+        if body.get('confirm') != cidr:
+            raise Refused(f'Confirm by sending the range as written:  {cidr}.')
+        import ipaddress
+        net = ipaddress.ip_network(cidr)
+        for f in fixed:
+            if net.subnet_of(ipaddress.ip_network(f, strict=False)):
+                raise Refused(f'{cidr} is let in already, as part of {f}.')
+        had = load_state('reach', {}).get('ranges', [])
+        if any(r['cidr'] == cidr for r in had):
+            raise Refused(f'{cidr} is let in already.')
+        if len(had) >= RANGES_MOST:
+            raise Refused(f'At most {RANGES_MOST} ranges.  Take one away first.')
+        entry = {'cidr': cidr, 'note': note, 'by': who, 'at': time.time()}
+        state = change_state('reach', lambda d: dict(d, ranges=d.get('ranges', []) + [entry],
+                                                     history=_reach_history(d, {'did': 'added', 'range': cidr, 'by': who})), {})
+        _write_ranges(state['ranges'])
+        record(who, 'reach', {'added': cidr, 'for': note})
+        _tell(f'{cidr} may now reach the service',
+                 f'{who} let {cidr} in, as Caltech\'s ranges are:  "{note}".  The door has it within about a minute.')
+        return {'ranges': state['ranges']}
+    if do == 'drop':
+        cidr = _reach_range(body.get('range'))
+        if not any(r['cidr'] == cidr for r in load_state('reach', {}).get('ranges', [])):
+            raise Refused(f'{cidr} is not among the ranges kept here.')
+        state = change_state('reach', lambda d: dict(d, ranges=[r for r in d.get('ranges', []) if r['cidr'] != cidr],
+                                                     history=_reach_history(d, {'did': 'took away', 'range': cidr, 'by': who})), {})
+        _write_ranges(state['ranges'])
+        record(who, 'reach', {'removed': cidr})
+        _tell(f'{cidr} may no longer reach the service', f'{who} took {cidr} away.  The door stops letting it in within about a minute.')
+        return {'ranges': state['ranges']}
+    if do == 'open':
+        if mode != 'panel':
+            raise Refused(f"The service's stack has OutsideAccess={mode}, so the panel cannot open it.  "
+                          + ('It is open all the time already.' if mode == 'on'
+                             else 'tools/stack-set.sh OutsideAccess=panel lets the panel open it for a time;  that alone opens nothing.'))
+        if body.get('confirm') != 'open':
+            raise Refused('Confirm by sending "open".')
+        try:
+            hours = float(body.get('hours'))
+        except (TypeError, ValueError):
+            hours = 0
+        if not 0.25 <= hours <= OPEN_MOST_HOURS:
+            raise Refused(f'Open it for a quarter of an hour to {OPEN_MOST_HOURS} hours (14 days).')
+        note = _what_for(body.get('note'))
+        until = int(time.time() + hours * 3600)
+        tokens_change(puts=[(OPEN_KEY, str(until))])
+        opened = {'until': until, 'by': who, 'at': time.time(), 'note': note}
+        change_state('reach', lambda d: dict(d, open=opened, history=_reach_history(d, {'did': 'opened', 'until': until, 'by': who})), {})
+        record(who, 'reach', {'opened until': until, 'for': note})
+        _tell('Outside access is open',
+                 f'{who} opened the service to people outside Caltech who sign in, until '
+                 f'{datetime.fromtimestamp(until, timezone.utc):%Y-%m-%d %H:%M} UTC:  "{note}".  '
+                 'It closes by itself then.  Without a sign-in nobody outside gets in.')
+        return {'open': opened}
+    if do == 'close':
+        kept = _reach_kept()
+        if OPEN_KEY not in kept:
+            raise Refused('Outside access is not open.')
+        tokens_change(deletes=[OPEN_KEY])
+        change_state('reach', lambda d: dict(d, open=None, history=_reach_history(d, {'did': 'closed', 'by': who})), {})
+        record(who, 'reach', {'closed': True})
+        _tell('Outside access is closed', f'{who} closed outside access.  The door refuses everyone outside within about a minute.')
+        return {'open': None}
+    raise Refused('Say what to do:  add, drop, open or close.')
+
+
+def keep_reach():
+    """Called by the timer:  take away an opening whose time has passed (the door already ignores it), and say so."""
+    if not TOKEN_STORE:
+        return None
+    kept = _reach_kept()
+    if OPEN_KEY not in kept:
+        return 'shut'
+    try:
+        until = int(kept[OPEN_KEY])
+    except ValueError:
+        until = 0
+    if until > time.time():
+        return f'open until {until}'
+    tokens_change(deletes=[OPEN_KEY])
+    change_state('reach', lambda d: dict(d, open=None, history=_reach_history(d, {'did': 'closed by itself', 'by': 'timer'})), {})
+    record("the panel's timer", 'reach', {'closed': True, 'why': 'its time had come'})
+    _tell('Outside access closed by itself', 'The time it was opened for has passed.  The door refuses everyone outside.')
+    return 'closed'
+
+
 DEFAULT_SCHEDULE = {'enabled': False, 'days': [0, 1, 2, 3, 4], 'start': '07:00', 'end': '19:00',
                     'tz': 'America/Los_Angeles', 'count': 1}
 
@@ -2062,6 +2264,8 @@ def control(body, who):
         return block_address(body, who)
     if action == 'banner':
         return set_banner(body, who)
+    if action == 'reach':
+        return reach_control(body, who)
     if action == 'upload':
         return upload_slot(body)
     if action == 'ingest':
@@ -5265,7 +5469,7 @@ def tick():
     out = {}
     # (ingests:  a conversion that ended with nobody looking at the Datasets tab has its result collected all the same.)
     for name, step in (('schedule', keep_schedule), ('settled', settle), ('verify', verify_published), ('watch', keep_watch),
-                       ('sessions', sweep_sessions), ('accounts', expire_accounts), ('backup', backup_store), ('ingests', lambda: len(ingests()))):
+                       ('sessions', sweep_sessions), ('accounts', expire_accounts), ('reach', keep_reach), ('backup', backup_store), ('ingests', lambda: len(ingests()))):
         try:
             out[name] = step()
         except Exception as e:

@@ -27,13 +27,15 @@ Parameters:
   OutsideAccess:
     Type: String
     Default: 'off'
-    AllowedValues: ['off', 'on']
+    AllowedValues: ['off', 'on', 'panel']
     Description: >
-      Whether a person outside the two ranges may come in with a sign-in
+      Whether a person outside the allowed ranges may come in with a sign-in
       (AUTH-DESIGN.md, phase 4):  'on' admits a good access token or browser
       session from any address, and asks anyone else outside to sign in.
-      'off' refuses everything outside, as before.  Switching it on changes who
-      can reach the service, and waits on the conditions in AUTH-DESIGN.md.
+      'panel' does the same only while the control panel has it open, until
+      a time the panel keeps in the door's store (17 December 2026).  'off'
+      refuses everything outside, as before.  Either of the first two changes
+      who can reach the service, and waits on the conditions in AUTH-DESIGN.md.
   CloudFrontPrefixListId:
     Type: String
     Description: >
@@ -421,18 +423,18 @@ Rules:
   # which carries who a request is for;  and the store keeper, without which the
   # task itself may write the store the door believes.
   OutsideAccessHasItsConditions:
-    RuleCondition: !Equals [!Ref OutsideAccess, 'on']
+    RuleCondition: !Not [!Equals [!Ref OutsideAccess, 'off']]
     Assertions:
       - Assert: !Not [!Equals [!Ref OriginDomainName, '']]
-        AssertDescription: OutsideAccess=on needs OriginDomainName (HTTPS between CloudFront and the load balancer).
+        AssertDescription: OutsideAccess=on or panel needs OriginDomainName (HTTPS between CloudFront and the load balancer).
       - Assert: !Not [!Equals [!Ref OriginCertificateArn, '']]
-        AssertDescription: OutsideAccess=on needs OriginCertificateArn (HTTPS between CloudFront and the load balancer).
+        AssertDescription: OutsideAccess=on or panel needs OriginCertificateArn (HTTPS between CloudFront and the load balancer).
       - Assert: !Not [!Equals [!Ref StoreKeeper, '']]
-        AssertDescription: OutsideAccess=on needs StoreKeeper, so that the task cannot write the door's store.
+        AssertDescription: OutsideAccess=on or panel needs StoreKeeper, so that the task cannot write the door's store.
       - Assert: !Not [!Equals [!Ref KeeperUrl, '']]
-        AssertDescription: OutsideAccess=on needs KeeperUrl, so that a person's sign-in goes to the keeper and never through the task.
+        AssertDescription: OutsideAccess=on or panel needs KeeperUrl, so that a person's sign-in goes to the keeper and never through the task.
       - Assert: !Equals [!Ref TaskRoleReads, 'no']
-        AssertDescription: OutsideAccess=on needs TaskRoleReads=no, so that Firefly cannot read the catalogs in the bucket itself.
+        AssertDescription: OutsideAccess=on or panel needs TaskRoleReads=no, so that Firefly cannot read the catalogs in the bucket itself.
 
 Conditions:
   HavePreviousSecret: !Not [!Equals [!Ref OriginSecretPrevious, '']]
@@ -894,6 +896,59 @@ Resources:
       Name: !Sub ${AWS::StackName}-task-addresses
       Comment: Public addresses of the service's tasks, for the portal's fetches of image files
 
+  # The door:  who may come in, and as whom.  CloudFront takes 10,240 bytes of function with its
+  # settings filled in (tests/test_review_20261214.py holds it), so what the code does is said
+  # here, outside it, and the code carries no comments.  On 17 December 2026 its comments were
+  # moved here to make room for the address ranges and the opening kept in the store.
+  #
+  # tokenOf:  the credential a request carries:  null for none, '' for one that cannot be read.
+  #   A personal access token as a bearer, or as the password of HTTP Basic with any user name
+  #   (which is what TOPCAT can send).
+  # named:  who holds this token, by its SHA-256 under the given prefix of the store ("t-" for a
+  #   token, "s-" for a browser's session;  tools/access_token.py, TAP/account.py), never the token
+  #   itself:  true, and the request's owner and groups named, if it is good.  The groups are worked
+  #   out before the owner is named, so a record whose groups are not a list names nobody (review
+  #   of 14 December 2026).  CloudFront allows no await inside a call's arguments.
+  # known:  a request from an allowed address:  as it is if it carries no credential;  with the
+  #   owner and groups named, and the token taken off, if its token is good;  refused (401) if it is
+  #   not, since a token that is not good is not "no token".  The documents a client reads before it
+  #   knows anything (OPEN) are answered regardless.  A browser signed in on the account page
+  #   carries its session in the cookie "__Host-aiab_session", which never goes past here;  one
+  #   that is not good leaves the request anonymous, so a stale cookie never stops anyone browsing.
+  #   "__Host-" means a browser takes it only from this host, so no other host under caltech.edu can
+  #   plant a session (review of 12 December 2026);  the old name is taken off and not read.  A
+  #   request that changes something (not GET or HEAD), sent by a page of another origin, is
+  #   nobody's:  any page under caltech.edu could have a person's browser send one (13 December 2026).
+  # PROTOCOL, OPEN, outside:  a person outside the ranges (OutsideAccess):  in with a good token or
+  #   session, as a person inside is;  without one, only to what a client reads first (capabilities
+  #   and availability, at exactly those paths:  "/TAP/sync/capabilities" is a query), the account
+  #   page where one signs in, its style, and the notice (/workspace/banner.json, which the sign-in
+  #   page fetches;  a 401 there made a browser open a password box of its own, 16 December 2026).
+  #   A script is challenged (401), so TOPCAT asks for the token;  a browser is sent to sign in and
+  #   back.  A path with dot segments, encoded separators or parameters is never let in on that list:
+  #   "/account/../firefly/" would reach Firefly (review of 12 December 2026).
+  # inRange:  the prefix is held to 32 by the templates' patterns and by the check of a range from
+  #   the store:  the arithmetic reads "/33" as "/1", half of all addresses (review, 14 December 2026).
+  # handler, in order:
+  #   1. Who a request is for is said here and nowhere else:  X-User, X-Groups and X-Viewer-IP are
+  #      taken off whatever the client sent.
+  #   2. The control panel's functions, from AWS's own addresses, by the secret whose SHA-256 is
+  #      PanelSecretHash (review of 12 December 2026:  the secret itself is not in the code).
+  #   3. The two ranges of the stack (AllowedCidr1, AllowedCidr2), and then the ranges the panel keeps
+  #      in the store under "a-ranges" (17 December 2026), separated by spaces:  each such request is
+  #      named by its address, for the per-client limits, and goes on as from Caltech.  A range that
+  #      is not written as one is ignored.  The store is read only for an address outside the two.
+  #   4. The service's own tasks, fetching a file of an image collection, or an image's picture, for
+  #      the portal beside them (Firefly's "Prepare Download", 13 December 2026).  A task writes its
+  #      address to the store when it starts and every few minutes after;  an address not written in
+  #      the last 420 s is nobody's.  Only GET or HEAD, only /preview/image or a /data/ path of plain
+  #      file names ("/data/../firefly/..." starts with /data/ too, and the proxy routes by where it
+  #      ends up), and as the portal with nobody named, whatever the sender says about whom it asks
+  #      for (review of 12 December 2026).
+  #   5. Outside the ranges, with a sign-in (AUTH-DESIGN.md, phase 4):  with OutsideAccess "on";  or
+  #      with "panel", until the time (seconds since 1970) the panel keeps in the store under "a-open"
+  #      (17 December 2026).  The door reads the time itself, so the opening ends on time whether or
+  #      not the panel's timer runs.  With "off", everything outside is refused, as it always was.
   AccessFunction:
     Type: AWS::CloudFront::Function
     Properties:
@@ -907,9 +962,6 @@ Resources:
       FunctionCode: !Sub |
         import cf from 'cloudfront';
         import crypto from 'crypto';
-        // The credential a request carries:  null for none, '' for one that cannot be read.
-        // A personal access token as a bearer, or as the password of HTTP Basic with any
-        // user name (which is what TOPCAT can send).
         function tokenOf(request) {
             var a = request.headers.authorization ? request.headers.authorization.value : null;
             if (a === null) { return null; }
@@ -923,18 +975,10 @@ Resources:
             }
             return '';
         }
-        // A request from an allowed address:  as it is if it carries no credential;
-        // with the token's owner and groups named, and the token taken off, if its
-        // token is good;  refused if it is not, since a token that is not good is
-        // not "no token".  The store holds a token's SHA-256 under "t-", never the
-        // token (tools/access_token.py).  The two documents a client reads before
-        // it knows anything are answered regardless.
-        // Who holds this token, by its SHA-256 under the given key prefix:  true and the
-        // request's owner and groups named if it is good, false if not.
         async function named(request, prefix, token) {
             try {
                 var hash = crypto.createHash('sha256').update(token).digest('hex');
-                var text = await cf.kvs().get(prefix + hash);     // (CloudFront allows no await inside a call's arguments)
+                var text = await cf.kvs().get(prefix + hash);
                 var held = JSON.parse(text);
                 if (held.until > Date.now() / 1000 && /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$/.test(held.user)) {
                     var g = (held.groups || []).join(',').replace(/[^A-Za-z0-9_,-]/g, '');
@@ -946,17 +990,8 @@ Resources:
             return false;
         }
         async function known(request) {
-            // A browser signed in on the account page carries its session in a cookie
-            // (TAP/account.py;  "s-" in the store).  It never goes past here, whatever it
-            // holds;  one that is not good leaves the request anonymous, so a stale cookie
-            // never stops anyone from browsing.  A token in a header comes first.
-            // Its name begins "__Host-", which a browser takes only from this host itself, so
-            // no other host under caltech.edu can plant its own session in a person's browser
-            // (security review of 12 December 2026).  The old name is taken off and not read.
             var c = request.cookies ? request.cookies['__Host-aiab_session'] : null;
             if (request.cookies) { delete request.cookies['__Host-aiab_session']; delete request.cookies.aiab_session; }
-            // A request that changes something, sent by a page of another origin, is nobody's:
-            // any page under caltech.edu could have a person's browser send one (13 Dec 2026).
             var o = request.headers.origin, m = request.method;
             if (c && o && m !== 'GET' && m !== 'HEAD' && o.value !== 'https://' + request.headers.host.value
                 && o.value !== 'https://${AccountDomainName}') { c = null; }
@@ -978,20 +1013,12 @@ Resources:
                                 'content-type': { value: 'text/plain' } },
                      body: 'That access token is not known to this service, or has expired or been revoked.\n' };
         }
-        // A person outside the two ranges:  in with a good token or session, as a person
-        // inside is;  without one, only to what a client reads before it knows to sign in
-        // (capabilities, availability) and to the account page, where one signs in.  A
-        // script is challenged, so TOPCAT asks for the token;  a browser is sent to sign in.
-        var PROTOCOL = /^\/(TAP|sia|soda|datalink|preview|data|workspace)(\/|$)/;
-        // What a client reads first, at exactly these paths:  "/TAP/sync/capabilities" is a query.
-        // And the notice, for the sign-in page:  a 401 makes a browser ask for a password.
+        var PROTOCOL = /^\/(TAP|sia|soda|datalink|spectrum|preview|data|workspace)(\/|$)/;
         var OPEN = /^\/(TAP|sia|soda|datalink)\/(capabilities|availability)$/;
         async function outside(request) {
             var r = await known(request);
             if (r !== request || request.headers['x-user']) { return r; }
             var u = request.uri;
-            // A path with dot segments, encoded separators or parameters is never let in on the
-            // list below:  "/account/../firefly/" would reach Firefly (security review of 12 December 2026).
             if (/\.\.|%2e|%2f|%5c|\\|;|\/\//i.test(u)) {
                 return { statusCode: 400, statusDescription: 'Bad Request' };
             }
@@ -1015,70 +1042,61 @@ Resources:
             return ((+p[0] << 24) | (+p[1] << 16) | (+p[2] << 8) | +p[3]) >>> 0;
         }
         function inRange(ip, cidr) {
+            if (!/^(\d{1,3}\.){3}\d{1,3}\/([12]?\d|3[0-2])$/.test(cidr)) { return false; }
             var parts = cidr.split('/');
             var bits = +parts[1];
             var mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
             return ((ip & mask) >>> 0) === ((toInt(parts[0]) & mask) >>> 0);
         }
+        async function kept(key) {
+            try { return await cf.kvs().get(key); } catch (e) { return ''; }
+        }
         async function handler(event) {
             var allowed = ['${AllowedCidr1}', '${AllowedCidr2}'];
-            // The control panel's test queries come from AWS's own addresses.
             var panel = '${PanelSecretHash}';
-            var sent = event.request.headers['x-panel-secret'];
-            delete event.request.headers['x-panel-secret'];
-            // Who a request is for is said here and nowhere else.
-            delete event.request.headers['x-user'];
-            delete event.request.headers['x-groups'];
-            delete event.request.headers['x-viewer-ip'];
+            var request = event.request, h = request.headers;
+            var sent = h['x-panel-secret'];
+            delete h['x-panel-secret'];
+            delete h['x-user'];
+            delete h['x-groups'];
+            delete h['x-viewer-ip'];
             if (panel !== '' && sent && crypto.createHash('sha256').update(sent.value).digest('hex') === panel) {
-                event.request.headers['x-viewer-ip'] = { value: 'panel' };
-                delete event.request.headers.authorization;
-                event.request.cookies = {};
-                return event.request;
+                h['x-viewer-ip'] = { value: 'panel' };
+                delete h.authorization;
+                request.cookies = {};
+                return request;
             }
             var ip = toInt(event.viewer.ip);
-            if (ip !== null) {
-                for (var i = 0; i < allowed.length; i++) {
-                    if (inRange(ip, allowed[i])) {
-                        // Tell the service who is asking, for its per-client
-                        // limits.  Set here, so a client cannot choose it.
-                        event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
-                        return await known(event.request);
-                    }
+            if (ip === null) { return { statusCode: 403, statusDescription: 'Forbidden' }; }
+            var inside = allowed.some(function (r) { return inRange(ip, r); });
+            if (!inside) {
+                var more = await kept('a-ranges');
+                inside = more.split(' ').some(function (r) { return inRange(ip, r); });
+            }
+            if (inside) {
+                h['x-viewer-ip'] = { value: event.viewer.ip };
+                return await known(request);
+            }
+            var u = request.uri;
+            if (((/^\/data\/[A-Za-z0-9_][A-Za-z0-9_.+\-\/]*$/.test(u) && u.indexOf('..') < 0) || u === '/preview/image')
+                && (request.method === 'GET' || request.method === 'HEAD')) {
+                var seen = await kept(event.viewer.ip.replace(/\./g, '-'));
+                if (seen !== '' && Date.now() / 1000 - (+seen) < 420) {
+                    h['x-viewer-ip'] = { value: '127.0.0.1' };
+                    delete h.authorization;
+                    delete h['x-portal-groups'];
+                    if (request.cookies) { delete request.cookies['__Host-aiab_session']; delete request.cookies.aiab_session; }
+                    return request;
                 }
-                // The service's own tasks, fetching a file of an image collection for
-                // the portal beside them.  A task writes its address to the store when
-                // it starts and every few minutes after;  an address not written lately
-                // is nobody's.  For /data/ and an image's picture only, and counted as the
-                // portal's.  Only for a path of plain file names:  "/data/../firefly/..."
-                // starts with /data/ too, and the proxy would route it by where it ends up.
-                // The picture:  Firefly's "Prepare Download" fetches it from inside the task
-                // by the address the links give, which a browser must also load (13 December
-                // 2026);  of a private image only with the signature those links carry.
-                if (((/^\/data\/[A-Za-z0-9_][A-Za-z0-9_.+\-\/]*$/.test(event.request.uri) && event.request.uri.indexOf('..') < 0)
-                     || event.request.uri === '/preview/image') && (event.request.method === 'GET' || event.request.method === 'HEAD')) {
-                    try {
-                        var seen = await cf.kvs().get(event.viewer.ip.replace(/\./g, '-'));
-                        if (Date.now() / 1000 - (+seen) < 420) {
-                            // As the portal with nobody named:  whoever sends from this address is
-                            // not believed about whom it asks for (security review of 12 December
-                            // 2026).  The portal fetches its people's files inside the task
-                            // (TAP/datalink.py, own_way), so this is only for a file whose public
-                            // address it was handed some other way, and only a public one.
-                            event.request.headers['x-viewer-ip'] = { value: '127.0.0.1' };
-                            delete event.request.headers.authorization;
-                            delete event.request.headers['x-portal-groups'];
-                            if (event.request.cookies) { delete event.request.cookies['__Host-aiab_session']; delete event.request.cookies.aiab_session; }
-                            return event.request;
-                        }
-                    } catch (e) { }
-                }
-                // Outside the ranges, with a sign-in (AUTH-DESIGN.md, phase 4;  stack setting
-                // OutsideAccess).  Off, everything outside is refused, as it always was.
-                if ('${OutsideAccess}' === 'on') {
-                    event.request.headers['x-viewer-ip'] = { value: event.viewer.ip };
-                    return await outside(event.request);
-                }
+            }
+            var open = '${OutsideAccess}' === 'on';
+            if ('${OutsideAccess}' === 'panel') {
+                var until = await kept('a-open');
+                open = until !== '' && +until > Date.now() / 1000;
+            }
+            if (open) {
+                h['x-viewer-ip'] = { value: event.viewer.ip };
+                return await outside(request);
             }
             return { statusCode: 403, statusDescription: 'Forbidden' };
         }
