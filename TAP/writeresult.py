@@ -1085,6 +1085,7 @@ class writeResult:
         ibatch = 0
 
         self.overflow = 0
+        limited = False
         irow = 0
         self.ntot = 0
 
@@ -1128,7 +1129,7 @@ class writeResult:
                         logging.debug('')
 
                     self.ishdr = 1
-                    self.overflow = 1
+                    self.overflow = 0           # nothing was left out:  there is nothing
                     self.istail = 1
 
                     self.status = ''
@@ -1380,7 +1381,10 @@ class writeResult:
                         f'irow = {irow:d} self.maxrec= {self.maxrec:d}')
 
                 if((self.maxrec > 0) and (irow >= self.maxrec)):
-                    self.overflow = 1
+                    # The limit is reached;  rows are left out only if there is another.
+                    limited = True
+                    if(ll + 1 < nrec or (nrec >= self.cursor.arraysize and cursor.fetchone() is not None)):
+                        self.overflow = 1
                     break
             #
             # } end of ll loop
@@ -1444,9 +1448,9 @@ class writeResult:
             else:
                 self.ishdr = 0
 
-            self.ntot = self.ntot + nrec
+            self.ntot = irow                    # rows written, not rows fetched
 
-            if((self.overflow == 1) and (irow >= self.maxrec)):
+            if limited:
                 self.istail = 1
 
             if(len(rows) < self.cursor.arraysize):
@@ -1503,7 +1507,7 @@ class writeResult:
 
                 raise Exception(str(e))
 
-            if((self.overflow == 1) and (irow >= self.maxrec)):
+            if limited:
                 break
 
             if self.debug:

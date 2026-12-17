@@ -413,3 +413,28 @@ def test_the_front_page_searches_every_catalog_at_once():
     form = page[page.index('id="find"'):page.index('id="found"')]
     for value in re.findall(r'<option value="([^"]+)"', form):
         everywhere.radius_of(value)
+
+
+def test_the_filter_for_fireflys_replies_is_built_in_and_named():
+    """Firefly gives a reply's length in characters and sends bytes:  "Bad string" for any "µ" (16 December 2026)."""
+    import xml.etree.ElementTree as ET
+    docker = read(FARGATE, 'Dockerfile.firefly')
+    assert 'src/aiab/*.java' in docker and '-C src META-INF/web-fragment.xml' in docker and 'lib/servlet-api.jar' in docker
+    ns = {'j': 'https://jakarta.ee/xml/ns/jakartaee'}
+    tree = ET.fromstring(read(FARGATE, 'firefly-adapter', 'META-INF', 'web-fragment.xml'))
+    assert tree.find('j:filter/j:filter-class', ns).text == 'aiab.ReplyLengthFilter'
+    assert tree.find('j:filter/j:async-supported', ns).text == 'true'
+    # Only the replies to the page:  a file it downloads keeps its length.
+    assert [e.text for e in tree.findall('j:filter-mapping/j:url-pattern', ns)] == ['/CmdSrv/*', '/sticky/CmdSrv']
+    code = read(FARGATE, 'firefly-adapter', 'aiab', 'ReplyLengthFilter.java')
+    assert 'public void setContentLength(int length) { }' in code and 'public void setContentLengthLong(long length) { }' in code
+
+
+def test_fireflys_options_are_json_and_say_what_they_should():
+    import json
+    stack = read(FARGATE, 'stack.yaml')
+    said = json.loads(re.search(r"PROPS_FIREFLY_OPTIONS\n\s+Value: '(.*)'", stack).group(1))
+    assert said['tap']['additional']['services'][0]['value'] == 'http://localhost/TAP' and said['tap']['defaultMaxrec'] == 500000
+    assert said['SIAv2']['additional']['services'][0]['value'] == 'http://localhost/sia'
+    mocs = said['hips']['adhocMocSource']['sources']
+    assert mocs[0] == 'ivo://CDS/P/allWISE/color' and len(mocs) == len(set(mocs)) == 34 and all(re.fullmatch(r'ivo://[^,\s]+', m) for m in mocs)

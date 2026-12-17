@@ -1369,8 +1369,11 @@ Resources:
             # not found, Firefly logs that, and nothing is passed on.
             - {Name: PROPS_sso__framework__adapter, Value: aiab.PortalUserAdapter}
             - {Name: PROPS_sso__req__auth__hosts, Value: localhost}
+            # Besides the services it lists first:  the rows a search asks for unless told otherwise
+            # (50,000 in Firefly, which cut testers' searches short;  ours are capped at MaxRecLimit),
+            # and the sky-coverage maps it offers first:  its own list, with AllWISE and 2MASS before it.
             - Name: PROPS_FIREFLY_OPTIONS
-              Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]}},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}}}'
+              Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]},"defaultMaxrec":500000},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}},"hips":{"adhocMocSource":{"label":"Featured MOC","sources":["ivo://CDS/P/allWISE/color","ivo://CDS/P/2MASS/color","ivo://CDS/P/GALEXGR6/AIS/color","ivo://CDS/P/GALEXGR6/AIS/FUV","ivo://CDS/P/GALEXGR6/AIS/NUV","ivo://CDS/P/ROSATWFC/color","ivo://cxc.harvard.edu/P/cda/hips/allsky/rgb","ivo://CDS/P/PanSTARRS/DR1/color-z-zg-g","ivo://CDS/P/SDSS9/color","ivo://CDS/P/ZTF/DR7/color","ivo://CDS/P/ZTF/DR7/g","ivo://CDS/P/ZTF/DR7/i","ivo://CDS/P/ZTF/DR7/r","ivo://CDS/P/DES-DR1/Y","ivo://CDS/P/DES-DR1/g","ivo://CDS/P/DES-DR1/i","ivo://CDS/P/DES-DR1/r","ivo://CDS/P/DES-DR1/z","ivo://CDS/P/VISTA/VVV/DR4/J","ivo://CDS/P/VISTA/VVV/DR4/Y","ivo://CDS/P/VISTA/VVV/DR4/Z","ivo://CDS/C/HIPASS","ivo://CDS/P/NVSS","ivo://CDS/P/SUMSS","ivo://ov-gso/P/SUMSS","ivo://ESAVO/P/HERSCHEL/PACS-color","ivo://CDS/P/SPITZER/IRAC1","ivo://CDS/P/SPITZER/IRAC2","ivo://CDS/P/SPITZER/IRAC3","ivo://CDS/P/SPITZER/IRAC4","ivo://xcatdb/P/XMM/PN/eb4","ivo://ESAVO/P/EXOSAT/all","ivo://CDS/P/HST/PHAT/F275W","ivo://CDS/P/HLA/SDSSg"]}}}'
           LogConfiguration:
             LogDriver: awslogs
             Options:

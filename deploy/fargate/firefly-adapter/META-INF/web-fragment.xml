@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<web-fragment xmlns="https://jakarta.ee/xml/ns/jakartaee" version="6.0" metadata-complete="true">
+    <name>aiab</name>
+    <filter>
+        <filter-name>AiabReplyLength</filter-name>
+        <filter-class>aiab.ReplyLengthFilter</filter-class>
+        <async-supported>true</async-supported>
+    </filter>
+    <filter-mapping>
+        <filter-name>AiabReplyLength</filter-name>
+        <url-pattern>/CmdSrv/*</url-pattern>
+        <url-pattern>/sticky/CmdSrv</url-pattern>
+    </filter-mapping>
+</web-fragment>

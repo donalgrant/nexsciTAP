@@ -611,8 +611,18 @@ static void write_votable_field (FILE *fp, const column_t *c)
 }
 
 
+static void write_end (FILE *fp, int overflow)
+{
+    fputs ("  </TABLE>\n", fp);
+    if (overflow)
+        fputs ("  <INFO name=\"QUERY_STATUS\" value=\"OVERFLOW\"/>\n", fp);
+    fputs ("  </RESOURCE>\n", fp);
+    fputs ("</VOTABLE>\n", fp);
+}
+
+
 static void write_header (FILE *fp, int ofmt, const column_t *cols,
-                          Py_ssize_t ncols, int overflow)
+                          Py_ssize_t ncols)
 {
     Py_ssize_t i;
 
@@ -648,10 +658,9 @@ static void write_header (FILE *fp, int ofmt, const column_t *cols,
                "\"http://www.ivoa.net/xml/VOTable/v1.3\">\n", fp);
         fputs ("  <RESOURCE type=\"results\">\n", fp);
 
-        if (overflow)
-            fputs ("  <INFO name=\"QUERY_STATUS\" value=\"OVERFLOW\"/>\n", fp);
-        else
-            fputs ("  <INFO name=\"QUERY_STATUS\" value=\"OK\"/>\n", fp);
+        /* Whether rows were left out is not known yet (the rows come in
+           batches):  write_end says so, after the table, as DALI 1.1 has it. */
+        fputs ("  <INFO name=\"QUERY_STATUS\" value=\"OK\"/>\n", fp);
 
         fputs ("  <TABLE>\n", fp);
 
@@ -856,18 +865,15 @@ static PyObject *method_writerecs (PyObject *self, PyObject *args)
     }
 
     if (ishdr)
-        write_header (fp, ofmt, cols, ncols, overflow);
+        write_header (fp, ofmt, cols, ncols);
 
 
     /* An empty result: close the document and stop. */
 
     if (istail == 1 && nrows_data == 0 && ishdr == 1) {
 
-        if (ofmt == FMT_VOTABLE) {
-            fputs ("  </TABLE>\n", fp);
-            fputs ("  </RESOURCE>\n", fp);
-            fputs ("</VOTABLE>\n", fp);
-        }
+        if (ofmt == FMT_VOTABLE)
+            write_end (fp, overflow);
         else if (ofmt == FMT_JSON)
             fputs ("]\n", fp);
 
@@ -967,9 +973,7 @@ static PyObject *method_writerecs (PyObject *self, PyObject *args)
         if (ofmt == FMT_VOTABLE) {
             fputs ("      </TABLEDATA>\n", fp);
             fputs ("    </DATA>\n", fp);
-            fputs ("  </TABLE>\n", fp);
-            fputs ("  </RESOURCE>\n", fp);
-            fputs ("</VOTABLE>\n", fp);
+            write_end (fp, overflow);
         }
         else if (ofmt == FMT_JSON)
             fputs ("\n]\n", fp);     /* rows were written: see the row loop */
