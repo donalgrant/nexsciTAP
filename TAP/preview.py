@@ -25,6 +25,7 @@ import hashlib
 import os
 import struct
 import time
+import warnings
 import zlib
 
 from TAP import cutout
@@ -100,6 +101,9 @@ def shades(values):
     return gray[::-1], np.where(have, 255, 0).astype(np.uint8)[::-1]
 
 
+CUBE_PLANES = 9                     # planes of a cube whose median is its picture
+
+
 def render(read, hdu, size=DEFAULT_SIZE):
     """
     The preview of header-data unit `hdu` of the file `read` reads, as
@@ -112,14 +116,39 @@ def render(read, hdu, size=DEFAULT_SIZE):
             raise cutout.CutoutError('This image is stored compressed, and no preview is made of it.')
         naxis, bitpix = int(h['NAXIS']), int(h['BITPIX'])
         dims = [int(h[f'NAXIS{i}']) for i in range(1, naxis + 1)]
-        if naxis < 2 or any(d != 1 for d in dims[2:]) or bitpix not in (8, 16, 32, 64, -32, -64) or min(dims[:2]) < 1:
-            raise cutout.CutoutError('A preview is made of a two-dimensional image, and this is not one.')
+        if naxis < 2 or any(d != 1 for d in dims[3:]) or bitpix not in (8, 16, 32, 64, -32, -64) or min(dims[:2]) < 1:
+            raise cutout.CutoutError('A preview is made of a two-dimensional image or a cube, and this is neither.')
         blank = h.get('BLANK') if bitpix > 0 else None
     except (KeyError, ValueError, TypeError):
         raise cutout.CutoutError('The image file is not as its table describes it.', 502)
     nx, ny = dims[0], dims[1]
     step = abs(bitpix) // 8
     kind = np.dtype({8: 'u1', 16: '>i2', 32: '>i4', 64: '>i8', -32: '>f4', -64: '>f8'}[bitpix])
+    depth = dims[2] if naxis >= 3 else 1
+    if depth > 1:
+        # A cube:  the median of a few planes spread over its spectrum, each pictured as an image is.  A
+        # SPHEREx tile of 102 planes is then about 9 MB read, not 107.
+        planes = sorted({int(round(i)) for i in np.linspace(0, depth - 1, min(depth, CUBE_PLANES))})
+        means, info = [], {'read': 0}
+        for p in planes:
+            m, i = _mean(read, start + p * nx * ny * step, nx, ny, step, kind, bitpix, blank, size)
+            means.append(m)
+            info['read'] += i['read']
+            info['shape'] = i['shape']
+            if i.get('sampled'):
+                info['sampled'] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')                 # (a place empty in every plane:  all-NaN)
+            mean = np.nanmedian(np.stack(means), axis=0)
+        info['planes'] = len(planes)
+        return png(*shades(mean)), info
+    mean, info = _mean(read, start, nx, ny, step, kind, bitpix, blank, size)
+    return png(*shades(mean)), info
+
+
+def _mean(read, start, nx, ny, step, kind, bitpix, blank, size):
+    """The image's pixels averaged in blocks to the picture's size:  (array, {'read', 'shape'[, 'sampled']})."""
+    import numpy as np
 
     k = max(1, -(-max(nx, ny) // size))             # image pixels to a side of one of the picture's
     px, py = -(-nx // k), -(-ny // k)
@@ -156,7 +185,7 @@ def render(read, hdu, size=DEFAULT_SIZE):
         count[at:at + by] += np.add.reduceat(np.add.reduceat(good.astype(np.int64), ys, axis=0), xs, axis=1)
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(count > 0, total / count, np.nan)
-    return png(*shades(mean)), {'read': got_bytes, 'shape': (px, py)}
+    return mean, {'read': got_bytes, 'shape': (px, py)}
 
 
 def _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py):
@@ -191,7 +220,7 @@ def _sampled(read, start, nx, ny, step, kind, bitpix, blank, k, px, py):
             total[b], count[b] = t, c
     with np.errstate(invalid='ignore', divide='ignore'):
         mean = np.where(count > 0, total / count, np.nan)
-    return png(*shades(mean)), {'read': py * nx * step, 'shape': (px, py), 'sampled': True}
+    return mean, {'read': py * nx * step, 'shape': (px, py), 'sampled': True}
 
 
 # ------------------------------------------------------------------------------- kept previews

@@ -31,7 +31,8 @@ MOST = 100                          # images in one request;  the rest are left 
 COLUMN = 'obs_publisher_did'
 
 # The columns of ivoa.obscore a link is made from, in the order `links` takes them.
-NEEDS = ('obs_publisher_did', 'access_url', 'access_format', 'access_estsize', 's_ra', 's_dec', 's_region')
+NEEDS = ('obs_publisher_did', 'access_url', 'access_format', 'access_estsize', 's_ra', 's_dec', 's_region',
+         'dataproduct_type', 'em_min', 'em_max')
 
 _FIELDS = (
     ('ID', 'char', 'meta.id;meta.main', '', 'The image asked for'),
@@ -75,7 +76,9 @@ def bounds(s_ra, s_dec, s_region):
 def _cutout_service(ident, base, key, row):
     """The service descriptor of the cutouts of one image."""
     out = [f'  <RESOURCE type="meta" utype="adhoc:service" ID="{ident}" name="cutout">',
-           '    <DESCRIPTION>A part of this image, in the image\'s own pixels (IVOA SODA).  Give CIRCLE or POLYGON.</DESCRIPTION>',
+           '    <DESCRIPTION>A part of this image, in the image\'s own pixels (IVOA SODA).  Give CIRCLE or POLYGON'
+           + (', and for a cube BAND (wavelengths in meters) to take only the planes in it, or BAND alone.' if _kind(row) == 'cube' else '.')
+           + '</DESCRIPTION>',
            '    ' + _param('standardID', cutout.STANDARD_ID),
            '    ' + _param('accessURL', base + '/soda/sync'),
            '    ' + _param('contentType', 'application/fits'),
@@ -92,8 +95,20 @@ def _cutout_service(ident, base, key, row):
         if most:
             out.append(f'        <VALUES><MAX value="{most}"/></VALUES>')
         out.append('      </PARAM>')
+    if _kind(row) == 'cube':
+        lo, hi = (row[8] if len(row) > 8 else None), (row[9] if len(row) > 9 else None)
+        out.append('      <PARAM name="BAND" ucd="em.wl;stat.interval" unit="m" datatype="double" arraysize="2" xtype="interval" value="">')
+        out.append('        <DESCRIPTION>Wavelengths in meters, the shorter first:  the planes of the cube that meet them</DESCRIPTION>')
+        if lo is not None and hi is not None:
+            out.append(f'        <VALUES><MIN value="{float(lo)!r}"/><MAX value="{float(hi)!r}"/></VALUES>')
+        out.append('      </PARAM>')
     out += ['    </GROUP>', '  </RESOURCE>']
     return out
+
+
+def _kind(row):
+    """'cube', 'image' or 'spectrum':  the row's dataproduct_type, where the row has it."""
+    return str(row[7]).strip().lower() if len(row) > 7 and row[7] else 'image'
 
 
 def _row(cells):
@@ -139,8 +154,9 @@ def links(base, idents, found, overflow=False, public=None, sign=None):
                               None, '#this', None, None, None, None, None, None)))
             continue
         size = int(row[3]) * 1024 if row[3] is not None else None
-        rows.append(_row((ident, own_way(row[1], base, public), None, None, 'The image file', '#this', None,
-                          row[2] or 'application/fits', size, '#image', 'false', 'true')))
+        kind = _kind(row)
+        rows.append(_row((ident, own_way(row[1], base, public), None, None, f'The {kind} file', '#this', None,
+                          row[2] or 'application/fits', size, '#' + kind, 'false', 'true')))
         if cutout.packed(row[1], row[2]):           # a file compressed whole:  the file itself, and nothing made from it
             continue
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
@@ -151,8 +167,8 @@ def links(base, idents, found, overflow=False, public=None, sign=None):
                               'image/png', None, None, 'false', 'true')))
         name = 'cutout%d' % (len(services) + 1)
         services.append(_cutout_service(name, base, ident, row))
-        rows.append(_row((ident, None, name, None, 'A part of the image, in its own pixels', '#cutout', None,
-                          'application/fits', None, '#image', 'false', 'true')))
+        rows.append(_row((ident, None, name, None, f'A part of the {kind}, in its own pixels' + (' and planes' if kind == 'cube' else ''),
+                          '#cutout', None, 'application/fits', None, '#' + kind, 'false', 'true')))
 
     out = ['<?xml version="1.0" encoding="utf-8"?>',
            '<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">',

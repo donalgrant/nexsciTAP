@@ -43,6 +43,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))      # (TAP/spectral.py)
 import warnings
 import zlib
 
@@ -66,7 +68,10 @@ REPORT_TEXT = 300                   # characters of one line of the report that 
 
 CHECKS = [
     ('fits', 'Each file is FITS', 'Every file opens as FITS and its headers end properly.'),
-    ('image', 'Each file holds an image', 'At least one header-data unit is a two-dimensional image.  A cube is refused.'),
+    ('image', 'Each file holds an image', 'At least one header-data unit is a two-dimensional image, or a cube whose third axis '
+     'is spectral.  Any other cube is refused.'),
+    ('spectral', 'Each spectral axis can be read', 'A cube\'s planes, or a spectral image\'s pixels, give wavelengths that are '
+     'positive numbers, from the header or the lookup table it names.'),
     ('wcs', 'Each image has sky coordinates', 'A celestial coordinate system that gives four finite corners.'),
     ('geometry', 'Each image\'s geometry agrees with itself',
      'The footprint contains the center, and its area is that of the pixels at the pixel scale.'),
@@ -128,7 +133,21 @@ COLUMNS = [   # name, unit, ucd, description
     ('file', '', 'meta.id;meta.file', 'File name within the collection'),
     ('file_etag', '', 'meta.checksum', 'The stored file\'s tag, which changes if its bytes do'),
     ('distortion_dropped', '', 'meta.code', '1 if distortion terms in the header were set aside as not meant for this image'),
+    ('spectral', '', 'meta.code', 'The spectral axis as this service keeps it (JSON):  a cube\'s planes, or a spectral image\'s wavelength table'),
+    ('sky_wcs', '', 'meta.code', 'The image\'s celestial coordinates, as FITS header cards'),
+    ('companions', '', 'meta.code', 'The planes beside the image in its file (JSON):  variance, error, flags, and which flags mark a bad pixel'),
 ]
+# Extensions named for a role beside the image (when a file has one named SCI or IMAGE):  not rows of
+# their own, but recorded in the image's row, so that a cutout or a spectrum can use them.
+SCIENCE_NAMES = ('SCI', 'IMAGE')
+COMPANION_NAMES = {'variance': ('VARIANCE', 'VAR'), 'error': ('ERR', 'ERROR', 'UNC', 'SIGMA'),
+                   'flags': ('FLAGS', 'DQ', 'MASK', 'BPM'), 'weight': ('WHT', 'WEIGHT', 'NHITS', 'EXPMAP'),
+                   'other': ('ZODI', 'CON', 'CONTEXT', 'BKG', 'PSF', 'EPSF')}
+# Flags (by the names a file gives its bits, MSKNnnnn and MSKMnnnn) that make a pixel unusable for a
+# measurement.  SPHEREx's names;  a file that names none has no bits marked bad.
+BAD_FLAGS = ('TRANSIENT', 'OVERFLOW', 'SUR_ERROR', 'NONFUNC', 'MISSING_DATA', 'HOT', 'COLD', 'NONLINEAR',
+             'PERSIST', 'OUTLIER', 'GHOST', 'GHOST_FPA', 'GHOST_EXT', 'STREAK', 'BLOOM', 'SNOWBALL', 'HALO')
+TABLE_BYTES = 1024 ** 2             # bytes of a lookup table's extension read
 # What a mapping's "constants" may set:  what describes the observations.  Never a column this tool
 # works out from the file (where it is, what it is called, its footprint), which the checks rest on.
 CONSTANT_SETS = ('obs_id', 'target_name', 's_resolution', 't_min', 't_max', 't_exptime', 't_resolution', 't_xel',
@@ -505,13 +524,64 @@ def headers_of(source, f):
         # The last block may be left unpadded by a careless writer;  the data themselves must be there.
         if last[2] + last[3] - (BLOCK - 1) > size:
             raise Problem('whole', f'The headers call for {last[2] + last[3]:,} bytes and the file has {size:,}.  It is cut short.')
+    return _Units(out, read)
+
+
+class _Units(list):
+    """The header-data units of a file, and a way to read its bytes (for a small table among them)."""
+    def __init__(self, units, read):
+        super().__init__(units)
+        self.read = read
+
+
+def _tables(units, names):
+    """{EXTNAME: {column: the first row's value}} of the named binary tables of a file, each at most TABLE_BYTES."""
+    from astropy.io import fits
+    out = {}
+    for _, h, offset, nbytes in units:
+        name = str(h.get('EXTNAME', '')).strip()
+        if name not in names or str(h.get('XTENSION', '')).strip() != 'BINTABLE' or name in out:
+            continue
+        if nbytes > TABLE_BYTES or int(h.get('PCOUNT', 0) or 0):
+            raise Problem('spectral', f'Its table {name} is over {TABLE_BYTES // 1024:,} KB, or has data of variable length;  it is not read.')
+        raw = units.read(offset, offset + nbytes - 1) if nbytes else b''
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                pad = b'\0' * ((BLOCK - len(raw) % BLOCK) % BLOCK)
+                t = fits.BinTableHDU.fromstring(h.tostring().encode('ascii') + raw + pad).data
+            out[name] = {c: t[c][0] for c in t.columns.names} if len(t) else {}
+        except Exception as e:
+            raise Problem('spectral', f'Its table {name} cannot be read: {str(e)[:200]}')
     return out
+
+
+def _bad_mask(h):
+    """The bits of a flag plane, by the names its header gives them, that mark a pixel unusable."""
+    mask = 0
+    for k in h:
+        m = re.fullmatch(r'MSKN(\d{4})', k)
+        if m and str(h[k]).strip().upper() in BAD_FLAGS:
+            bit = h.get(f'MSKM{m.group(1)}')
+            if isinstance(bit, int) and 0 < bit < 2 ** 62:
+                mask |= bit
+    return mask
 
 
 # --- one image -----------------------------------------------------------------------------------------
 
+def _dims(h):
+    """The lengths of a header-data unit's axes, first axis first (of the image itself, if it is tile-compressed)."""
+    packed = h.get('XTENSION', '').strip() == 'BINTABLE' and h.get('ZIMAGE')
+    pre = 'ZNAXIS' if packed else 'NAXIS'
+    return [int(h[f'{pre}{i}']) for i in range(1, int(h.get(pre, 0)) + 1)]
+
+
 def _image_shape(h):
-    """(nx, ny) if this header-data unit is a two-dimensional image, None if it is not an image at all."""
+    """
+    (nx, ny) if this header-data unit is an image of two sky axes (with perhaps a third, spectral, which
+    the caller checks), None if it is not an image at all.
+    """
     packed = h.get('XTENSION', '').strip() == 'BINTABLE' and h.get('ZIMAGE')        # tile-compressed (.fz)
     if 'XTENSION' in h and h['XTENSION'].strip() != 'IMAGE' and not packed:
         return None
@@ -519,8 +589,9 @@ def _image_shape(h):
     dims = [int(h[f'{pre}{i}']) for i in range(1, int(h.get(pre, 0)) + 1)]
     if len(dims) < 2 or 0 in dims:
         return None
-    if sum(1 for d in dims if d > 1) > 2:
-        raise Problem('image', f'It is a cube ({" x ".join(map(str, dims))}).  This service takes two-dimensional images only, for now.')
+    if any(d > 1 for d in dims[3:]):
+        raise Problem('image', f'It has axes of {" x ".join(map(str, dims))}.  This service takes two-dimensional images, '
+                               'and cubes of two sky axes and a spectral third.')
     if dims[0] < 2 or dims[1] < 2:
         return None
     return dims[0], dims[1]
@@ -567,6 +638,15 @@ def geometry(h, shape):
                 raise Problem('wcs', f'Its header gives coordinates of {h[k]!r} axes ({k});  this tool takes at most {WCS_AXES_MOST} axes.')
         elif m and max(int(g) for g in m.groups() if g) > WCS_AXES_MOST:
             raise Problem('wcs', f'Its header has a coordinate keyword for axis {max(int(g) for g in m.groups() if g)} ({k});  this tool takes at most {WCS_AXES_MOST} axes.')
+    if int(h.get('NAXIS', h.get('ZNAXIS', 2)) or 2) > 2 or int(h.get('WCSAXES', 2) or 2) > 2:
+        # Only the sky's two axes:  a third (a cube's spectral axis) can name a lookup table that the
+        # library would want the whole file for, and is no part of where the image is.
+        for k in list(h):
+            m = _AXIS_KEY.match(k)
+            if m and not k.startswith('WCSAXES') and max(int(g) for g in m.groups() if g) > 2:
+                del h[k]
+        for k in [k for k in h if k.startswith('WCSAXES')]:
+            h[k] = 2
     sip = [k for k in h if re.match(r'(A|B|AP|BP)_(\d+_\d+|ORDER|DMAX)$', k)]
     # (The library makes tables of the order squared;  the convention has no order over 9.  As TAP/cutout.py.)
     for k in ('A_ORDER', 'B_ORDER', 'AP_ORDER', 'BP_ORDER'):
@@ -610,7 +690,14 @@ def geometry(h, shape):
     want = math.hypot(nx, ny) * scale / 3600
     if not 0.8 < fov / want < 1.25:
         raise Problem('geometry', f'Its corners span {fov:.4g} degrees, where {nx} by {ny} pixels of {scale:.4g} arcsec span {want:.4g}.')
-    return {'center': center, 'corners': corners, 'fov': fov, 'scale': scale, 'dropped': dropped}
+    try:
+        cards = w.to_header(relax=True)
+        for k in ('DATE-OBS', 'DATE-BEG', 'DATE-AVG', 'DATE-END', 'MJD-OBS', 'MJD-BEG', 'MJD-AVG', 'MJD-END', 'MJDREF', 'TIMESYS'):
+            cards.remove(k, ignore_missing=True, remove_all=True)
+        sky = cards.tostring()
+    except Exception:
+        sky = None
+    return {'center': center, 'corners': corners, 'fov': fov, 'scale': scale, 'dropped': dropped, 'sky': sky}
 
 
 def _mjd(text):
@@ -645,17 +732,38 @@ def _first(keys, *headers):
 
 def rows_of(source, f, settings):
     """The rows of one file (one for each image in it), and its warnings."""
+    from TAP import spectral as sp
     units = headers_of(source, f)
     primary = units[0][1]
     kw = settings['keywords']
     rows, notes, cube, bare = [], [], None, None
+    names = {str(h.get('EXTNAME', '')).strip().upper(): i for i, h, _, _ in units if h.get('EXTNAME')}
+    science = any(n in names for n in SCIENCE_NAMES)
+    roles = {}
+    if science:
+        for role, which in COMPANION_NAMES.items():
+            for n in which:
+                if n in names:
+                    roles.setdefault(role, names[n])
+    beside = set(roles.values())
     for index, h, _, _ in units:
+        if index in beside:
+            continue                            # a plane beside the image:  recorded in its row
         try:
             shape = _image_shape(h)
         except Problem as e:
             cube = e
             continue
         if not shape:
+            continue
+        dims = _dims(h)
+        try:
+            spec = sp.describe(h, dims, _tables(units, sp.tables_needed(h)) if sp.tables_needed(h) else {})
+        except sp.NotSpectral as e:
+            raise Problem('spectral', str(e))
+        if len(dims) > 2 and dims[2] > 1 and not (spec and spec['kind'] == 'cube' and spec['axis'] == 3):
+            cube = Problem('image', f'It is a cube ({" x ".join(map(str, dims))}) whose third axis is not spectral '
+                                    f'(CTYPE3 = {str(h.get("CTYPE3", "none"))[:20]!r}).  This service takes cubes of two sky axes and a spectral third.')
             continue
         try:
             g = geometry(h, shape)
@@ -680,7 +788,7 @@ def rows_of(source, f, settings):
         stem = re.sub(FITS_NAME, '', f['name'])       # with its folders, which tell like-named files apart
         row = {
             'obs_collection': settings['collection'], 'obs_id': str(_first(kw['obs_id'], primary, h) or stem),
-            'dataproduct_type': 'image', 'calib_level': settings['calib_level'],
+            'dataproduct_type': 'cube' if spec and spec['kind'] == 'cube' else 'image', 'calib_level': settings['calib_level'],
             'target_name': _first(kw['target_name'], h, primary),
             'ra': g['center'][0], 'dec': g['center'][1], 's_ra': g['center'][0], 's_dec': g['center'][1], 's_fov': g['fov'],
             's_region': 'POLYGON ICRS ' + ' '.join(f'{a:.7f} {b:.7f}' for a, b in g['corners']),
@@ -693,8 +801,17 @@ def rows_of(source, f, settings):
             'access_format': 'application/x-fits-fpack' if f['name'].lower().endswith('.fz') else
                              'application/gzip' if f['name'].lower().endswith('.gz') else 'image/fits',
             'access_estsize': None, 'hdu': index, 'file': f['name'], 'file_etag': f.get('etag') or None,
-            'distortion_dropped': g['dropped'],
+            'distortion_dropped': g['dropped'], 'sky_wcs': g['sky'],
+            'spectral': sp.compact(spec) if spec else None, 'companions': None,
         }
+        if spec:
+            row.update(em_min=spec['em_min'], em_max=spec['em_max'], em_res_power=spec['em_res_power'],
+                       em_xel=spec['n'] if spec['kind'] == 'cube' else None)
+        if roles and h.get('EXTNAME', '').strip().upper() in SCIENCE_NAMES:
+            with_roles = dict(roles)
+            if 'flags' in roles:
+                with_roles['flag_bad'] = _bad_mask(units[roles['flags']][1])
+            row['companions'] = json.dumps(with_roles, separators=(',', ':'))
         where = (f['name'] + ' ' + str(filt or '')).lower()
         for band in settings['bands']:
             if str(band.get('match', '')).lower() in where:

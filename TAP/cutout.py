@@ -24,6 +24,7 @@ Not for a tile-compressed or gzipped image, which cannot be read in part.
 import math
 import os
 import re
+import zlib
 import time
 import warnings
 from urllib.parse import unquote, urlsplit
@@ -74,7 +75,7 @@ def _floats(text, name):
         values = [float(x) for x in text.split()]
     except ValueError:
         raise CutoutError(f'{name} takes numbers:  "{text}".')
-    if not values or not all(math.isfinite(v) or name == 'POS' for v in values):
+    if not values or not all(math.isfinite(v) or name in ('POS', 'BAND') for v in values):
         raise CutoutError(f'{name} takes numbers:  "{text}".')
     return values
 
@@ -134,6 +135,27 @@ def request(pairs):
         return ids[0], ('range', footprint.range_of(values))
     except footprint.FootprintError as e:
         raise CutoutError(str(e).replace(' for a search on s_region', '').replace(' on s_region', ''))
+
+
+def band_of(pairs):
+    """
+    (lo, hi) in meters of a cutout's BAND (SODA:  vacuum wavelengths, -Inf and +Inf for an open end;
+    one number for a single wavelength), or None if none was asked.
+    """
+    asked = [v.strip() for k, v in pairs if k.upper() == 'BAND' and v is not None and v.strip()]
+    if not asked:
+        return None
+    if len(asked) > 1:
+        raise CutoutError('One BAND for a cutout:  two wavelengths in meters, the shorter first.')
+    values = _floats(asked[0], 'BAND')
+    if len(values) == 1:
+        values = values * 2
+    if len(values) != 2 or any(math.isnan(v) for v in values):
+        raise CutoutError('BAND is two wavelengths in meters, the shorter first (or -Inf and +Inf for an open end).')
+    lo, hi = (0.0 if v == -math.inf else v for v in values)
+    if lo < 0 or hi < lo:
+        raise CutoutError('BAND is two wavelengths in meters, the shorter first.')
+    return lo, hi
 
 
 def meets(region, corners):
@@ -481,6 +503,9 @@ def find_hdu(read, hdu):
 
 # ---------------------------------------------------------------------------------------- the cut
 
+_AXIS_KEY = re.compile(r'(?:WCSAXES|C(?:TYPE|UNIT|RVAL|DELT|RPIX|ROTA|NAME|RDER|SYER)(\d+)|(?:PC|CD)(\d+)_(\d+)|P[VS](\d+)_\d+)[A-Z]?$')
+
+
 def _sky(h):
     """The header's sky coordinates as the ingest reads them (tools/make_image_table.py), and their frame."""
     from astropy.wcs import WCS
@@ -495,6 +520,15 @@ def _sky(h):
     if sip and '-SIP' not in str(h.get('CTYPE1', '')):
         for k in sip:                   # distortion terms not meant for this image:  see the ingest
             del h[k]
+    if int(h.get('NAXIS', 2) or 2) > 2 or int(h.get('WCSAXES', 2) or 2) > 2:
+        # The sky's two axes only, as the ingest reads them:  a cube's spectral axis can name a lookup
+        # table in another extension, which the library would want the whole file for.
+        for k in list(h):
+            m = _AXIS_KEY.match(k)
+            if m and not k.startswith('WCSAXES') and max(int(g) for g in m.groups() if g) > 2:
+                del h[k]
+        for k in [k for k in h if k.startswith('WCSAXES')]:
+            h[k] = 2
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         w = WCS(h, naxis=2) if int(h.get('NAXIS', 2)) > 2 else WCS(h)
@@ -536,78 +570,244 @@ def box(h, region):
 
 
 _STRUCTURE = re.compile(r'(SIMPLE|XTENSION|BITPIX|NAXIS\d*|PCOUNT|GCOUNT|EXTEND|CHECKSUM|DATASUM|END)$')
-_REFERENCE = re.compile(r'CRPIX([12])([A-Z]?)$')
+_REFERENCE = re.compile(r'CRPIX([123])([A-Z]?)$')
+# A tile-compressed image's own structure, beside the table's (which _STRUCTURE has).
+_PACKED = re.compile(r'(Z[A-Z0-9_-]*|T(TYPE|FORM|UNIT|DIM|NULL|SCAL|ZERO|DISP)\d+|TFIELDS|THEAP)$')
 
 
-def header_for(h, x0, x1, y0, y1, source):
-    """The header of the cutout:  the original's, as a primary header, for these pixels."""
+def header_for(h, x0, x1, y0, y1, source, planes=None, extension=None, bitpix=None):
+    """
+    The header of the cutout:  the original's, for these pixels (and these planes of a cube, first and
+    last from 0), as a primary header, or as an image extension named `extension`.
+    """
     from astropy.io import fits
-    naxis = int(h['NAXIS'])
+    packed = bool(h.get('ZIMAGE'))
+    naxis = int(h['ZNAXIS' if packed else 'NAXIS'])
     out = fits.Header()
-    out['SIMPLE'] = (True, 'a cutout:  see HISTORY')
-    out['BITPIX'] = int(h['BITPIX'])
+    if extension is None:
+        out['SIMPLE'] = (True, 'a cutout:  see HISTORY')
+    else:
+        out['XTENSION'] = ('IMAGE', 'a cutout:  see HISTORY')
+    out['BITPIX'] = int(bitpix if bitpix is not None else h['ZBITPIX' if packed else 'BITPIX'])
     out['NAXIS'] = naxis
     out['NAXIS1'] = x1 - x0 + 1
     out['NAXIS2'] = y1 - y0 + 1
     for i in range(3, naxis + 1):
-        out[f'NAXIS{i}'] = 1
+        out[f'NAXIS{i}'] = (planes[1] - planes[0] + 1) if (i == 3 and planes) else 1
+    if extension is None:
+        out['EXTEND'] = True
+    else:
+        out['PCOUNT'], out['GCOUNT'] = 0, 1
+    shift = {'1': x0, '2': y0, '3': planes[0] if planes else 0}
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         for card in h.cards:
-            if _STRUCTURE.match(card.keyword):
+            if _STRUCTURE.match(card.keyword) or (packed and _PACKED.match(card.keyword)):
                 continue
             m = _REFERENCE.match(card.keyword)
             if m:
-                out[card.keyword] = (float(card.value) - (x0 if m.group(1) == '1' else y0), card.comment)
+                out[card.keyword] = (float(card.value) - shift[m.group(1)], card.comment)
             else:
                 out.append(card, end=True)
+        if extension is not None:
+            out['EXTNAME'] = extension
         out['HISTORY'] = 'Cut by Archive in a Box from'
         for i in range(0, len(source), 60):
             out['HISTORY'] = '  ' + source[i:i + 60]
         out['HISTORY'] = f'  pixels {x0 + 1}:{x1 + 1}, {y0 + 1}:{y1 + 1} (first pixel 1).'
+        if planes:
+            out['HISTORY'] = f'  planes {planes[0] + 1}:{planes[1] + 1} (first plane 1).'
         return out.tostring(sep='', endcard=True, padding=True).encode('ascii', 'replace')
 
 
-def cut(read, hdu, region, source=''):
+COPIED_TABLE_MOST = 4 * 1024 * 1024        # bytes of a lookup table copied whole into a cutout
+COMPANION_ORDER = ('variance', 'error', 'flags', 'weight', 'other')
+
+
+def _planes(spectral, band, depth):
+    """(first, last) planes of a cube, from 0, whose wavelengths meet the band;  all of them with no band."""
+    import numpy as np
+    from TAP import spectral as sp
+    if band is None:
+        return 0, depth - 1
+    if not spectral:
+        raise CutoutError('This cube\'s wavelengths are not known to the service, so it cannot be cut by BAND.')
+    waves, widths = sp.waves_of(spectral)
+    half = (widths if widths is not None else np.zeros_like(waves)) / 2
+    lo, hi = band
+    hit = np.nonzero((waves + half >= lo) & (waves - half <= hi))[0]
+    hit = hit[hit < depth]
+    if not len(hit):
+        raise Nothing()
+    return int(hit.min()), int(hit.max())
+
+
+def _row_tiles(read, h, start, y0, y1):
     """
-    The cutout as the bytes of a FITS file, and what was read to make it:
-    (bytes, {'box': (x0, x1, y0, y1), 'read': bytes of the image read}).
+    Rows y0..y1 (from 0) of a tile-compressed image whose tiles are its rows, decompressed:  a numpy
+    array of (rows, width), big-endian as FITS has it.  Only those rows' tiles are read.
     """
     import numpy as np
+    width = int(h['ZNAXIS1'])
+    if int(h.get('ZTILE2', 1)) != 1 or int(h.get('ZTILE1', width)) != width or str(h.get('TTYPE1', '')).strip() != 'COMPRESSED_DATA':
+        raise CutoutError('This plane is compressed in tiles that are not its rows, and is not cut.')
+    kind = str(h.get('ZCMPTYPE', '')).strip()
+    form = str(h.get('TFORM1', '')).strip().upper()
+    if not re.match(r'1?[PQ]B', form):
+        raise CutoutError('This plane\'s compressed data are not of a form this service reads.')
+    wide = form.lstrip('1')[0] == 'Q'
+    rowbytes, nrows = int(h['NAXIS1']), int(h['NAXIS2'])
+    zbitpix = int(h['ZBITPIX'])
+    if zbitpix not in (8, 16, 32) or rowbytes != (16 if wide else 8) or kind not in ('RICE_1', 'GZIP_1'):
+        raise CutoutError(f'This plane is compressed as {kind or "unknown"} of {zbitpix}-bit values;  this service cuts RICE_1 and GZIP_1 of integers.')
+    raw = read(start + y0 * rowbytes, start + (y1 + 1) * rowbytes - 1)
+    desc = np.frombuffer(raw, dtype='>i8' if wide else '>i4').reshape(-1, 2)
+    heap = start + int(h.get('THEAP', rowbytes * nrows))
+    lo, hi = int(desc[:, 1].min()), int((desc[:, 1] + desc[:, 0]).max())
+    if hi - lo > most():
+        raise CutoutError('This plane\'s compressed rows are more than this service reads for a cutout.', 413)
+    data = read(heap + lo, heap + hi - 1) if hi > lo else b''
+    step = zbitpix // 8
+    out = np.empty((y1 - y0 + 1, width), dtype=f'>i{step}')
+    if kind == 'RICE_1':
+        from astropy.io.fits.hdu.compressed._codecs import Rice1
+        names = {str(h.get(f'ZNAME{i}', '')).strip().upper(): h.get(f'ZVAL{i}') for i in range(1, 10)}
+        codec = Rice1(blocksize=int(names.get('BLOCKSIZE') or 32), bytepix=int(names.get('BYTEPIX') or step), tilesize=width)
+    for i, (n, off) in enumerate(desc):
+        piece = data[off - lo:off - lo + n]
+        if kind == 'RICE_1':
+            out[i] = np.asarray(codec.decode(np.frombuffer(piece, dtype=np.uint8))).astype(out.dtype)
+        else:
+            out[i] = np.frombuffer(zlib.decompress(piece), dtype=f'>i{step}')
+    return out
+
+
+def _cut_unit(read, h, start, x0, x1, y0, y1, planes, nx, ny):
+    """The data of one image (or cube) for a box and planes, as big-endian bytes;  and the bytes read."""
+    import numpy as np
+    if h.get('ZIMAGE'):
+        if planes and planes != (0, 0):
+            raise CutoutError('A compressed cube is not cut.')
+        rows = _row_tiles(read, h, start, y0, y1)
+        return rows[:, x0:x1 + 1].tobytes(), rows.nbytes
+    bitpix = int(h['BITPIX'])
+    step = abs(bitpix) // 8
+    rows = y1 - y0 + 1
+    p0, p1 = planes or (0, 0)
+    want = (p1 - p0 + 1) * rows * nx * step
+    if want > most():
+        raise CutoutError(f'This cutout spans {p1 - p0 + 1:,} plane(s) of {rows:,} rows of an image {nx:,} pixels wide, '
+                          f'{want / 1e6:,.0f} MB to read, and this service reads at most {most() / 1e6:,.0f} MB for one.  '
+                          'Ask for a smaller region or band.', 413)
+    pieces = []
+    for p in range(p0, p1 + 1):
+        first = start + (p * ny + y0) * nx * step
+        got = read(first, first + rows * nx * step - 1)
+        if len(got) != rows * nx * step:
+            raise CutoutError('The image file is shorter than its header says.', 502)
+        if x0 > 0 or x1 < nx - 1:
+            got = np.frombuffer(got, dtype=np.dtype(f'V{step}')).reshape(rows, nx)[:, x0:x1 + 1].tobytes()
+        pieces.append(got)
+    return b''.join(pieces), want
+
+
+def _pad(b):
+    return b + b'\0' * (-len(b) % BLOCK)
+
+
+def cut(read, hdu, region, source='', band=None, spectral=None, companions=None):
+    """
+    The cutout as the bytes of a FITS file, and what was read to make it:
+    (bytes, {'box': (x0, x1, y0, y1), 'planes': (p0, p1) or None, 'read': bytes read, 'with': [names]}).
+
+    A cube is cut in its sky and, given a BAND (meters), in its planes.  Beside the image, a cutout
+    carries the same cut of the planes the ingest found beside it (`companions`:  variance, error,
+    flags and the like) and a copy of any lookup table its coordinates name (a spectral image's
+    wavelengths), as extensions:  so it is read as the original is.
+    """
+    import json
+    from TAP import spectral as sp
     h, start = find_hdu(read, hdu)
     try:
         if h.get('ZIMAGE') or str(h.get('XTENSION', 'IMAGE')).strip() != 'IMAGE':
             raise CutoutError('This image is stored compressed, and a cutout cannot be made of it.  Fetch the file by its access_url.')
         naxis, bitpix = int(h['NAXIS']), int(h['BITPIX'])
         dims = [int(h[f'NAXIS{i}']) for i in range(1, naxis + 1)]
-        if naxis < 2 or any(d != 1 for d in dims[2:]) or bitpix not in (8, 16, 32, 64, -32, -64) or min(dims[:2]) < 1:
-            raise CutoutError('A cutout is made of a two-dimensional image, and this is not one.')
+        if naxis < 2 or any(d != 1 for d in dims[3:]) or bitpix not in (8, 16, 32, 64, -32, -64) or min(dims[:2]) < 1:
+            raise CutoutError('A cutout is made of a two-dimensional image or a cube, and this is neither.')
     except (KeyError, ValueError, TypeError):
         raise CutoutError('The image file is not as its table describes it.', 502)
     nx, ny = dims[0], dims[1]
+    depth = dims[2] if naxis >= 3 else 1
+    kept = json.loads(spectral) if isinstance(spectral, str) and spectral else (spectral or None)
+    if depth > 1:
+        planes = _planes(kept, band, depth)
+    else:
+        if band is not None and kept and kept.get('kind') == 'spectral image':
+            raise CutoutError('Each pixel of this image records its own wavelength, so it is not cut by BAND.  '
+                              'Ask for a region alone;  its wavelength table comes with the cutout.')
+        planes = None
+    if region is None and planes is None:
+        raise CutoutError('A cutout needs a region, or a BAND for a cube.')
     x0, x1, y0, y1 = (0, nx - 1, 0, ny - 1) if region is None else box(h, region)
     try:
-        head = header_for(h, x0, x1, y0, y1, source)
+        head = header_for(h, x0, x1, y0, y1, source, planes=planes)
     except CutoutError:
         raise
     except Exception:                               # a header value that is not what its keyword promises
         raise CutoutError('The image file\'s header could not be used.', 502)
+    data, read_bytes = _cut_unit(read, h, start, x0, x1, y0, y1, planes, nx, ny)
+    parts, names = [head, _pad(data)], []
 
-    step = abs(bitpix) // 8
-    rows = y1 - y0 + 1
-    want = rows * nx * step
-    if want > most():
-        raise CutoutError(f'This cutout spans {rows:,} rows of an image {nx:,} pixels wide, {want / 1e6:,.0f} MB to read, '
-                          f'and this service reads at most {most() / 1e6:,.0f} MB for one.  Ask for a smaller region.', 413)
-    first = start + y0 * nx * step
-    got = read(first, first + want - 1)
-    if len(got) != want:
-        raise CutoutError('The image file is shorter than its header says.', 502)
-    # The fewest copies:  a cutout near the size limit is otherwise held four times over.
-    if x0 > 0 or x1 < nx - 1:
-        got = np.frombuffer(got, dtype=np.dtype(f'V{step}')).reshape(rows, nx)[:, x0:x1 + 1].tobytes()
-    out = b''.join((head, got, b'\0' * (-(len(head) + len(got)) % BLOCK)))
-    return out, {'box': (x0, x1, y0, y1), 'read': want}
+    # The planes beside it, cut alike.
+    roles = json.loads(companions) if isinstance(companions, str) and companions else (companions or {})
+    for role in COMPANION_ORDER:
+        index = roles.get(role)
+        if not isinstance(index, int) or index == hdu:
+            continue
+        try:
+            ch, cstart = find_hdu(read, index)
+            cdims = ([int(ch[f'ZNAXIS{i}']) for i in range(1, int(ch['ZNAXIS']) + 1)] if ch.get('ZIMAGE')
+                     else [int(ch[f'NAXIS{i}']) for i in range(1, int(ch['NAXIS']) + 1)])
+            if cdims[:2] != [nx, ny] or (len(cdims) > 2 and cdims[2] not in (1, depth)):
+                continue                                # not a plane of this image:  left out
+            cplanes = planes if (len(cdims) > 2 and cdims[2] == depth and depth > 1) else None
+            if cplanes and read_bytes * 2 > most():
+                continue
+            cdata, cread = _cut_unit(read, ch, cstart, x0, x1, y0, y1, cplanes, nx, ny)
+            name = str(ch.get('EXTNAME', role.upper())).strip() or role.upper()
+            parts += [header_for(ch, x0, x1, y0, y1, source, planes=cplanes, extension=name), _pad(cdata)]
+            names.append(name)
+            read_bytes += cread
+        except CutoutError as e:
+            if e.status == 413:
+                raise
+            continue                                    # a plane that cannot be cut is left out, the image is not
+        except (KeyError, ValueError, TypeError):
+            continue
+
+    # The lookup tables its coordinates name, copied whole.
+    wanted = sp.tables_needed(h)
+    if wanted:
+        offset, seen = 0, 0
+        for i in range(HDU_MOST):
+            try:
+                th, length = _header_at(read, offset)
+            except CutoutError:
+                break
+            nbytes = _data_bytes(th)
+            name = str(th.get('EXTNAME', '')).strip()
+            if name in wanted and str(th.get('XTENSION', '')).strip() == 'BINTABLE' and nbytes <= COPIED_TABLE_MOST:
+                raw = read(offset + length, offset + length + nbytes - 1) if nbytes else b''
+                parts += [th.tostring(sep='', endcard=True, padding=True).encode('ascii', 'replace'), _pad(raw)]
+                names.append(name)
+                read_bytes += len(raw)
+                wanted.discard(name)
+            seen += length
+            if not wanted or seen > HEADERS_MOST:
+                break
+            offset += length + nbytes
+    return b''.join(parts), {'box': (x0, x1, y0, y1), 'planes': planes, 'read': read_bytes, 'with': names}
 
 
 def capability(base):

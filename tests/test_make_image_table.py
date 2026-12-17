@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import sys
 from pathlib import Path
 
@@ -67,6 +68,18 @@ def test_an_image_in_an_extension_and_two_images_in_one_file(tmp_path):
     rows, report = run(tmp_path)
     assert report["ok"] and [r["hdu"] for r in rows] == [1, 2]
     assert all(r["facility_name"] == "Herschel" and r["obs_id"] == "1342" for r in rows)     # from the primary header
+    # The plane named "error" beside one named "image" is that image's companion, not a row and not a note.
+    assert json.loads(rows[0]["companions"]) == {"error": 3} and rows[1]["companions"] is None
+    assert not any("have no sky coordinates" in n for n in report["notes"])
+
+
+def test_a_plane_without_coordinates_and_without_a_role_is_counted(tmp_path):
+    hdus = fits.HDUList([fits.PrimaryHDU(),
+                         fits.ImageHDU(np.zeros((50, 60), "float32"), header(60, 50, ra=10.0, dec=20.0), name="first"),
+                         fits.ImageHDU(np.zeros((50, 60), "float32"), name="error")])
+    hdus.writeto(tmp_path / "plain.fits")
+    rows, report = run(tmp_path)
+    assert report["ok"] and [r["hdu"] for r in rows] == [1] and rows[0]["companions"] is None
     assert any("1 image extensions have no sky coordinates" in n for n in report["notes"])
 
 

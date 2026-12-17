@@ -331,7 +331,7 @@ def write_markers(db, members, access):
 # here, unit, utype, UCD, and what it is.  ivoa.obscore has every one of
 # them;  one that an image table lacks is null there.
 OBSCORE = [
-    ('dataproduct_type', 'VARCHAR', '', 'ObsDataset.dataProductType', 'meta.code.class', 'Type of product:  image'),
+    ('dataproduct_type', 'VARCHAR', '', 'ObsDataset.dataProductType', 'meta.code.class', 'Type of product:  image, cube or spectrum'),
     ('calib_level', 'INTEGER', '', 'ObsDataset.calibLevel', 'meta.code;obs.calib', 'Calibration level, 0 to 4'),
     ('obs_collection', 'VARCHAR', '', 'DataID.collection', 'meta.id', 'Data collection'),
     ('obs_id', 'VARCHAR', '', 'DataID.observationID', 'meta.id', 'Observation identifier'),
@@ -374,8 +374,8 @@ OBSCORE = [
 OBSCORE_NEEDS = ('obs_publisher_did', 'obs_collection', 'obs_id', 'dataproduct_type', 'calib_level',
                  'access_url', 'access_format', 's_ra', 's_dec', 's_fov', 's_region')
 
-OBSCORE_ABOUT = ('The image collections of this service as one table, in the columns of the IVOA '
-                 'Observation Core data model (ObsCore 1.1).  One row for each image.')
+OBSCORE_ABOUT = ('The collections of images, cubes and spectra of this service as one table, in the columns of the IVOA '
+                 'Observation Core data model (ObsCore 1.1).  One row for each image, cube or spectrum.')
 
 
 def where_images(con, table):
@@ -417,7 +417,10 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
         # TRY_CAST:  a value that is not of the standard's type is null, where CAST failed every query
         # that read the column, for every collection in the view.
         cols = [(f'TRY_CAST("{n}" AS {t})' if n in have else f'CAST(NULL AS {t})') + f' AS "{n}"' for n, t, *_ in OBSCORE]
-        return 'SELECT ' + ', '.join(cols + [quoted(c) for c in extras]) + f' FROM main."{table}"'
+        # Which table a row is of:  a cube's or a spectral image's spectral axis and companion planes
+        # are in its own table (a few kilobytes a row, not for every SELECT * of this view).
+        own = [f"'{table}' AS aiab_table"]
+        return 'SELECT ' + ', '.join(cols + [quoted(c) for c in extras] + own) + f' FROM main."{table}"'
 
     con.execute('CREATE SCHEMA ivoa')
     con.execute('CREATE VIEW ivoa.obscore AS ' + ' UNION ALL '.join(select(t, have) for t, have in members))
@@ -453,6 +456,8 @@ def obscore_view(con, ts, members, ra, dec, index, tindex, private=()):
         if cname in standard:
             _, unit, utype, ucd, description = standard[cname]
             row = [description, 'obscore:' + utype, unit, ucd, 1, 1]
+        elif cname == 'aiab_table':
+            row = ['The table of this service the row is of', None, '', 'meta.id;meta.table', 0, 0]
         else:
             row = con.execute(f'SELECT description, utype, unit, ucd, 0, 0 FROM {ts}.columns '
                               f'WHERE table_name = ? AND column_name = ?',

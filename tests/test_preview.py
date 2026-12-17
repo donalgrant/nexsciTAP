@@ -87,9 +87,9 @@ def test_a_large_image_is_read_in_pieces_and_whole_numbers_with_blanks_work(monk
 
 
 def test_what_cannot_be_pictured_is_refused(monkeypatch):
-    cube = _file(np.zeros((3, 8, 8), dtype='>f4'))
-    with pytest.raises(cutout.CutoutError, match='two-dimensional'):
-        preview.render(_reader(cube), 0)
+    four = _file(np.zeros((2, 3, 8, 8), dtype='>f4'))
+    with pytest.raises(cutout.CutoutError, match='two-dimensional image or a cube'):
+        preview.render(_reader(four), 0)
     data = _file(np.zeros((64, 64), dtype='>f4'))
     monkeypatch.setenv('PREVIEW_BYTES', '1000')
     with pytest.raises(cutout.CutoutError, match='at most') as e:
@@ -190,3 +190,13 @@ def test_a_picture_is_named_as_a_png_file():
     assert preview.file_name('https://x/a/b.fits.gz', 2, 128) == 'b_hdu2_thumbnail.png'
     assert preview.file_name('https://x/a/odd name".fits', None, 64) == 'odd_name__preview64.png'
     assert preview.file_name('', 0, 1024) == 'image_preview1024.png'
+
+
+def test_a_cube_is_pictured_by_the_median_of_a_few_planes():
+    planes = np.zeros((20, 8, 8), dtype='>f4')
+    planes[:, :, 4:] = 1.0                          # bright on the right in every plane
+    planes[3] = 100.0                               # one wild plane, which the median ignores
+    png, info = preview.render(_reader(_file(planes)), 0)
+    g, a = _decode(png)
+    assert info['planes'] == 9 and info['read'] == 9 * 8 * 8 * 4
+    assert g[:, 4:].min() > g[:, :4].max() and a.all()

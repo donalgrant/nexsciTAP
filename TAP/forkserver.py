@@ -946,6 +946,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         try:
             ident, region = cutout.request(pairs)
+            band = cutout.band_of(pairs)
         except cutout.CutoutError as e:
             return refuse(str(e), e.status)
 
@@ -971,11 +972,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return refuse('The image could not be looked up.  Try again shortly.', 503)
             if row is None:
                 return refuse('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
-            address, s_region, hdu = row
+            address, s_region, hdu = row[:3]
+            more = self._image_more(row)
 
             if cutout._BAD_IN_URL.search(address or ''):
                 return refuse('The image has no address this service can give.', 404)
-            if region is None:                      # the whole image:  it has an address already
+            if band is not None and more.get('em_min') is not None and more.get('em_max') is not None \
+                    and (band[1] < more['em_min'] or band[0] > more['em_max']):
+                self.send_response(204)             # SODA:  the band and the image have nothing in common
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return log_query(self.command, '/soda/sync', client, started, 0, None, False, sent=0, note={'q': asked})
+            if region is None and (band is None or more.get('dataproduct_type') != 'cube'):
+                # the whole image:  it has an address already
                 self.send_response(303)
                 self.send_header('Location', address)
                 self.send_header('Content-Length', '0')
@@ -986,7 +995,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             corners = footprint.corners_of(s_region)
             read = None
             try:
-                if corners and not cutout.meets(region, corners):
+                if region is not None and corners and not cutout.meets(region, corners):
                     raise cutout.Nothing()
                 if not self._admit_image():
                     raise cutout.CutoutError('This service is making as many cutouts and previews as it makes at once.  Try again shortly.', 503)
@@ -994,7 +1003,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise cutout.CutoutError('No image of this service has that ID (the obs_publisher_did of ivoa.obscore).', 404)
                 read, _ = cutout.reader(address, self.own_hosts, served=self._table_served)
                 self._out_of_time('/soda/sync', client, started, asked, read)
-                body, about = cutout.cut(read, int(hdu or 0), region, address)
+                body, about = cutout.cut(read, int(hdu or 0), region, address, band=band,
+                                         spectral=more.get('spectral'), companions=more.get('companions'))
             except cutout.Nothing:
                 self.send_response(204)             # SODA:  the region and the image have nothing in common
                 self.send_header('Content-Length', '0')
@@ -1597,7 +1607,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conn.close()
 
     def _image(self, ident):
-        """(access_url, s_region, hdu) of the image with this obs_publisher_did in ivoa.obscore, or None."""
+        """
+        (access_url, s_region, hdu, dataproduct_type, em_min, em_max, aiab_table) of the image with this
+        obs_publisher_did in ivoa.obscore, or None.  (The last four are None where the view lacks them.)
+        """
         from TAP import duckdbsupport
         from TAP.configparam import configParam
         info = configParam(self.conf).connectInfo
@@ -1611,17 +1624,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return None
             cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore' AND column_name = 'hdu'")
             hdu = 'hdu' if cursor.fetchone()[0] else '0'
-            cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident])
+            cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'ivoa' AND table_name = 'obscore' AND column_name = 'aiab_table'")
+            own = 'aiab_table' if cursor.fetchone()[0] else 'NULL'
+            ask = f'SELECT access_url, s_region, {hdu}, dataproduct_type, em_min, em_max, {own} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1'
+            cursor.execute(ask, [ident])
             row = cursor.fetchone()
             # An ID that has lost its "#<hdu>":  Firefly's "Prepare Download" writes the ID
             # into the cutout's address without encoding its "#", so what follows it never
             # reaches a server (seen 13 December 2026).  It is then the file's first image.
             if row is None and '#' not in ident:
-                cursor.execute(f'SELECT access_url, s_region, {hdu} FROM ivoa.obscore WHERE obs_publisher_did = ? LIMIT 1', [ident + '#0'])
+                cursor.execute(ask, [ident + '#0'])
                 row = cursor.fetchone()
             return row
         finally:
             conn.close()
+
+    def _image_more(self, row):
+        """
+        {dataproduct_type, em_min, em_max, spectral, companions, sky_wcs} of an image row from `_image`:
+        the last three from the collection's own table (a few kilobytes, not in ivoa.obscore), where it
+        has them.  Through the person's own connection, so a table they may not see gives nothing.
+        """
+        out = {'dataproduct_type': row[3] if len(row) > 3 else None,
+               'em_min': row[4] if len(row) > 4 else None, 'em_max': row[5] if len(row) > 5 else None}
+        table = row[6] if len(row) > 6 else None
+        if not table or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', str(table)):
+            return out
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        conn = duckdbsupport.connect(configParam(self.conf).connectInfo)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT column_name FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ? "
+                           "AND column_name IN ('spectral', 'companions', 'sky_wcs')", [table])
+            cols = [c[0] for c in cursor.fetchall()]
+            if cols:
+                cursor.execute(f'SELECT {", ".join(cols)} FROM main."{table}" WHERE access_url = ? AND hdu = ? LIMIT 1', [row[0], row[2]])
+                got = cursor.fetchone()
+                if got:
+                    out.update(zip(cols, got))
+        except Exception as e:
+            sys.stderr.write(f'image: its spectral axis was not looked up: {e!r}\n')
+        finally:
+            conn.close()
+        return out
 
     def _data(self, rel, body=True):
         """
