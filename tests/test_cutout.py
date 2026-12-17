@@ -478,7 +478,11 @@ def test_few_cutouts_and_previews_are_made_at_once(tmp_path, monkeypatch):
     places = tmp_path / 'clients-images'
     places.mkdir()
     monkeypatch.setenv('IMAGE_LIMIT', '2')
-    (places / str(os.getppid())).write_text('')          # one being made by a process that lives
+    # One being made by a process that lives:  a child of this one.  (Not this process's parent, which, when the
+    # tests are started in the background, may be the system's first process, which no user may signal.)
+    import subprocess
+    living = subprocess.Popen(['sleep', '60'])
+    (places / str(living.pid)).write_text('')
     (places / '999999999').write_text('')                # and one left by a process that is gone
     first = Request()
     assert forkserver.Handler._admit_image(first) and not (places / '999999999').exists()
@@ -487,3 +491,5 @@ def test_few_cutouts_and_previews_are_made_at_once(tmp_path, monkeypatch):
     assert not forkserver.Handler._admit_image(Request())
     monkeypatch.setenv('IMAGE_LIMIT', '0')
     assert forkserver.Handler._admit_image(Request())    # no limit
+    living.kill()
+    living.wait()
