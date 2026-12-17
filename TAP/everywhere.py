@@ -226,6 +226,10 @@ def _one(cursor, table, cols, vector, lon, lat, radius):
     try:
         cursor.execute(f'SELECT count(*) FROM "{table}" WHERE {where}')
         entry['n'] = int(cursor.fetchone()[0])
+        if images and entry['n'] and 'spectral' in cols:
+            # Spectral images or cubes here:  a spectrum at this place can be had (/spectrum, TAP/spectrum.py).
+            cursor.execute(f'SELECT count(*) FROM "{table}" WHERE {where} AND spectral IS NOT NULL')
+            entry['spectra'] = bool(cursor.fetchone()[0])
         if not entry['n']:
             entry['nearest'] = None
             # Outward, doubling.  A step with nothing in it costs little (the index rules it out), and the

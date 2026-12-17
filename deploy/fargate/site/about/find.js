@@ -19,6 +19,12 @@
     function firefly(adql) {
         return '/firefly/?api=tap&service=' + encodeURIComponent('http://localhost/TAP') + '&adql=' + encodeURIComponent(adql) + '&execute=true';
     }
+    // A spectrum at the place, in Firefly's spectrum viewer:  its server fetches it from the service beside it.
+    function spectrum(table, ra, dec) {
+        var source = 'http://localhost/spectrum?POS=' + encodeURIComponent(ra.toFixed(7) + ' ' + dec.toFixed(7)) + '&TABLE=' + encodeURIComponent(table);
+        var request = {id: 'IpacTableFromSource', source: source, tbl_id: 'spectrum-' + table, META_INFO: {title: 'Spectrum:  ' + table}};
+        return '/firefly/?__action=table.search&request=' + encodeURIComponent(JSON.stringify(request));
+    }
     function nothing(t) {
         if (t.n === null) return 'Could not be searched just now.  Try again shortly.';
         var what = t.kind === 'images' ? 'image' : 'source';
@@ -68,6 +74,12 @@
                 says.textContent = t.kind === 'images' ? count(t.n, 'image covers it', 'images cover it') : count(t.n, 'source', 'sources');
                 link.href = firefly(t.adql); link.target = '_blank'; link.rel = 'noopener';
                 open.appendChild(link);
+                if (t.spectra === true) {
+                    var sp = el('a', 'Spectrum here');
+                    sp.href = spectrum(t.table, a.ra, a.dec); sp.target = '_blank'; sp.rel = 'noopener';
+                    sp.title = 'A spectrum at this place, from every image that covers it:  aperture photometry, one point an image.';
+                    open.appendChild(el('br')); open.appendChild(sp);
+                }
                 [name, says, open].forEach(function (c) { tr.appendChild(c); });
                 body.appendChild(tr);
             });

@@ -1105,6 +1105,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return refuse(f'RADIUS is the aperture in arcseconds (above 0, at most 120);  MAXREC the images to read (1 to {spm.MOST_IMAGES}).', 400)
         collections = given.get('COLLECTION', [])[:20]
         ident = (given.get('ID') or [None])[0]
+        tables = [t for t in given.get('TABLE', [])[:20] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', t)]
 
         if HARD_LIMIT > 0:
             signal.alarm(min(HARD_LIMIT, 600))
@@ -1115,7 +1116,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self._over_volume(client):
                 return
             try:
-                rows = self._spectral_rows(ra, dec, collections, ident, band, most)
+                rows = self._spectral_rows(ra, dec, collections, ident, band, most, tables)
             except Exception as e:
                 sys.stderr.write(f'spectrum: the images were not looked up: {e!r}\n')
                 return refuse('The images could not be looked up.  Try again shortly.', 503)
@@ -1158,6 +1159,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if band:
                 points = [q for q in points if band[0] <= q['wave'] <= band[1]]
             said = []
+            # A point whose aperture lost pixels to a flag (a saturated core, a cosmic ray) reads low, and on a
+            # plot looks like an absorption line:  left out unless asked for (PARTIAL=keep), and counted.
+            if (given.get('PARTIAL') or [''])[0].lower() != 'keep':
+                partial = [q for q in points if q.get('partial')]
+                if partial:
+                    points = [q for q in points if not q.get('partial')]
+                    said.append(f'{len(partial)} point(s) whose aperture had flagged pixels are left out (PARTIAL=keep gives them, marked).')
             if not rows:
                 said.append('No spectral image or cube that this service holds covers this position.')
             if failed:
@@ -1193,7 +1201,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sys.stderr.write(f'spectrum: {row.get("obs_publisher_did")}: {e!r}\n')
             return [], 'failed'
 
-    def _spectral_rows(self, ra, dec, collections, ident, band, most):
+    def _spectral_kinds(self, found):
+        """{ID: 'spectral image' or 'cube'} of the rows of DataLink's `found` whose own table keeps a spectral axis."""
+        from TAP import duckdbsupport
+        from TAP.configparam import configParam
+        tables = {}
+        for ident, row in found.items():
+            table = row[11] if len(row) > 11 else None
+            if table and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', str(table)):
+                tables.setdefault(table, []).append(ident)
+        if not tables:
+            return {}
+        out = {}
+        conn = duckdbsupport.connect(configParam(self.conf).connectInfo)
+        try:
+            cursor = conn.cursor()
+            for table, ids in tables.items():
+                cursor.execute("SELECT count(*) FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ? AND column_name = 'spectral'", [table])
+                if not cursor.fetchone()[0]:
+                    continue
+                cursor.execute(f'SELECT obs_publisher_did, spectral FROM main."{table}" WHERE spectral IS NOT NULL AND obs_publisher_did IN '
+                               f'({", ".join("?" for _ in ids)})', ids)
+                for ident, kept in cursor.fetchall():
+                    try:
+                        out[ident] = json.loads(kept).get('kind')
+                    except (ValueError, AttributeError):
+                        pass
+        except Exception as e:
+            sys.stderr.write(f'links: spectral axes not looked up: {e!r}\n')
+        finally:
+            conn.close()
+        return out
+
+    def _spectral_rows(self, ra, dec, collections, ident, band, most, tables=()):
         """
         The spectral images and cubes of ivoa.obscore covering a position, as this person may see them,
         newest first:  [{obs_publisher_did, access_url, hdu, dataproduct_type, t_min, bunit, spectral,
@@ -1222,6 +1262,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if ident:
                 where.append('obs_publisher_did = ?')
                 args.append(ident)
+            if tables:
+                where.append(f"aiab_table IN ({', '.join('?' for _ in tables)})")
+                args += list(tables)
             if band:
                 where.append('(em_max IS NULL OR em_max >= ?) AND (em_min IS NULL OR em_min <= ?)')
                 args += [band[0], band[1]]
@@ -1321,7 +1364,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sys.stderr.write(f'datalink: the images were not looked up: {e!r}\n')
                 return refuse('The images could not be looked up.  Try again shortly.', 503)
 
-            body = datalink.links(base, idents, found, overflow, public=public, sign=self._sign_or_not())
+            body = datalink.links(base, idents, found, overflow, public=public, sign=self._sign_or_not(), spectra=self._spectral_kinds(found))
             self.send_response(200)
             self.send_header('Content-Type', datalink.CONTENT_TYPE)
             self.send_header('Content-Length', str(len(body)))

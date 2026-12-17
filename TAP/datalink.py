@@ -32,7 +32,7 @@ COLUMN = 'obs_publisher_did'
 
 # The columns of ivoa.obscore a link is made from, in the order `links` takes them.
 NEEDS = ('obs_publisher_did', 'access_url', 'access_format', 'access_estsize', 's_ra', 's_dec', 's_region',
-         'dataproduct_type', 'em_min', 'em_max')
+         'dataproduct_type', 'em_min', 'em_max', 'obs_collection', 'aiab_table')
 
 _FIELDS = (
     ('ID', 'char', 'meta.id;meta.main', '', 'The image asked for'),
@@ -133,7 +133,32 @@ def own_way(address, base, public):
     return base.rstrip('/') + '/data/' + address[len(root):] if address.startswith(root) else address
 
 
-def links(base, idents, found, overflow=False, public=None, sign=None):
+def _spectrum_service(ident, base, key, row, kind):
+    """The service descriptor of a spectrum at a position:  from every spectral image of the collection, or from this cube."""
+    out = [f'  <RESOURCE type="meta" utype="adhoc:service" ID="{ident}" name="spectrum">',
+           '    <DESCRIPTION>A spectrum at a position (POS:  ra dec, degrees), as a Spectrum DM VOTable:  '
+           + ('one point for each image of this collection that covers it, at the wavelength its pixel there records.'
+              if kind == 'spectral image' else 'one point for each plane of this cube.')
+           + '  Aperture photometry at fixed pixels;  RADIUS is the aperture in arcseconds.</DESCRIPTION>',
+           '    ' + _param('accessURL', base + '/spectrum'),
+           '    ' + _param('contentType', 'application/x-votable+xml'),
+           '    <GROUP name="inputParams">']
+    if kind == 'spectral image':
+        out.append('      ' + _param('COLLECTION', str(row[10] or ''), ucd='meta.id;meta.dataset'))
+    else:
+        out.append('      ' + _param('ID', key, ucd='meta.id;meta.dataset'))
+    center = f'{float(row[4])!r} {float(row[5])!r}' if row[4] is not None and row[5] is not None else ''
+    out += [f'      <PARAM name="POS" ucd="pos.eq" unit="deg" datatype="double" arraysize="2" value="{center}">',
+            '        <DESCRIPTION>Right ascension and declination (ICRS) of the position</DESCRIPTION>',
+            '      </PARAM>',
+            '      <PARAM name="RADIUS" ucd="phys.angSize" unit="arcsec" datatype="double" value="">',
+            '        <DESCRIPTION>The aperture\'s radius;  two pixels if not given</DESCRIPTION>',
+            '      </PARAM>',
+            '    </GROUP>', '  </RESOURCE>']
+    return out
+
+
+def links(base, idents, found, overflow=False, public=None, sign=None, spectra=None):
     """
     The links document, as bytes.
 
@@ -142,6 +167,7 @@ def links(base, idents, found, overflow=False, public=None, sign=None):
     overflow  whether more were asked for than are answered
     public    the service's address as the world reaches it, if `base` is another (a portal's own way in):
               the pictures are fetched by a person's browser, not by the portal, and are named by this one
+    spectra   {ID: 'spectral image' or 'cube'} of those that give a spectrum at a position (/spectrum)
     sign      a function of an ID giving a signature that lets the pictures of that image be had by
               whoever holds their address, for a while (Handler._preview_sig):  a portal's download job
               fetches them from inside the task with nobody named (seen 13 December 2026)
@@ -169,6 +195,13 @@ def links(base, idents, found, overflow=False, public=None, sign=None):
         services.append(_cutout_service(name, base, ident, row))
         rows.append(_row((ident, None, name, None, f'A part of the {kind}, in its own pixels' + (' and planes' if kind == 'cube' else ''),
                           '#cutout', None, 'application/fits', None, '#' + kind, 'false', 'true')))
+        spectral = (spectra or {}).get(ident)
+        if spectral in ('spectral image', 'cube'):
+            name = 'spectrum%d' % (len(services) + 1)
+            services.append(_spectrum_service(name, base, ident, row, spectral))
+            rows.append(_row((ident, None, name, None, 'A spectrum at a position, from ' + (
+                'every image of this collection there' if spectral == 'spectral image' else 'this cube'),
+                '#auxiliary', None, 'application/x-votable+xml', None, '#spectrum', 'false', 'true')))
 
     out = ['<?xml version="1.0" encoding="utf-8"?>',
            '<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">',

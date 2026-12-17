@@ -123,7 +123,7 @@ def votable(r):
 
 def test_each_image_is_one_point_at_its_pixel_s_wavelength(service):
     base, rows, where = service
-    r = requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'COLLECTION': 'SPEC'}, headers=tpp.ANON, timeout=60)
+    r = requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'COLLECTION': 'SPEC', 'PARTIAL': 'keep'}, headers=tpp.ANON, timeout=60)
     t, said, raw = votable(r)
     assert len(t) == len(SHIFTS) and said == []
     assert raw.utype == 'spec:Spectrum' and {f.utype for f in raw.fields} >= {'spec:Data.SpectralAxis.Value', 'spec:Data.FluxAxis.Value'}
@@ -142,9 +142,11 @@ def test_each_image_is_one_point_at_its_pixel_s_wavelength(service):
 
 def test_a_flagged_pixel_is_left_out_and_the_point_marked(service):
     base, rows, where = service
-    t, _, _ = votable(requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'COLLECTION': 'SPEC'}, headers=tpp.ANON, timeout=60))
+    t, _, _ = votable(requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'COLLECTION': 'SPEC', 'PARTIAL': 'keep'}, headers=tpp.ANON, timeout=60))
     hot = t[t['partial']]
     assert len(hot) == 1 and abs(hot['flux'][0]) < 1e-6 and int(hot['flags'][0]) & 1024
+    plain, said, _ = votable(requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'COLLECTION': 'SPEC'}, headers=tpp.ANON, timeout=60))
+    assert len(plain) == len(SHIFTS) - 1 and not plain['partial'].any() and any('1 point(s)' in s for s in said)
 
 
 def test_band_narrows_the_points(service):
@@ -159,7 +161,7 @@ def test_band_narrows_the_points(service):
 def test_a_private_collection_s_points_go_to_its_group_only(service):
     base, rows, where = service
     for who, n in ((tpp.MEMBER, 2 * len(SHIFTS)), (tpp.OUTSIDER, len(SHIFTS)), (tpp.ANON, len(SHIFTS)), (tpp.PORTAL_NOBODY, len(SHIFTS))):
-        t, _, _ = votable(requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}'}, headers=who, timeout=60))
+        t, _, _ = votable(requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'PARTIAL': 'keep'}, headers=who, timeout=60))
         assert len(t) == n, who
         if n == len(SHIFTS):
             assert not any('secret' in str(i) for i in t['image'])
@@ -184,3 +186,15 @@ def test_the_aperture_is_given_in_arcseconds(service):
     t, _, _ = votable(requests.get(base + '/spectrum', params={'POS': f'{RA} {DEC}', 'COLLECTION': 'SPEC', 'RADIUS': '3'},
                                    headers=tpp.ANON, timeout=60))
     assert set(t['npix']) <= {1, 2, 3, 4, 5}                                          # 3 arcsec is half a pixel
+
+
+def test_the_links_of_a_spectral_image_offer_a_spectrum_at_a_position(service):
+    base, rows, where = service
+    ident = 'ivo://t/spec?f0.fits#1'
+    text = requests.get(base + '/datalink/links', params={'ID': ident}, headers=tpp.ANON, timeout=30).text
+    assert '#auxiliary' in text and 'name="spectrum"' in text and '/spectrum' in text
+    assert 'name="COLLECTION"' in text and 'value="SPEC"' in text and 'name="POS"' in text
+    secret = 'ivo://t/secret?f0.fits#1'
+    assert '#auxiliary' in requests.get(base + '/datalink/links', params={'ID': secret}, headers=tpp.MEMBER, timeout=30).text
+    outsider = requests.get(base + '/datalink/links', params={'ID': secret}, headers=tpp.OUTSIDER, timeout=30).text
+    assert 'NotFoundFault' in outsider and 'spectrum' not in outsider.split('NotFoundFault', 1)[1]

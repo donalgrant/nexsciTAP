@@ -708,7 +708,10 @@ def geometry(h, shape):
     # The diagonal of nx by ny pixels at this scale against the diameter found from the corners.
     # Projection stretches a large image a little;  a wrong coordinate system misses by far more.
     want = math.hypot(nx, ny) * scale / 3600
-    if not 0.8 < fov / want < 1.25:
+    # A HEALPix tile in its own projection (HPX:  SPHEREx's all-sky cube) is a rhombus that the projection
+    # stretches away from the equator:  its corners span up to a third more than its center's scale says.
+    lo, hi = (0.6, 1.6) if str(h.get('CTYPE1', ''))[-3:].upper() in ('HPX', 'XPH') else (0.8, 1.25)
+    if not lo < fov / want < hi:
         raise Problem('geometry', f'Its corners span {fov:.4g} degrees, where {nx} by {ny} pixels of {scale:.4g} arcsec span {want:.4g}.')
     try:
         cards = w.to_header(relax=True)
