@@ -1080,6 +1080,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for k, v in pairs:
             if v is not None and v.strip():
                 given.setdefault(k.upper(), []).append(v.strip())
+        if given.get('ID') and not given.get('POS'):
+            return self._stored_spectrum(given, pairs, client, started, asked, refuse)
         try:
             pos = (given.get('POS') or [''])[0].replace(',', ' ').split()
             if pos and pos[0].upper() == 'CIRCLE':
@@ -1192,6 +1194,77 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           note={'q': asked, 'points': len(points), 'images': len(rows), 'failed': failed, 'read': total['read']})
         finally:
             self._release()
+
+    def _stored_spectrum(self, given, pairs, client, started, asked, refuse):
+        """/spectrum?ID=:  one stored 1-D spectrum (dataproduct_type spectrum) as a Spectrum DM VOTable."""
+        from TAP import cutout, spectrum as spm
+        ident = given['ID'][0]
+        try:
+            band = cutout.band_of(pairs)
+        except cutout.CutoutError as e:
+            return refuse(str(e), 400)
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        read = None
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                row = self._image(ident)
+                more = self._image_more(row) if row else {}
+            except Exception as e:
+                sys.stderr.write(f'spectrum: not looked up: {e!r}\n')
+                return refuse('The spectrum could not be looked up.  Try again shortly.', 503)
+            if not row or more.get('dataproduct_type') != 'spectrum' or not more.get('spectral') or not more.get('companions'):
+                return refuse('No spectrum of this service has that ID (the obs_publisher_did of ivoa.obscore).  '
+                              'A spectrum at a position is asked for with POS.', 404)
+            kept = json.loads(more['spectral'])
+            source = kept.get('source') or ''
+            # The file:  this service's own only if it is in the folder of the table the row was just read
+            # from, through this person's connection (a stored spectrum's access_url is its /spectrum
+            # address, not its file's, so the check by access_url does not apply);  or another archive's.
+            own = next((source[len(p):] for host in self.own_hosts for p in (f'https://{host}/data/', f'http://{host}/data/')
+                        if source.startswith(p)), None)
+            table = row[6] if len(row) > 6 else None
+            if cutout._BAD_IN_URL.search(source) or (own is not None and own.split('/', 1)[0] != table) \
+                    or (own is None and not source.startswith(('https://', 'http://'))):
+                return refuse('This spectrum\'s file cannot be read.', 404)
+            r = {'hdu': row[2], 'spectral': more['spectral'], 'companions': more['companions'], 'obs_publisher_did': ident, 't_min': None}
+            try:
+                read, _ = cutout.reader(source, self.own_hosts, served=self._table_served)
+                points, bad = spm.from_table(read, r, keep_bad=(given.get('PARTIAL') or [''])[0].lower() == 'keep')
+            except (cutout.CutoutError, spm.SpectrumError) as e:
+                return refuse(str(e), e.status)
+            if band:
+                points = [q for q in points if band[0] <= q['wave'] <= band[1]]
+            said = [f'{bad} point(s) its mask marks not to use are left out (PARTIAL=keep gives them, marked).'] if bad and (given.get('PARTIAL') or [''])[0].lower() != 'keep' else []
+            ra, dec = self._center_of(ident)
+            body = spm.votable(points, ra, dec, spm.STORED.format(source=source.rsplit('/', 1)[-1], hdu=row[2]), said)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-votable+xml')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            sent = 0
+            try:
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent + getattr(read, 'count', 0))
+                log_query(self.command, '/spectrum', client, started, 0, None, False, sent=sent,
+                          note={'q': asked, 'points': len(points), 'read': getattr(read, 'count', 0)})
+        finally:
+            self._release()
+
+    def _center_of(self, ident):
+        """(s_ra, s_dec) of a row of ivoa.obscore, or (None, None)."""
+        found = self._images([ident], ('obs_publisher_did', 's_ra', 's_dec'))
+        row = found.get(ident)
+        return (row[1], row[2]) if row else (None, None)
 
     @staticmethod
     def _spectrum_one(one, row):

@@ -42,6 +42,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))      # (TAP/spectral.py)
@@ -50,6 +51,7 @@ import zlib
 
 BLOCK = 2880
 MAX_HDUS = 500
+WHOLE_HDUS = 50000                  # units of a file read whole (for 1-D spectra:  Euclid's hold thousands)
 # A gzipped file cannot be read in part:  it is fetched whole and opened in memory, and neither its
 # packed size nor what it opens to may pass this.  (The gzipped images of COSMOS are a few megabytes.)
 GZIP_LIMIT = 256 * 1024 ** 2
@@ -494,8 +496,18 @@ def _gunzip(packed, most):
     return b''.join(out)
 
 
-def headers_of(source, f):
-    """[(hdu index, header, where its data start, bytes of data)] for every header-data unit of one file."""
+def headers_of(source, f, whole=False):
+    """
+    [(hdu index, header, where its data start, bytes of data)] for every header-data unit of one file.
+    With `whole`, a file of at most FILE_BYTES is read in one request and walked in memory, which allows
+    many more units (WHOLE_HDUS):  a file of 1-D spectra holds thousands, each a request otherwise.
+    """
+    most_units = MAX_HDUS
+    if whole and not f['name'].lower().endswith('.gz'):
+        got = source.read(f, 0, FILE_BYTES - 1)
+        if len(got) < FILE_BYTES:
+            read, size, most_units = (lambda a, b: got[a:b + 1]), len(got), WHOLE_HDUS
+            return _walk(read, size, most_units, f)
     if f['name'].lower().endswith('.gz'):
         over = Problem('fits', f'A gzipped file can only be read whole, and this one is over {GZIP_LIMIT // 1024 ** 2:,} MB.  Give it uncompressed.')
         if f['size'] and f['size'] > GZIP_LIMIT:
@@ -507,8 +519,12 @@ def headers_of(source, f):
         read, size = (lambda a, b: whole[a:b + 1]), len(whole)
     else:
         read, size = (lambda a, b: source.read(f, a, b)), None
+    return _walk(read, size, most_units, f)
+
+
+def _walk(read, size, most_units, f):
     out, offset = [], 0
-    while len(out) < MAX_HDUS:
+    while len(out) < most_units:
         size = size if size is not None else f.get('size')
         if out and size is not None and offset >= size:
             break
@@ -756,7 +772,7 @@ def _first(keys, *headers):
 def rows_of(source, f, settings):
     """The rows of one file (one for each image in it), and its warnings."""
     from TAP import spectral as sp
-    units = headers_of(source, f)
+    units = headers_of(source, f, whole=bool(settings.get('spectrum')))
     primary = units[0][1]
     kw = settings['keywords']
     rows, notes, cube, bare = [], [], None, None
@@ -851,12 +867,131 @@ def rows_of(source, f, settings):
             row[k] = v
         row['obs_publisher_did'] = f"ivo://{settings['authority']}/{settings['collection']}?{f['name']}#{index}"
         rows.append(row)
+    if settings.get('spectrum'):
+        rows += _spectra_of(source, f, units, settings)
     if not rows:
-        raise cube or bare or Problem('image', 'It holds no two-dimensional image.')
+        raise cube or bare or Problem('image', 'It holds no two-dimensional image' + (' and no spectrum the mapping names.' if settings.get('spectrum') else '.'))
     for r in rows:
-        r['access_estsize'] = round(f['size'] / 1000) if f.get('size') else None
+        if r['dataproduct_type'] != 'spectrum':         # (a spectrum's is its own table's, not its file's)
+            r['access_estsize'] = round(f['size'] / 1000) if f.get('size') else None
         r['file_etag'] = f.get('etag') or None
     return rows, notes
+
+
+# --- one-dimensional spectra -----------------------------------------------------------------------------
+
+def _position(h, units, primary):
+    """(ra, dec) of a spectrum:  from its own header, a sibling's whose EXTNAME has the same first part ("46_META"
+    for "46_COMBINED1D_SIGNAL", as Euclid's files have them), or the primary header."""
+    prefix = str(h.get('EXTNAME', '')).split('_', 1)[0]
+    siblings = [u[1] for u in units if prefix and str(u[1].get('EXTNAME', '')).split('_', 1)[0] == prefix and u[1] is not h]
+    for hh in [h] + siblings + [primary]:
+        for a, d in POSITION_KEYS:
+            try:
+                ra, dec = float(hh[a]), float(hh[d])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(ra) and math.isfinite(dec) and -90 <= dec <= 90:
+                return ra % 360, dec
+    return None
+
+
+def _square(ra, dec, r):
+    """A square about a position, its half-side r degrees:  a spectrum's aperture as a four-corner footprint."""
+    c = max(math.cos(math.radians(dec)), 1e-6)
+    return [((ra + dx * r / c) % 360, max(-90.0, min(90.0, dec + dy * r))) for dx, dy in ((-1, -1), (-1, 1), (1, 1), (1, -1))]
+
+
+def _spectra_of(source, f, units, settings):
+    """The rows of the 1-D spectra of a file:  binary tables whose EXTNAME the mapping's "spectrum" names."""
+    import numpy as np
+    from astropy import units as u
+    spec = settings['spectrum']
+    kw = settings['keywords']
+    primary = units[0][1]
+    rows = []
+    # Where each unit's header starts:  so that a spectrum is read later with no walk over the units before it.
+    heads = {u[0]: (0 if i == 0 else units[i - 1][2] + units[i - 1][3]) for i, u in enumerate(units)}
+    for index, h, start, nbytes in units:
+        name = str(h.get('EXTNAME', '')).strip()
+        if str(h.get('XTENSION', '')).strip() != 'BINTABLE' or not spec['hdu_re'].search(name):
+            continue
+        if nbytes > TABLE_BYTES * 8 or int(h.get('PCOUNT', 0) or 0):
+            raise Problem('spectral', f'The spectrum {name} is over {TABLE_BYTES * 8 // 1024 ** 2} MB, or has data of variable length.')
+        cols = {str(h.get(f'TTYPE{i}', '')).strip(): i for i in range(1, int(h.get('TFIELDS', 0)) + 1)}
+        for role in ('wave', 'flux', 'error', 'mask'):
+            if spec.get(role) and spec[role] not in cols:
+                raise Problem('spectral', f'The spectrum {name} has no column {spec[role]} ({role});  it has ' + ', '.join(list(cols)[:20]))
+        t = _tables(_Units([(index, h, start, nbytes)], units.read), {name}).get(name)
+        raw = units.read(start, start + nbytes - 1) if nbytes else b''
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            from astropy.io import fits
+            data = fits.BinTableHDU.fromstring(h.tostring().encode('ascii') + raw + b'\0' * (-len(raw) % BLOCK)).data
+        wave = np.asarray(data[spec['wave']], dtype=float).ravel()
+        wunit = str(h.get(f"TUNIT{cols[spec['wave']]}", '') or spec.get('wave_unit') or 'Angstrom').strip()
+        from TAP import spectral as sp
+        try:
+            meters = sp._meters(wave, wunit)
+        except sp.NotSpectral as e:
+            raise Problem('spectral', f'The spectrum {name}:  {e}')
+        good = np.isfinite(meters) & (meters > 0)
+        if spec.get('mask'):
+            m = np.asarray(data[spec['mask']]).ravel().astype(np.int64)
+            good &= (m & spec['mask_bad']) == 0 if spec.get('mask_bad') else m == 0
+        if not good.any():
+            continue                                    # a spectrum with no good point:  left out, as Euclid's empty ones
+        where = _position(h, units, primary)
+        if where is None:
+            raise Problem('spectral', f'The spectrum {name} has no position in its header, its sibling\'s or the primary\'s '
+                                      '(' + ', '.join(a + '/' + d for a, d in POSITION_KEYS) + ').')
+        ra, dec = where
+        r = spec.get('aperture', 1.0) / 3600
+        corners = _square(ra, dec, r)
+        stem = re.sub(FITS_NAME, '', f['name'])
+        did = f"ivo://{settings['authority']}/{settings['collection']}?{f['name']}#{index}"
+        lo, hi = float(meters[good].min()), float(meters[good].max())
+        step = np.median(np.abs(np.diff(np.sort(meters[good])))) if good.sum() > 1 else None
+        scale = spec.get('scale')
+        if isinstance(scale, str):
+            scale = h.get(scale, primary.get(scale))
+        funit = str(h.get(f"TUNIT{cols[spec['flux']]}", '') or spec.get('flux_unit') or '').strip()
+        kept = {'kind': 'spectrum', 'wave': spec['wave'], 'flux': spec['flux'], 'error': spec.get('error'),
+                'error_is': spec.get('error_is', 'sigma'), 'mask': spec.get('mask'), 'mask_bad': spec.get('mask_bad'),
+                'wave_unit': wunit, 'flux_unit': funit,
+                'scale': float(scale) if isinstance(scale, (int, float)) and math.isfinite(float(scale)) else None,
+                'source': source.url(f, settings.get('base_url'))}
+        row = {
+            'obs_collection': settings['collection'], 'obs_id': f"{_first(kw['obs_id'], primary) or stem}:{name}",
+            'dataproduct_type': 'spectrum', 'calib_level': settings['calib_level'],
+            'target_name': _first(kw['target_name'], h, primary) or name,
+            'ra': ra, 'dec': dec, 's_ra': ra, 's_dec': dec, 's_fov': 2 * r,
+            's_region': 'POLYGON ICRS ' + ' '.join(f'{a:.7f} {b:.7f}' for a, b in corners),
+            's_xel1': 1, 's_xel2': 1, 's_pixel_scale': None, 't_min': _mjd(_first(kw['t_min'], h, primary)),
+            't_max': _mjd(_first(kw['t_max'], h, primary)), 't_exptime': None, 't_xel': None,
+            'em_min': lo, 'em_max': hi, 'em_res_power': None, 'em_xel': int(good.sum()), 'pol_xel': 0,
+            'o_ucd': 'phot.flux.density', 'facility_name': _first(kw['facility_name'], primary, h),
+            'instrument_name': _first(kw['instrument_name'], primary, h), 'filter': None, 'bunit': funit or None,
+            'access_url': (f"{settings['service_url']}/spectrum?ID={urllib.parse.quote(did, safe='')}" if settings.get('service_url')
+                           else source.url(f, settings.get('base_url'))),
+            'access_format': 'application/x-votable+xml' if settings.get('service_url') else 'application/fits',
+            'access_estsize': max(1, round(nbytes / 1000)), 'hdu': index, 'file': f['name'], 'file_etag': f.get('etag') or None,
+            'distortion_dropped': 0, 'sky_wcs': None, 'spectral': json.dumps(kept, separators=(',', ':')),
+            'companions': json.dumps({'layout': {str(index): {'start': start, 'bytes': nbytes, 'rows': int(h.get('NAXIS2', 0)),
+                                                              'head': heads[index],
+                                                              'rowbytes': int(h.get('NAXIS1', 0))}}}, separators=(',', ':')),
+            'obs_publisher_did': did,
+        }
+        try:
+            exptime = float(_first(kw['t_exptime'], h, primary))
+            row['t_exptime'] = exptime if 0 <= exptime <= EXPTIME_MOST else None
+        except (TypeError, ValueError):
+            pass
+        for k, v in settings['constants'].items():
+            row[k] = v
+        _ = (t, step, u)
+        rows.append(row)
+    return rows
 
 
 # --- the collection ------------------------------------------------------------------------------------
@@ -870,7 +1005,7 @@ def _mapping_value(what, v):
     raise SystemExit(f'In the mapping, {what} must be a number or a piece of plain text of at most {MAPPING_TEXT} characters.')
 
 
-def settings_from(collection, calib_level=2, mapping=None, base_url=None, authority='aiab'):
+def settings_from(collection, calib_level=2, mapping=None, base_url=None, authority='aiab', service_url=None):
     mapping = {} if mapping is None else mapping
     if not isinstance(mapping, dict):
         raise SystemExit('The mapping must be a JSON object with "keywords", "constants" and "bands".')
@@ -906,7 +1041,52 @@ def settings_from(collection, calib_level=2, mapping=None, base_url=None, author
     if int(calib_level) not in (0, 1, 2, 3, 4):
         raise SystemExit('The calibration level is 0 to 4.')
     return {'collection': collection, 'calib_level': int(calib_level), 'keywords': keywords, 'bands': bands,
-            'constants': constants, 'base_url': base_url, 'authority': authority}
+            'constants': constants, 'base_url': base_url, 'authority': authority,
+            'spectrum': _spectrum_settings(mapping.get('spectrum')), 'service_url': (service_url or '').rstrip('/') or None}
+
+
+# What a mapping's "spectrum" may say:  which binary tables of a file are 1-D spectra (by EXTNAME), and
+# their columns.  Without it no table is taken for a spectrum:  SPHEREx's own lookup tables and PSFs
+# would be, by their columns.
+SPECTRUM_KEYS = {'hdu': 'a regular expression that the EXTNAME of a spectrum\'s table matches',
+                 'wave': 'the wavelength (or frequency) column', 'flux': 'the flux column',
+                 'error': 'the error column', 'error_is': 'what the error column is:  sigma, variance or ivar',
+                 'mask': 'a mask column:  a row whose mask has a bit of mask_bad is left out',
+                 'mask_bad': 'the bits of the mask that mark a point not to use (any bit, if not given)', 'scale': 'a number, or a header keyword, the flux is multiplied by',
+                 'flux_unit': 'the flux unit, if the column has none', 'wave_unit': 'the wavelength unit, if the column has none',
+                 'aperture': 'the radius of the aperture or fiber, arcseconds (1 if not given)'}
+POSITION_KEYS = (('RA_OBJ', 'DEC_OBJ'), ('RA_TARG', 'DEC_TARG'), ('OBJRA', 'OBJDEC'), ('PLUG_RA', 'PLUG_DEC'),
+                 ('RA', 'DEC'), ('RA_TARGET', 'DEC_TARGET'))
+
+
+def _spectrum_settings(given):
+    if given is None:
+        return None
+    if not isinstance(given, dict) or set(given) - set(SPECTRUM_KEYS) or not {'hdu', 'wave', 'flux'} <= set(given):
+        raise SystemExit('In the mapping, "spectrum" is an object with "hdu", "wave" and "flux", and may have: '
+                         + '; '.join(f'{k} ({v})' for k, v in SPECTRUM_KEYS.items()))
+    out = {}
+    for k, v in given.items():
+        if k == 'mask_bad':
+            if not (isinstance(v, int) and 0 < v < 2 ** 62):
+                raise SystemExit('In the mapping\'s "spectrum", mask_bad is a positive whole number:  the bits that mark a point not to use.')
+            out[k] = v
+            continue
+        if k == 'aperture' or (k == 'scale' and isinstance(v, (int, float))):
+            if not (isinstance(v, (int, float)) and math.isfinite(v) and v > 0):
+                raise SystemExit(f'In the mapping\'s "spectrum", {k} is a positive number.')
+            out[k] = float(v)
+            continue
+        if not isinstance(v, str) or not 0 < len(v) <= 120 or not v.isprintable():
+            raise SystemExit(f'In the mapping\'s "spectrum", {k} is a piece of text of at most 120 characters.')
+        out[k] = v
+    try:
+        out['hdu_re'] = re.compile(out['hdu'])
+    except re.error:
+        raise SystemExit('In the mapping\'s "spectrum", hdu is not a regular expression.')
+    if out.get('error_is', 'sigma') not in ('sigma', 'variance', 'ivar'):
+        raise SystemExit('In the mapping\'s "spectrum", error_is is sigma, variance or ivar.')
+    return out
 
 
 def describe(source, settings, skip_bad=False, workers=8, log=print):

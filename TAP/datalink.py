@@ -129,8 +129,12 @@ def own_way(address, base, public):
     """
     if not address or not public or not base or base.rstrip('/') == public.rstrip('/'):
         return address
-    root = public.rstrip('/') + '/data/'
-    return base.rstrip('/') + '/data/' + address[len(root):] if address.startswith(root) else address
+    # (/spectrum too:  a stored spectrum's address is the service's own, a VOTable made from its file.)
+    for part in ('/data/', '/spectrum?'):
+        root = public.rstrip('/') + part
+        if address.startswith(root):
+            return base.rstrip('/') + part + address[len(root):]
+    return address
 
 
 def _spectrum_service(ident, base, key, row, kind):
@@ -183,8 +187,8 @@ def links(base, idents, found, overflow=False, public=None, sign=None, spectra=N
         kind = _kind(row)
         rows.append(_row((ident, own_way(row[1], base, public), None, None, f'The {kind} file', '#this', None,
                           row[2] or 'application/fits', size, '#' + kind, 'false', 'true')))
-        if cutout.packed(row[1], row[2]):           # a file compressed whole:  the file itself, and nothing made from it
-            continue
+        if cutout.packed(row[1], row[2]) or kind == 'spectrum':
+            continue                                # a file compressed whole, or a spectrum:  itself, and nothing made from it
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
                                    ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
                                     % preview.THUMBNAIL_SIZE)):

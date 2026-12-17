@@ -248,6 +248,62 @@ def from_cube(read, row, ra, dec, radius=APERTURE, annulus=ANNULUS, band=None):
         return [q for q in pool.map(one, planes) if q is not None]
 
 
+def from_table(read, row, keep_bad=False):
+    """
+    The points of a stored 1-D spectrum (a binary table of its file, as the ingest found it):  one a row,
+    its flux times the table's scale, its error from the error column as the mapping says it is.  Rows
+    the mask marks bad are left out, or kept and marked partial with keep_bad.
+    """
+    import numpy as np
+    from astropy.io import fits
+    import warnings
+    from TAP import spectral as sp
+    kept = json.loads(row['spectral'])
+    lay = json.loads(row['companions'])['layout'][str(row['hdu'])]
+    if lay['bytes'] > 32 * 1024 * 1024:
+        raise SpectrumError('This spectrum is larger than this service reads for one.', 413)
+    from TAP import cutout
+    if 'head' in lay:
+        h, length = cutout._header_at(read, int(lay['head']))
+        if int(lay['head']) + length != lay['start']:
+            raise SpectrumError('The spectrum\'s file is not as its table describes it.', 502)
+    else:
+        h, start = cutout.find_hdu(read, int(row['hdu']))
+        if start != lay['start']:
+            raise SpectrumError('The spectrum\'s file is not as its table describes it.', 502)
+    raw = read(lay['start'], lay['start'] + lay['bytes'] - 1) if lay['bytes'] else b''
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        data = fits.BinTableHDU.fromstring(h.tostring().encode('ascii') + raw + b'\0' * (-len(raw) % 2880)).data
+    wave = sp._meters(np.asarray(data[kept['wave']], dtype=float).ravel(), kept.get('wave_unit') or 'Angstrom')
+    scale = kept.get('scale') or 1.0
+    flux = np.asarray(data[kept['flux']], dtype=float).ravel() * scale
+    err = None
+    if kept.get('error'):
+        e = np.asarray(data[kept['error']], dtype=float).ravel()
+        with np.errstate(invalid='ignore', divide='ignore'):
+            err = {'variance': np.sqrt(e), 'ivar': 1 / np.sqrt(e)}.get(kept.get('error_is'), e) * scale
+    bad = np.zeros(len(wave), dtype=bool)
+    mask = None
+    if kept.get('mask'):
+        mask = np.asarray(data[kept['mask']]).ravel().astype(np.int64)
+        bad = (mask & kept['mask_bad']) != 0 if kept.get('mask_bad') else mask != 0
+    bad |= ~np.isfinite(flux) | ~np.isfinite(wave)
+    out = []
+    for i in range(len(wave)):
+        if bad[i] and not keep_bad:
+            continue
+        out.append({'wave': float(wave[i]), 'width': None, 'flux': float(flux[i]),
+                    'err': None if err is None or not np.isfinite(err[i]) else float(err[i]),
+                    'flags': None if mask is None else int(mask[i]), 'partial': bool(bad[i]), 'npix': None,
+                    'x': None, 'y': None, 'mjd': row.get('t_min'), 'image': row['obs_publisher_did'], 'unit': kept.get('flux_unit') or ''})
+    return out, int(bad.sum())
+
+
+STORED = ('A spectrum as this service holds it:  from {source}, the table {hdu} of its file, its flux times the '
+          'table\'s scale, its error from the error column.  Points its mask marks not to use are left out.')
+
+
 # ------------------------------------------------------------------------------------- the answer
 
 _FIELDS = (
@@ -280,6 +336,10 @@ def _cell(v, kind):
     return f'<TD>{escape(str(v))}</TD>'
 
 
+def _number(v):
+    return '' if v is None else repr(float(v))
+
+
 def votable(points, ra, dec, about, warnings_=()):
     """A Spectrum DM 1.1 VOTable of the points (sorted by wavelength), as bytes."""
     points = sorted(points, key=lambda q: q['wave'])
@@ -292,8 +352,8 @@ def votable(points, ra, dec, about, warnings_=()):
         out.append(f'    <INFO name="WARNING" value="{escape(str(w), {chr(34): "&quot;"})}"/>')
     out += [f'    <TABLE name="spectrum" utype="spec:Spectrum">',
             f'      <DESCRIPTION>{escape(about)}</DESCRIPTION>',
-            f'      <PARAM name="ra" datatype="double" unit="deg" ucd="pos.eq.ra" utype="spec:Target.Pos" value="{ra!r}"/>',
-            f'      <PARAM name="dec" datatype="double" unit="deg" ucd="pos.eq.dec" value="{dec!r}"/>']
+            f'      <PARAM name="ra" datatype="double" unit="deg" ucd="pos.eq.ra" utype="spec:Target.Pos" value="{_number(ra)}"/>',
+            f'      <PARAM name="dec" datatype="double" unit="deg" ucd="pos.eq.dec" value="{_number(dec)}"/>']
     for name, kind, u, ucd, utype, text in _FIELDS:
         u = unit if name in ('flux', 'flux_err') else u
         attrs = [f'name="{name}"', f'ID="{name}"', f'datatype="{kind}"']

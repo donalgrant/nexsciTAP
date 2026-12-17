@@ -782,7 +782,8 @@ def images(s3, indir, outdir, work, report, manifest, bucket, home):
         text = s3.get_object(Bucket=listed[0]['bucket'], Key=listed[0]['key'])['Body'].read(20_000_000).decode('utf-8', 'replace')
         source = mit.UrlSource([ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith('#')])
         folder = base = None
-    settings = mit.settings_from(env('COLLECTION') or name, int(env('CALIB_LEVEL', '2')), mapping, base)
+    settings = mit.settings_from(env('COLLECTION') or name, int(env('CALIB_LEVEL', '2')), mapping, base,
+                                 service_url=env('SERVICE_URL') or None)
     rows, about = mit.describe(source, settings, skip_bad=env('SKIP_BAD') == '1')
     report['images'] = {k: about[k] for k in ('files', 'images', 'left_out')}
     report['images']['left_out'] = [short(n, 300) for n in about['left_out'][:200]]
