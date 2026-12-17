@@ -983,8 +983,8 @@ Resources:
         // (capabilities, availability) and to the account page, where one signs in.  A
         // script is challenged, so TOPCAT asks for the token;  a browser is sent to sign in.
         var PROTOCOL = /^\/(TAP|sia|soda|datalink|preview|data|workspace)(\/|$)/;
-        // The two documents a client reads first, at exactly these paths:  "/TAP/sync/capabilities"
-        // is a query to the TAP server (security review of 12 December 2026).
+        // What a client reads first, at exactly these paths:  "/TAP/sync/capabilities" is a query.
+        // And the notice, for the sign-in page:  a 401 makes a browser ask for a password.
         var OPEN = /^\/(TAP|sia|soda|datalink)\/(capabilities|availability)$/;
         async function outside(request) {
             var r = await known(request);
@@ -995,7 +995,7 @@ Resources:
             if (/\.\.|%2e|%2f|%5c|\\|;|\/\//i.test(u)) {
                 return { statusCode: 400, statusDescription: 'Bad Request' };
             }
-            if (OPEN.test(u) || u === '/account' || /^\/(account|about)\//.test(u)) {
+            if (OPEN.test(u) || u === '/account' || /^\/(account|about)\/|^\/workspace\/banner\.json$/.test(u)) {
                 return request;
             }
             if (PROTOCOL.test(u)) {

@@ -112,6 +112,10 @@ CASES = [
     ('131.215.9.9', '/account/session', {':method': 'POST', 'cookie:__Host-aiab_session': SESSION, 'origin': 'https://aiab-account.ipac.caltech.edu'}),  # 37 the account page's own host
     ('131.215.9.9', '/TAP/async', {':method': 'POST', 'authorization': 'Bearer ' + GOOD, 'origin': 'https://evil.caltech.edu'}),            # 38 a token is not a browser's to send
     ('131.215.9.9', '/TAP/async', {':method': 'DELETE', 'cookie:__Host-aiab_session': SESSION, 'origin': 'http://aiab.ipac.caltech.edu'}),  # 39 nearly its own
+    # 16 December 2026:  the sign-in page fetches the notice, and a challenge opened the browser's own password box.
+    ('8.8.8.8', '/workspace/banner.json', {}),                               # 40 outside, the notice
+    ('8.8.8.8', '/workspace/banner.json/../TAP/x', {}),                      # 41 outside, past it
+    ('8.8.8.8', '/workspace/TAP/banner.json', {}),                           # 42 outside, a job's file of that name
 ]
 
 
@@ -120,7 +124,7 @@ def test_with_the_switch_off_nothing_outside_gets_in(tmp_path):
     assert said[0] == ('in', None, None, '134.4.64.176')
     assert said[1] == ('in', 'alice@example.edu', 'hops_team', '131.215.9.9')
     assert said[2][0] == 401
-    for i in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21):
+    for i in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 40, 41, 42):
         assert said[i] == (403, None), (i, said[i])
     assert said[16] == ('in', None, None, '127.0.0.1') and said[22] == ('in', None, None, '127.0.0.1')
     assert said[18] == ('in', None, None, 'panel')
@@ -153,8 +157,9 @@ def test_with_the_switch_on_a_sign_in_lets_a_person_in_from_anywhere(tmp_path):
     assert said[19] == (401, None) and said[20] == (400, None) and said[21] == (400, None)
     assert said[22] == ('in', None, None, '127.0.0.1') and said[24][0] == 401 and said[25] == ('in', None, None, '127.0.0.1')
     # What a client reads before it knows to sign in, and the page where one signs in, are open.
-    for i in (8, 9, 10, 11):
+    for i in (8, 9, 10, 11, 40):
         assert said[i] == ('in', None, None, '8.8.8.8'), (i, said[i])
+    assert said[41] == (400, None) and said[42] == (401, None)
     # A name or groups a client writes itself are never believed.
     assert said[14] == (401, None)
     assert said[16] == ('in', None, None, '127.0.0.1') and said[18] == ('in', None, None, 'panel')
