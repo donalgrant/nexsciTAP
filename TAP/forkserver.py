@@ -689,6 +689,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.rstrip('/') == '/TAP/search-all':
             return self._everywhere(parts.query)
 
+        if path == '/TAP/coverage' or path.startswith('/TAP/coverage/'):
+            return self._coverage(unquote(path[len('/TAP/coverage'):]))
+
         if path == '/TAP' or path.startswith('/TAP/'):
             return self._tap(path[len('/TAP'):], parts.query)
 
@@ -1108,6 +1111,97 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 self._sent(client, sent)
                 log_query(self.command, '/datalink/links', client, started, 0, None, False, sent=sent, note={'q': asked, 'n': len(found)})
+        finally:
+            self._release()
+
+    def _coverage(self, what):
+        """
+        The maps of where each table has data (TAP/coverage.py, made by
+        tools/make_coverage.py), of the tables the person asking may see:
+
+            /TAP/coverage               all of them, in JSON, the pictures within
+            /TAP/coverage/TABLE.png     one picture
+            /TAP/coverage/TABLE.fits    one as a MOC, for Firefly and other programs
+            /TAP/coverage/mocs.csv      a list of those, in the form Firefly reads
+        """
+        if self.command not in ('GET', 'HEAD'):
+            return self.send_error(405)
+        import base64
+        from TAP import coverage, duckdbsupport
+        from TAP.configparam import configParam
+        started = time.time()
+        client = self._client()
+        m = re.fullmatch(r'/([A-Za-z_][A-Za-z0-9_]*)\.(png|fits)', what)
+        if not (m or what in ('', '/', '/mocs.csv')):
+            return self.send_error(404)
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 60))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+            info = configParam(self.conf).connectInfo
+            if str(info.get('dbms', '')).lower() != 'duckdb':
+                return self.send_error(404)
+            try:
+                with open(str(info['db']) + '.coverage') as f:
+                    maps = json.load(f)
+            except (OSError, ValueError, KeyError):
+                maps = {}                                       # none made yet
+            conn = duckdbsupport.connect(info)
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT table_name FROM tap_schema.tables WHERE schema_name = 'main'")
+                seen = {r[0] for r in cursor.fetchall()}
+            finally:
+                conn.close()
+            maps = {t: base for t, base in maps.items() if t in seen}
+
+            def read(table, end):
+                with open(maps[table] + end, 'rb') as f:
+                    return f.read()
+
+            if m:
+                table, end = m.groups()
+                if table not in maps:
+                    return self.send_error(404)
+                body, kind = read(table, '.' + end), {'png': 'image/png', 'fits': 'application/fits'}[end]
+            else:
+                about = {}
+                for table in sorted(maps):
+                    try:
+                        about[table] = json.loads(read(table, '.json'))
+                        about[table]['words'] = coverage.in_words(about[table])
+                        if what != '/mocs.csv':
+                            about[table]['png'] = base64.b64encode(read(table, '.png')).decode()
+                    except (OSError, ValueError):
+                        about.pop(table, None)
+                if what == '/mocs.csv':
+                    rows = ['coverage,waveband,title,order,release,info_url,moc_url']
+                    rows += [f'{100 * a["fraction"]:.4g},,Archive in a Box:  where {t} has data,{a["order"]},,,{t}.fits' for t, a in about.items()]
+                    body, kind = ('\n'.join(rows) + '\n').encode(), 'text/csv'
+                else:
+                    body, kind = json.dumps({'tables': about}, separators=(',', ':')).encode(), 'application/json'
+            self.send_response(200)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')           # (who may see a table can change)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            sent = 0
+            try:
+                if self.command == 'GET':
+                    self.wfile.write(body)
+                    sent = len(body)
+            except OSError:
+                self.close_connection = True
+            finally:
+                self._sent(client, sent)
+                log_query(self.command, '/coverage' + what, client, started, 0, None, False, sent=sent)
+        except Exception as e:
+            sys.stderr.write(f'coverage: {e!r}\n')
+            return self.send_error(503)
         finally:
             self._release()
 

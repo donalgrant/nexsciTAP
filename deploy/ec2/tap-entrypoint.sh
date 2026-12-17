@@ -179,6 +179,18 @@ fi
 mkdir -p /work/TAP
 chown www-data:www-data /work /work/TAP 2>/dev/null || true
 
+# Maps of where on the sky each table has data, for the front page and Firefly
+# (tools/make_coverage.py).  Kept in the work area, so one copy of this container
+# makes each, once for each set of a table's files.  It looks every minute, reads
+# a column of a table that has no map yet, and never holds anything else up.
+if [ "${COVERAGE:-on}" = "on" ]; then
+    ( while true; do
+          as_tap nice -n 19 python /opt/nexsciTAP/tools/make_coverage.py --db /var/lib/tap/catalog.duckdb \
+                 --init-sql-file /opt/tap/s3_init.sql --out /work/TAP/.coverage || true
+          sleep 60
+      done ) &
+fi
+
 # The administrator's notice to users, if the control panel has set one, is
 # copied from the catalog bucket to the work area, where the pages fetch it
 # (banner.py).  Every copy of the container does this, to the same file.

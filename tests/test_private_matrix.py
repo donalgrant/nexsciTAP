@@ -14,6 +14,8 @@ The server is as it is deployed, with a key for the proxy's statements of whom t
 among the askers, and shows nothing.
 """
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -184,7 +186,28 @@ def _p_everywhere(base, who):
     return 'secret' in [t['table'] for t in r.json()['tables']], r.text
 
 
+def _p_coverage(base, who):
+    r = requests.get(base + '/TAP/coverage', headers=who, timeout=60)
+    assert r.status_code == 200 and 'hops' in r.json()['tables'], r.text[:200]
+    return 'secret' in r.json()['tables'], r.text
+
+
+def _p_coverage_list(base, who):
+    r = requests.get(base + '/TAP/coverage/mocs.csv', headers=who, timeout=60)
+    assert r.status_code == 200 and 'hops.fits' in r.text
+    return 'secret' in r.text, r.text
+
+
+def _p_coverage_one(base, who):
+    codes = {requests.get(base + '/TAP/coverage/secret.' + end, headers=who, timeout=60).status_code for end in ('png', 'fits')}
+    assert len(codes) == 1 and codes <= {200, 404}, codes
+    return codes == {200}, ''
+
+
 PROBES = {
+    'the maps of coverage': _p_coverage,
+    "Firefly's list of them": _p_coverage_list,
+    "the private table's own map": _p_coverage_one,
     'the search of every catalog': _p_everywhere,
     'a count of the table': _p_count,
     'TAP_SCHEMA.tables': _p_schema,
@@ -211,7 +234,7 @@ PROBES = {
 # private files are, and the names the catalog gives them.  (The table's own name and the ID are
 # theirs if they sent them, so those are looked for only by the probes that do not send them.)
 NEVER = ('/data/secret/', 'images/secret', 'catalogs/secret', 's3://', 'p.parquet', '_access.json', 'aiab_groups', 'aiab_all')
-UNASKED = ('the search of every catalog', 'TAP_SCHEMA.tables', '/TAP/tables', 'the image search by position', "the image search's menu")
+UNASKED = ('the maps of coverage', "Firefly's list of them", 'the search of every catalog', 'TAP_SCHEMA.tables', '/TAP/tables', 'the image search by position', "the image search's menu")
 
 
 @pytest.fixture(scope='module')
@@ -225,6 +248,8 @@ def private_service(tmp_path_factory):
                'AWS_SECRET_ACCESS_KEY': 'x', 'AWS_DEFAULT_REGION': 'us-west-2',
                'AWS_ENDPOINT_URL_S3': f'http://127.0.0.1:{s3.server_address[1]}'}
     there = _private_images(root, 'catalog')
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parent.parent / 'tools' / 'make_coverage.py'), '--db', f'{there}/catalog.duckdb',
+                    '--out', str(root / 'maps')], check=True)
     proc, base, workdir = _serve(root, 'matrix', environ=environ,
                                  web_extra=f'CLIENT_HEADER=X-Viewer-IP\nUSER_HEADER=X-User\nSHARED_CLIENTS={PORTAL}\n',
                                  dbms=f'[DBMS]\n    DBMS=duckdb\n    DB={there}/catalog.duckdb\n    ALLOWED_DIRECTORIES={there}/\n'

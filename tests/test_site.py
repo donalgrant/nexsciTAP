@@ -437,4 +437,6 @@ def test_fireflys_options_are_json_and_say_what_they_should():
     assert said['tap']['additional']['services'][0]['value'] == 'http://localhost/TAP' and said['tap']['defaultMaxrec'] == 500000
     assert said['SIAv2']['additional']['services'][0]['value'] == 'http://localhost/sia'
     mocs = said['hips']['adhocMocSource']['sources']
+    # Our own tables' maps, in the place Firefly has for another archive's list.
+    assert said['hips']['adhocMocIncludeAdditionSources'] == 'irsa,lsst' and "PROPS_lsst__moc__masterUrl, Value: 'http://localhost/TAP/coverage/mocs.csv'" in stack
     assert mocs[0] == 'ivo://CDS/P/allWISE/color' and len(mocs) == len(set(mocs)) == 34 and all(re.fullmatch(r'ivo://[^,\s]+', m) for m in mocs)

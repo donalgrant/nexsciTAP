@@ -62,12 +62,30 @@ if (list) {
             } else if (part) cell.appendChild(document.createTextNode(part));
         });
     };
+    // Where each has data:  a small map of the whole sky under its name (/TAP/coverage).  The list stands without them.
+    var maps = function (cells) {
+        fetch('/TAP/coverage').then(function (r) { return r.ok ? r.json() : {tables: {}}; }).then(function (all) {
+            var any = false;
+            Object.keys(all.tables).forEach(function (t) {
+                var m = all.tables[t];
+                if (!cells[t] || !/^[A-Za-z0-9+/=]+$/.test(m.png || '')) return;
+                var a = document.createElement('a'), img = document.createElement('img'), words = document.createElement('span');
+                a.href = '/TAP/coverage/' + encodeURIComponent(t) + '.png'; a.className = 'sky'; a.title = 'Where ' + t + ' has data.  Click for a larger map.';
+                img.src = 'data:image/png;base64,' + m.png; img.alt = 'Map of the sky:  ' + t + ' has data in ' + m.words; img.width = 132; img.height = 66;
+                words.textContent = m.words;
+                a.appendChild(img); a.appendChild(words); cells[t].appendChild(a);
+                any = true;
+            });
+            var key = document.getElementById('sky-key');
+            if (any && key) key.hidden = false;
+        }).catch(function () { /* no maps:  the list is as it was */ });
+    };
     var tables = fetch('/TAP/sync?LANG=ADQL&FORMAT=csv&QUERY=' + encodeURIComponent(q))
         .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); });
     Promise.all([tables, sources])
         .then(function (both) {
             var text = both[0], from = both[1] || {};
-            var rows = csvRows(text).slice(1).filter(function (r) { return r[0]; });
+            var cells = {}, rows = csvRows(text).slice(1).filter(function (r) { return r[0]; });
             if (!rows.length) throw new Error('empty');
             var body = list.querySelector('tbody');
             body.textContent = '';
@@ -82,7 +100,9 @@ if (list) {
                     b.appendChild(document.createElement('br')); b.appendChild(document.createTextNode('Source:  ')); b.appendChild(s);
                 }
                 tr.appendChild(a); tr.appendChild(b); body.appendChild(tr);
+                cells[r[0]] = a;
             });
+            maps(cells);
             document.getElementById('catalog-note').textContent =
                 rows.length + ' tables, as the service lists them now.  Their columns and units are in ';
             var link = document.createElement('a');

@@ -158,6 +158,8 @@ def _service(panel, monkeypatch, open_ways=()):
             return (200, b'x\n1\n') if 'query' in open_ways else (403, b"<VOTABLE>Table 'hops' is not available for querying.</VOTABLE>")
         if path == '/TAP/search-all':
             return 200, b'{"tables":[{"table":"open","n":0}' + (b',{"table":"hops","n":0}' if 'everywhere' in open_ways else b'') + b']}'
+        if path == '/TAP/coverage/mocs.csv':
+            return 200, b'coverage,moc_url\n5,open.fits\n' + (b'5,hops.fits\n' if 'maps' in open_ways else b'')
         key = {'/datalink/links': 'links', '/soda/sync': 'cutout', '/preview/image': 'preview', '/sia/query': 'search'}.get(path, 'file')
         if key in open_ways:
             return 200, b'<TR><TD>#cutout /preview/image</TD></TR>'
@@ -171,11 +173,11 @@ def _service(panel, monkeypatch, open_ways=()):
 def test_the_canary_tries_every_way_into_a_private_table_as_nobody(panel, monkeypatch):
     asked = _service(panel, monkeypatch)
     out = panel.hidden_check(['hops', 'cat'])
-    assert out['ok'] is True and out['got'] == 0 and out['tried'] == 10         # cat:  a query and the search of everything;  hops:  those and six more
+    assert out['ok'] is True and out['got'] == 0 and out['tried'] == 12         # cat:  a query, the search of everything and the maps;  hops:  those and six more
     # Everything but the panel's own look for an image to ask for goes as nobody.
     assert all(anonymous for kind, anonymous, what in asked if kind == 'get')
-    assert {what for kind, anonymous, what in asked if kind == 'get'} == {'/TAP/sync', '/TAP/search-all', '/datalink/links', '/soda/sync', '/preview/image', '/sia/query', '/data/hops/t/a.fits'}
-    for way, word in (('listing', 'listed'), ('query', 'a query on it'), ('everywhere', 'the search of every catalog'), ('links', 'its links'), ('cutout', 'a cutout'), ('preview', 'a preview'),
+    assert {what for kind, anonymous, what in asked if kind == 'get'} == {'/TAP/sync', '/TAP/search-all', '/TAP/coverage/mocs.csv', '/datalink/links', '/soda/sync', '/preview/image', '/sia/query', '/data/hops/t/a.fits'}
+    for way, word in (('listing', 'listed'), ('query', 'a query on it'), ('everywhere', 'the search of every catalog'), ('maps', 'the maps of coverage'), ('links', 'its links'), ('cutout', 'a cutout'), ('preview', 'a preview'),
                       ('search', 'the image search'), ('obscore', 'ivoa.obscore'), ('file', 'its file')):
         _service(panel, monkeypatch, open_ways=(way,))
         out = panel.hidden_check(['hops', 'cat'])
