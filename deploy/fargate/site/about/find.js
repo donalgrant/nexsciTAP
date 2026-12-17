@@ -29,12 +29,21 @@
 
     // The table's map of the sky (/TAP/coverage), with the place asked marked on it:  the same projection
     // as TAP/coverage.py draws (Mollweide, RA 0 in the middle and increasing to the left).
-    function map(table, ra, dec) {
+    // All the maps in one request (/TAP/coverage), asked once:  twelve pictures at once would pass the
+    // service's limit of requests in progress for one client, and some would be refused.
+    var maps = null;
+    function allMaps() {
+        if (!maps) maps = fetch('/TAP/coverage').then(function (r) { return r.ok ? r.json() : {tables: {}}; })
+            .then(function (a) { return a.tables || {}; }, function () { maps = null; return {}; });
+        return maps;
+    }
+    function map(table, ra, dec, all) {
+        var m = all[table];
+        if (!m || !/^[A-Za-z0-9+/=]+$/.test(m.png || '')) return document.createTextNode('');
         var box = el('a', '', 'sky'), img = el('img'), mark = el('span', '', 'mark');
         box.href = '/TAP/coverage/' + encodeURIComponent(table) + '.png'; box.target = '_blank'; box.rel = 'noopener';
         box.title = 'Where ' + table + ' has data;  the red cross is the place asked.  Click for a larger map.';
-        img.src = box.href; img.alt = 'Map of where ' + table + ' has data'; img.width = 96; img.height = 48;
-        img.onerror = function () { box.remove(); };
+        img.src = 'data:image/png;base64,' + m.png; img.alt = 'Map of where ' + table + ' has data'; img.width = 96; img.height = 48;
         var lat = dec * Math.PI / 180, t = lat;
         for (var i = 0; i < 40; i++) t -= (2 * t + Math.sin(2 * t) - Math.PI * Math.sin(lat)) / Math.max(2 + 2 * Math.cos(2 * t), 1e-6);
         var x = -(((ra + 180) % 360 + 360) % 360 - 180) / 180 * Math.cos(t), y = Math.sin(t);
@@ -43,7 +52,7 @@
         return box;
     }
 
-    function show(a) {
+    function show(a, all) {
         out.textContent = '';
         var where = el('p', '', 'where');
         if (a.name) { where.appendChild(el('b', a.name)); where.appendChild(document.createTextNode(', from ' + a.by + ':  ')); }
@@ -55,7 +64,7 @@
             some.forEach(function (t) {
                 var tr = el('tr'), name = el('td'), says = el('td'), open = el('td', '', 'open'), link = el('a', 'Open in Firefly');
                 name.appendChild(el('code', t.table));
-                name.appendChild(map(t.table, a.ra, a.dec));
+                name.appendChild(map(t.table, a.ra, a.dec, all));
                 says.textContent = t.kind === 'images' ? count(t.n, 'image covers it', 'images cover it') : count(t.n, 'source', 'sources');
                 link.href = firefly(t.adql); link.target = '_blank'; link.rel = 'noopener';
                 open.appendChild(link);
@@ -69,7 +78,7 @@
             none.forEach(function (t) {
                 var tr = el('tr'), name = el('td');
                 name.appendChild(el('code', t.table));
-                name.appendChild(map(t.table, a.ra, a.dec));
+                name.appendChild(map(t.table, a.ra, a.dec, all));
                 tr.appendChild(name); tr.appendChild(el('td', nothing(t)));
                 rest.appendChild(tr);
             });
@@ -92,7 +101,7 @@
             .then(function (a) {
                 if (mine !== latest) return;
                 if (a.error) throw new Error(a.error);
-                show(a);
+                return allMaps().then(function (all) { if (mine === latest) show(a, all); });
             })
             .catch(function (e) {
                 if (mine !== latest) return;
