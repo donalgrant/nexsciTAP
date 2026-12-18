@@ -108,6 +108,7 @@ fi
 # time, since a deploy otherwise keeps a setting's earlier value (the service's own build until 18 December 2026).
 PARAMS+=("Instance=${INSTANCE:-pilot}" "BuildProject=${BUILD_PROJECT:-aiab-fleet-build}")
 if [ -n "${SERVICE_TITLE:-}" ]; then PARAMS+=("ServiceTitle=$SERVICE_TITLE"); fi
+if [ -n "${FIREWALL_STACK:-}" ]; then PARAMS+=("FirewallStack=$FIREWALL_STACK"); fi
 if [ -n "${HOME_NAME:-}" ]; then PARAMS+=("HomeName=$HOME_NAME"); fi
 if [ -n "${SIGN_IN:-}" ]; then PARAMS+=("SignIn=$SIGN_IN"); fi
 if [ -n "${ALERT_EMAIL:-}" ]; then PARAMS+=("AlertEmail=$ALERT_EMAIL"); fi

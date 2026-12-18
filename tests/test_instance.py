@@ -1,0 +1,90 @@
+"""tools/instance.py:  an instance's description file, and what it sets of each stack (INSTANCES-DESIGN.md)."""
+import copy
+import json
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import instance  # noqa: E402
+
+
+def _pilot():
+    return json.load(open(os.path.join(ROOT, 'instances', 'pilot.json')))
+
+
+def test_every_instance_file_is_as_an_instances_must_be():
+    names = [f[:-5] for f in os.listdir(os.path.join(ROOT, 'instances')) if f.endswith('.json')]
+    assert 'pilot' in names and 'demo' in names
+    for n in names:
+        d = instance.load(n)
+        assert d['name'] == n
+
+
+def test_the_pilot_keeps_its_own_stack_names_and_a_new_instance_gets_derived_ones():
+    assert instance.stacks_of(instance.load('pilot')) == {
+        'people': 'aiab-people', 'firewall': 'aiab-waf', 'service': 'aiab-fargate', 'panel': 'aiab-panel'}
+    assert instance.stacks_of(instance.load('demo')) == {
+        'people': 'aiab-demo-people', 'firewall': 'aiab-demo-firewall', 'service': 'aiab-demo-service', 'panel': 'aiab-demo-panel'}
+
+
+@pytest.mark.parametrize('change, said', [
+    (lambda d: d.update(name='Pilot'), 'name'),
+    (lambda d: d.update(name='a' * 30), 'name'),
+    (lambda d: d.update(title='<script>'), 'title'),
+    (lambda d: d.update(account='12345'), 'account'),
+    (lambda d: d.update(allowedRanges=['134.4.0.0/33', '131.215.0.0/16']), 'allowedRanges'),
+    (lambda d: d.update(allowedRanges=['134.4.0.0/16']), 'exactly two'),
+    (lambda d: d.update(outsideAccess='yes'), 'outsideAccess'),
+    (lambda d: d['domain'].update(service='aiab ipac'), 'domain.service'),
+    (lambda d: d['domain']['certificates'].update(service='arn:aws:acm:us-east-1:111111111111:certificate/ab-12'), 'another account'),
+    (lambda d: d['network'].update(subnets='subnet-1'), 'network'),
+    (lambda d: d.pop('bucket'), 'no bucket'),
+])
+def test_a_wrong_file_is_refused_with_the_reason(change, said):
+    d = _pilot()
+    change(d)
+    with pytest.raises(instance.Wrong, match=said):
+        instance.checked(d)
+
+
+def test_each_instance_runs_its_own_tag_and_names_its_own_firewall():
+    for n in ('pilot', 'demo'):
+        s = instance.settings(instance.load(n))
+        for image in ('TapImage', 'ProxyImage', 'FireflyImage'):
+            assert s['service'][image].endswith(f':at-{n}')
+        assert s['panel']['Instance'] == n
+        assert s['panel']['FirewallStack'] == instance.stacks_of(instance.load(n))['firewall']
+        assert s['panel']['ServiceStack'] == instance.stacks_of(instance.load(n))['service']
+
+
+def test_a_plan_names_only_what_the_file_sets_and_the_template_takes(monkeypatch):
+    d = instance.load('pilot')
+    want = instance.settings(d)['service']
+    have = dict(want, ClientLimit='6', QueryMemory='1GB', ServiceTitle='Something else')
+    # Limits are the stack's own:  never in a plan.  A setting the template no longer takes is left out.
+    assert instance.differences(d, 'service', have) == {'ServiceTitle': ('Something else', d['title'])}
+    keys = instance.template_keys(os.path.join(ROOT, instance.TEMPLATES['service']))
+    monkeypatch.setattr(instance, 'template_keys', lambda path: keys - {'ServiceTitle'})
+    assert instance.differences(d, 'service', have) == {}
+
+
+def test_the_templates_take_every_setting_the_file_sets():
+    for n in ('pilot', 'demo'):
+        for part, want in instance.settings(instance.load(n)).items():
+            keys = instance.template_keys(os.path.join(ROOT, instance.TEMPLATES[part]))
+            assert set(want) <= keys, (part, set(want) - keys)
+
+
+def test_the_panel_may_touch_only_its_own_firewall():
+    text = open(os.path.join(ROOT, 'deploy', 'panel', 'stack.yaml')).read()
+    assert 'aiab-waf*/' not in text
+    assert text.count('${FirewallStack}') >= 5
+
+
+def test_the_pilot_is_never_deleted_by_the_tool(monkeypatch):
+    monkeypatch.setattr(instance, 'same_account', lambda d: None)
+    with pytest.raises(instance.Wrong, match='pilot'):
+        instance.delete(instance.load('pilot'))

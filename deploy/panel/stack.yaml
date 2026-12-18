@@ -113,6 +113,14 @@ Parameters:
     Type: String
     Default: aiab-fleet-build
     Description: The fleet's build of releases (stack aiab-fleet), which moves no instance's images.
+  FirewallStack:
+    Type: String
+    Default: aiab-waf
+    AllowedPattern: '[a-z][a-z0-9-]{1,60}'
+    Description: >-
+      This instance's firewall stack (us-east-1), the only one its panel may read or change:  until
+      18 December 2026 any stack named aiab-waf*, which with several instances would have let one panel
+      change another's firewall (INSTANCES-INVENTORY.md).
   ServiceTitle:
     Type: String
     Default: Archive in a Box
@@ -457,7 +465,7 @@ Resources:
               - Sid: FirewallSettings        # the rate limit's stack; CloudFront's web ACLs are in us-east-1
                 Effect: Allow
                 Action: cloudformation:DescribeStacks
-                Resource: !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/aiab-waf*/*
+                Resource: !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/${FirewallStack}/*
               - Effect: Allow
                 Action: logs:FilterLogEvents
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${ServiceStack}:*
@@ -494,7 +502,7 @@ Resources:
                 Action: cloudformation:UpdateStack
                 Resource:
                   - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ServiceStack}/*
-                  - !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/aiab-waf*/*
+                  - !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/${FirewallStack}/*
               - Sid: LimitsStackChecksItsNetworkSettings   # read only: CloudFormation looks up the VPC and subnets named in the settings
                 Effect: Allow
                 Action: [ec2:DescribeVpcs, ec2:DescribeSubnets]
@@ -532,7 +540,7 @@ Resources:
                 Action: cloudformation:DescribeStackEvents
                 Resource:
                   - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ServiceStack}/*
-                  - !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/aiab-waf*/*
+                  - !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/${FirewallStack}/*
               # Neither can be held to one family.  For deregistering, a reviewer that was not Claude said
               # it could be (14 December 2026), and it was tried that night with the service's own family
               # as the resource:  AWS refused the stack's own clean-up of the old definition ("not
@@ -587,7 +595,7 @@ Resources:
                   - wafv2:ListTagsForResource
                   - wafv2:TagResource
                   - wafv2:UntagResource
-                Resource: !Sub arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/aiab-waf*/*
+                Resource: !Sub arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/${FirewallStack}/*
               # A web ACL that holds AWS's managed rule sets is updated "on" those
               # sets as well:  without this a change of the firewall's settings
               # from the panel is refused and undone (seen 21 November 2026).
@@ -606,12 +614,12 @@ Resources:
                   - wafv2:ListTagsForResource
                   - wafv2:TagResource
                   - wafv2:UntagResource
-                Resource: !Sub arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/ipset/aiab-waf*/*
+                Resource: !Sub arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/ipset/${FirewallStack}-*/*
               # Which addresses the firewall refused, from its sampled requests.
               - Sid: FirewallSampledRequests
                 Effect: Allow
                 Action: wafv2:GetSampledRequests
-                Resource: !Sub arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/aiab-waf*/*
+                Resource: !Sub arn:aws:wafv2:us-east-1:${AWS::AccountId}:global/webacl/${FirewallStack}/*
               - Sid: LimitsFirewallAccountCheck
                 Effect: Allow
                 Action: payments:GetConnectedAccount

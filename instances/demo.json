@@ -1,0 +1,18 @@
+{
+  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Not made yet:  making it is billable and waits on David Imel.  Its host names wait on IPAC delegating aiab.ipac.caltech.edu (decision 1);  its certificates are made then.",
+  "name": "demo",
+  "title": "Archive in a Box demonstration",
+  "homeName": "Caltech",
+  "account": "024489621410",
+  "region": "us-west-2",
+  "bucket": "aiab-demo-024489621410-catalogs",
+  "network": {"vpc": "vpc-4e4ff42b", "subnets": "subnet-f0be2d95,subnet-ff6ddc88"},
+  "allowedRanges": ["134.4.0.0/16", "131.215.0.0/16"],
+  "adminRanges": ["134.4.0.0/16", "131.215.0.0/16"],
+  "outsideAccess": "off",
+  "domain": {
+    "service": "demo.aiab.ipac.caltech.edu",
+    "admin": "demo-admin.aiab.ipac.caltech.edu",
+    "account": "demo-account.aiab.ipac.caltech.edu"
+  }
+}

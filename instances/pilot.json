@@ -1,0 +1,28 @@
+{
+  "_about": "The instance 'pilot':  the first Archive in a Box, at IPAC (INSTANCES-DESIGN.md).  What makes it this instance;  its limits are its stacks' own and are changed from its panel.  No secrets and no person's address here:  this file is public.",
+  "name": "pilot",
+  "title": "Archive in a Box pilot",
+  "panelTitle": "Archive in a Box",
+  "homeName": "Caltech",
+  "account": "024489621410",
+  "region": "us-west-2",
+  "stacks": {"people": "aiab-people", "firewall": "aiab-waf", "service": "aiab-fargate", "panel": "aiab-panel"},
+  "bucket": "ipac-archive-in-a-box-pilot",
+  "network": {"vpc": "vpc-4e4ff42b", "subnets": "subnet-f0be2d95,subnet-ff6ddc88"},
+  "allowedRanges": ["134.4.0.0/16", "131.215.0.0/16"],
+  "adminRanges": ["134.4.0.0/16", "131.215.0.0/16"],
+  "outsideAccess": "panel",
+  "domain": {
+    "service": "aiab.ipac.caltech.edu",
+    "admin": "aiab-admin.ipac.caltech.edu",
+    "account": "aiab-account.ipac.caltech.edu",
+    "origin": "aiab-origin.ipac.caltech.edu",
+    "certificates": {
+      "service": "arn:aws:acm:us-east-1:024489621410:certificate/00e0e4c2-7b4d-45d9-8419-e2e4cc56d05a",
+      "admin": "arn:aws:acm:us-east-1:024489621410:certificate/b441841b-6cec-4728-9531-50f7b0402f1f",
+      "origin": "arn:aws:acm:us-west-2:024489621410:certificate/13f54aa5-a150-4883-9ef5-f8458b11cbc8",
+      "publicOrigin": "arn:aws:acm:us-west-2:024489621410:certificate/243511bf-ec52-43db-9d76-0b99cea4a3e4"
+    }
+  },
+  "tables": "allwise=allwise_k0_8/*.parquet"
+}
