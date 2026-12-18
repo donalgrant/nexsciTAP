@@ -69,3 +69,20 @@ def test_the_folder_is_made_level_and_emptied(tmp_path):
     # No brand.json any more:  the folder is emptied, and the pages keep their own look.
     brand.look(S3({}), bucket, folder, str(target))
     assert list(target.iterdir()) == []
+
+
+def test_an_example_table_is_kept_only_as_a_plain_name():
+    assert brand.brand(json.dumps({'exampleTable': 'gaia_bright'}), {})['exampleTable'] == 'gaia_bright'
+    for bad in ('Gaia', 'x; drop', '<b>', 'a' * 70):
+        assert 'exampleTable' not in brand.brand(json.dumps({'exampleTable': bad}), {})
+
+
+def test_the_pages_examples_follow_the_example_table():
+    site = Path(__file__).resolve().parent.parent / 'deploy' / 'fargate' / 'site'
+    for page in ('index.html', 'about/examples.html'):
+        text = (site / page).read_text()
+        # Every AllWISE query names its table and columns in marked places the brand can change.
+        assert 'FROM allwise' not in text and '<span data-brand-table>allwise</span>' in text
+        assert 'SELECT designation' not in text
+    js = (site / 'about' / 'brand.js').read_text()
+    assert "[data-brand-table]" in js and "[data-brand-cols]" in js and "[data-brand-pilot]" in js

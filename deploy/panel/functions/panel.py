@@ -1641,6 +1641,11 @@ def brand_settings(body, have):
             raise Refused(f'The {k} is at most {most} characters;  this one has {len(v)}.')
         if v:
             out[k] = v
+    t = str(body.get('exampleTable') or '').strip()
+    if t and not re.fullmatch(r'[a-z_][a-z0-9_]{0,62}', t):
+        raise Refused(f'The example table is a table\'s name, as the service lists it:  not {t[:40]!r}.')
+    if t:
+        out['exampleTable'] = t
     colors = {}
     for k in BRAND_COLORS:
         v = str((body.get('colors') or {}).get(k) or '').strip()

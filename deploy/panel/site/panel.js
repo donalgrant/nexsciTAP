@@ -759,6 +759,7 @@ async function lookCard() {
     `<p class="note">How the instance <span class="mono">${esc(L.instance || '')}</span> looks to its users:  its title, words, colors and logos on the front page, the examples page and the account page.  Empty fields keep the page's own words.  ${L.brand ? '' : 'No look is set:  the pages show the pilot\u2019s.'}</p>` +
     field('title', 'Title') + field('tagline', 'What it is (under the title)', 2) + field('status', 'Who may use it, and when', 2) +
     field('credit', 'Credit line (at the foot)', 2) + field('homeName', 'What the always-admitted addresses are called (e.g. Caltech)') +
+    field('exampleTable', 'The table the pages\' examples ask (empty:  allwise, the pilot\'s)') +
     `<div class="form">${color('dark', 'Dark')}${color('accent', 'Accent')}${color('link', 'Links')}${color('background', 'Background')}</div>` +
     `<label class="d" style="display:block;margin:.4em 0">Header logos, left then right (picture | words | link | small or large)<br><textarea id="lk_header" rows="2" style="width:100%">${esc(lines(b.header))}</textarea></label>` +
     `<label class="d" style="display:block;margin:.4em 0">Footer logos (picture | words | link | small or large)<br><textarea id="lk_footer" rows="3" style="width:100%">${esc(lines(b.footer))}</textarea></label>` +
@@ -770,7 +771,7 @@ async function lookCard() {
   const parse = (id, n) => $(id).value.split('\n').map((l) => l.split('|').map((x) => x.trim())).filter((p) => p[0]);
   $('#lksave').onclick = () => {
     const brand = {};
-    ['title', 'tagline', 'status', 'credit', 'homeName'].forEach((k) => { brand[k] = $('#lk_' + k).value; });
+    ['title', 'tagline', 'status', 'credit', 'homeName', 'exampleTable'].forEach((k) => { brand[k] = $('#lk_' + k).value; });
     brand.colors = {}; ['dark', 'accent', 'link', 'background'].forEach((k) => { brand.colors[k] = $('#lc_' + k).value.trim(); });
     brand.header = parse('#lk_header').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || '', size: p[3] || ''}));
     brand.footer = parse('#lk_footer').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || '', size: p[3] || ''}));

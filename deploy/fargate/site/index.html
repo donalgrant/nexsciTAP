@@ -60,8 +60,8 @@ import pyvo
 tap = pyvo.dal.TAPService(
     'https://aiab.ipac.caltech.edu/TAP')
 cone = tap.search("""
-    SELECT designation, ra, dec, w1mpro
-    FROM allwise
+    SELECT <span data-brand-cols>designation, ra, dec, w1mpro</span>
+    FROM <span data-brand-table>allwise</span>
     WHERE CONTAINS(POINT('ICRS', ra, dec),
           CIRCLE('ICRS', 43.457, -73.135, 0.5)) = 1""")</pre>
       <div class="links">
@@ -82,7 +82,7 @@ cone = tap.search("""
     </section>
     <section id="account">
       <h2>Accounts</h2>
-      <p style="margin:0">No account is needed to use the service from Caltech and IPAC.  Accounts are by invitation, for tables open only to named groups and for limits of your own.  Signed in on <a href="/account/">your account page</a>, you see your groups' tables here and in Firefly, and you can make personal access tokens for pyvo, TOPCAT or curl.</p>
+      <p style="margin:0">No account is needed to use the service from <span data-brand="homeName">Caltech and IPAC</span>.  Accounts are by invitation, for tables open only to named groups and for limits of your own.  Signed in on <a href="/account/">your account page</a>, you see your groups' tables here and in Firefly, and you can make personal access tokens for pyvo, TOPCAT or curl.</p>
     </section>
     <section>
       <h2>About</h2>

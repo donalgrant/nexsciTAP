@@ -30,13 +30,13 @@ tap = pyvo.dal.TAPService('https://aiab.ipac.caltech.edu/TAP')
 for t in tap.search("SELECT table_name, description FROM TAP_SCHEMA.tables WHERE schema_name = 'main'"):
     print(t['table_name'], t['description'])
 
-<span class="c"># AllWISE sources within half a degree of a position</span>
+<span class="c"># the sources within half a degree of a position</span>
 cone = tap.search("""
-    SELECT designation, ra, dec, w1mpro, w2mpro
-    FROM allwise
+    SELECT <span data-brand-cols>designation, ra, dec, w1mpro, w2mpro</span>
+    FROM <span data-brand-table>allwise</span>
     WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 43.457, -73.135, 0.5)) = 1
 """).to_table()</pre>
-    <p>That cone returns 15,662 sources.  Boxes and polygons work the same way, with <code>BOX</code> and <code>POLYGON</code> in place of <code>CIRCLE</code>.</p>
+    <p><span data-brand-pilot>That cone returns 15,662 sources.  </span>Boxes and polygons work the same way, with <code>BOX</code> and <code>POLYGON</code> in place of <code>CIRCLE</code>.</p>
   </section>
 
   <section id="everything">
@@ -66,12 +66,12 @@ for t in r['tables']:
     <h2>Cross-match with your own table</h2>
     <p>Send a table with the query and name it <code>TAP_UPLOAD.<i>name</i></code>.  Any table with positions will do;  an astropy table is the simplest.  Here, <code>galaxies</code> has columns <code>designation</code>, <code>ra</code> and <code>dec</code>.</p>
 <pre>match = tap.run_async("""
-    SELECT g.designation AS galaxy, w.designation AS wise, w.w1mpro, w.w2mpro
-    FROM allwise w, TAP_UPLOAD.mine g
+    SELECT g.designation AS galaxy, <span data-brand-cols data-brand-as="w.*">w.designation AS wise, w.w1mpro, w.w2mpro</span>
+    FROM <span data-brand-table>allwise</span> w, TAP_UPLOAD.mine g
     WHERE CONTAINS(POINT('ICRS', w.ra, w.dec),
                    CIRCLE('ICRS', g.ra, g.dec, 0.000833)) = 1      <span class="c">-- 3 arcsec, written as a number</span>
 """, uploads={'mine': galaxies}).to_table()</pre>
-    <p>With 949 uploaded positions against the 58.6 million rows of <code>allwise</code>, this takes about 5 seconds.  The table must be sent with the request;  an upload given as a URL is refused.  An uploaded table may be at most 50 MB and 2,000,000 rows.</p>
+    <p><span data-brand-pilot>With 949 uploaded positions against the 58.6 million rows of <code>allwise</code>, this takes about 5 seconds.  </span>The table must be sent with the request;  an upload given as a URL is refused.  An uploaded table may be at most 50 MB and 2,000,000 rows.</p>
   </section>
 
   <section id="astroquery">

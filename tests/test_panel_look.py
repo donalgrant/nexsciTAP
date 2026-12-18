@@ -74,6 +74,7 @@ def test_a_look_is_written_and_the_service_keeps_all_of_it(look):
     ({'header': [{'file': 'mark.png', 'href': 'javascript:alert(1)'}]}, 'https'),
     ({'header': [{'file': 'mark.png'}] * 3}, 'at most 2'),
     ({'links': [{'text': 'Help', 'href': 'http://x'}]}, 'https'),
+    ({'exampleTable': 'Gaia Bright'}, 'example table'),
     ({'header': [{'file': 'mark.png', 'size': 'huge'}]}, 'size'),
 ])
 def test_a_wrong_look_is_refused_with_its_reason(look, bad, says):

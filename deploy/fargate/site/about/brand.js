@@ -33,6 +33,12 @@
         ['tagline', 'status', 'credit', 'contact', 'homeName', 'about'].forEach(function (k) {
             if (b[k]) each('[data-brand="' + k + '"]', function (e) { e.textContent = b[k]; });
         });
+        // The examples ask a table of this instance's own;  what is said of the pilot's AllWISE goes.
+        if (b.exampleTable) {
+            each('[data-brand-table]', function (e) { e.textContent = b.exampleTable; });
+            each('[data-brand-pilot]', function (e) { e.hidden = true; });
+            each('[data-brand-cols]', function (e) { e.textContent = e.getAttribute('data-brand-as') || '*'; });
+        }
         // Logos:  the header's first two places, and the footer's row.
         if (b.header) {
             ['left', 'right'].forEach(function (side, i) {

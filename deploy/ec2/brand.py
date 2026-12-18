@@ -63,6 +63,9 @@ def brand(given, have):
     if not isinstance(d, dict):
         return None
     out = {k: text(d.get(k), n) for k, n in TEXT.items() if text(d.get(k), n)}
+    t = str(d.get('exampleTable') or '')
+    if re.fullmatch(r'[a-z_][a-z0-9_]{0,62}', t):
+        out['exampleTable'] = t          # a table of the instance's own, for the pages' examples
     out['colors'] = {k: d['colors'][k] for k in COLORS
                      if isinstance(d.get('colors'), dict) and COLOR.fullmatch(str(d['colors'].get(k, '')))}
 
