@@ -111,7 +111,15 @@ Parameters:
     Default: aiab
   BuildProject:
     Type: String
-    Default: aiab-fargate-build
+    Default: aiab-fleet-build
+    Description: The fleet's build of releases (stack aiab-fleet), which moves no instance's images.
+  Instance:
+    Type: String
+    Default: pilot
+    AllowedPattern: '[a-z][a-z0-9-]{1,20}'
+    Description: >-
+      This instance's name (INSTANCES-DESIGN.md).  Its service and its ingest tasks run the images tagged
+      at-<Instance>, which this panel moves to a release on purpose.
   TaskCap:
     Type: Number
     Default: 3
@@ -613,12 +621,16 @@ Resources:
                 Effect: Allow
                 Action: codebuild:StartBuild
                 Resource: !Sub arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/${BuildProject}
-              - Sid: RollBackTheLiveTag
+              # Moves this instance's tag (at-<Instance>) to a release.  ECR cannot hold a role to one tag:
+              # in one account, another instance's panel could move this one's (the code moves its own
+              # only);  an instance in an account of its own is apart (INSTANCES-DESIGN.md).
+              - Sid: RunARelease
                 Effect: Allow
                 Action: [ecr:BatchGetImage, ecr:PutImage]
                 Resource:
                   - !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ImagePrefix}-tap
                   - !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ImagePrefix}-proxy
+                  - !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ImagePrefix}-firefly
         - PolicyName: datasets
           PolicyDocument:
             Statement:
@@ -737,6 +749,7 @@ Resources:
           STATE_BUCKET: !Ref Bucket
           ECR_PREFIX: !Ref ImagePrefix
           BUILD_PROJECT: !Ref BuildProject
+          INSTANCE: !Ref Instance
           TASK_CAP: !Ref TaskCap
           INGEST_CLUSTER: !Ref IngestCluster
           INGEST_TASKDEF: !Sub ${AWS::StackName}-ingest
@@ -881,7 +894,7 @@ Resources:
       RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
       ContainerDefinitions:
         - Name: ingest
-          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ImagePrefix}-tap:live
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ImagePrefix}-tap:at-${Instance}
           Essential: true
           EntryPoint: [python, /opt/nexsciTAP/tools/ingest_task.py]
           Environment:

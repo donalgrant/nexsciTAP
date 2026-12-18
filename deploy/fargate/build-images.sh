@@ -1,24 +1,21 @@
 #!/bin/bash
-# Build the pilot's container images, push them to ECR, and roll the service.
+# Build a release of Archive in a Box:  its three container images, pushed to ECR under the commit
+# they were built from.  Nothing that an instance runs changes:  an instance runs the images its own
+# tag names (at-<instance>, e.g. aiab-tap:at-pilot), and is moved to a release on purpose
+# (INSTANCES-DESIGN.md;  tools/rebuild.sh, the panel's "run release").
 #
-# Runs inside the CodeBuild project that deploy/fargate/stack.yaml defines,
-# from a directory that already holds this repository as ./nexsciTAP at the
-# commit to build.  It needs Docker, the aws CLI and these variables:
+# Runs inside the fleet's CodeBuild project (deploy/fleet/stack.yaml), from a directory that already
+# holds this repository as ./nexsciTAP at the commit to build.  It needs Docker, the aws CLI and:
 #
 #   REGISTRY          <account>.dkr.ecr.<region>.amazonaws.com
 #   IMAGE_PREFIX      repository name prefix (aiab -> aiab-tap, aiab-proxy, aiab-firefly)
 #   SPATIAL_REPO, SPATIAL_REF   the spatial index library and the commit to build
 #   FIREFLY_SOURCE    public Firefly image to serve (ipac/firefly:<version>)
-#   ECS_CLUSTER, ECS_SERVICE    service to restart on the new images
+#   RELEASE_BUCKET    optional:  where the release is recorded, releases/<commit>.json
 #
-# Each image is pushed under the commit it was built from and under "live",
-# the tag the task definition names.  Restarting the service therefore runs
-# what was just built, and the commit tag records what that was.
-#
-# The order matters.  Every image is built first;  then each is sent under its
-# commit's tag, which nothing runs;  and only then are the tags a starting task
-# reads moved, all together.  A failure before that leaves the service, and any
-# task that has to be replaced meanwhile, on the images it had.
+# Every image is built before any is pushed, so a failure leaves nothing half there.
+# (Until 18 December 2026 a build also moved the tag "live", which every task read, and restarted
+# the one service:  with several instances, one instance's build would have changed the others'.)
 set -euo pipefail
 
 : "${REGISTRY:?}" "${IMAGE_PREFIX:?}" "${SPATIAL_REPO:?}" "${SPATIAL_REF:?}" "${FIREFLY_SOURCE:?}"
@@ -41,8 +38,8 @@ build() {
 }
 
 # The TAP image's build context is the directory holding both source trees.
-build -t "$TAP:$COMMIT" -t "$TAP:live" -f nexsciTAP/deploy/ec2/Dockerfile.tap .
-build -t "$PROXY:$COMMIT" -t "$PROXY:live" -f nexsciTAP/deploy/fargate/Dockerfile.proxy nexsciTAP/deploy/fargate
+build -t "$TAP:$COMMIT" -f nexsciTAP/deploy/ec2/Dockerfile.tap .
+build -t "$PROXY:$COMMIT" -f nexsciTAP/deploy/fargate/Dockerfile.proxy nexsciTAP/deploy/fargate
 
 # Firefly as released; keep a copy of the requested version in ECR
 # so that starting a task does not depend on Docker Hub.
@@ -57,26 +54,22 @@ else
 fi
 
 # The same release with one class added, an adapter that tells the services
-# beside Firefly who its user is (Dockerfile.firefly).  The task definition
-# names whichever of the two the stack's FireflyImage says:  <version> is
-# Firefly untouched, <version>-aiab has the adapter.
+# beside Firefly who its user is (Dockerfile.firefly), tagged <version>-aiab-<commit>.
 # (Built on the copy in ECR, so that a build does not depend on Docker Hub.)
 build --build-arg "FIREFLY_SOURCE=$FIREFLY:$FIREFLY_TAG" \
-    -t "$FIREFLY:$FIREFLY_TAG-aiab" -t "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT" \
+    -t "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT" \
     -f nexsciTAP/deploy/fargate/Dockerfile.firefly nexsciTAP/deploy/fargate
 
-# All three are built.  Send them under tags that nothing runs, then move the ones a starting task reads.
+# All three are built:  send them, under the commit's tags only.
 for image in "$TAP:$COMMIT" "$PROXY:$COMMIT" "$FIREFLY:$FIREFLY_TAG-aiab-$COMMIT"; do
     docker push --quiet "$image"
 done
-for image in "$TAP:live" "$PROXY:live" "$FIREFLY:$FIREFLY_TAG-aiab"; do
-    docker push --quiet "$image"
-done
 
-if [ -n "${ECS_CLUSTER:-}" ] && [ -n "${ECS_SERVICE:-}" ]; then
-    echo "Restarting $ECS_SERVICE on the new images"
-    aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
-        --force-new-deployment --query 'service.deployments[0].id' --output text
-    aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
-    echo "Service is stable on nexsciTAP ${COMMIT}"
+# The release, recorded:  what it is made of, for the panels, the tools and the fleet view.
+if [ -n "${RELEASE_BUCKET:-}" ]; then
+    printf '{"release":"%s","built":"%s","firefly":"%s","spatialIndex":"%s","images":{"tap":"%s","proxy":"%s","firefly":"%s"}}\n' \
+        "$COMMIT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$FIREFLY_TAG" "$SPATIAL_REF" \
+        "$IMAGE_PREFIX-tap:$COMMIT" "$IMAGE_PREFIX-proxy:$COMMIT" "$IMAGE_PREFIX-firefly:$FIREFLY_TAG-aiab-$COMMIT" \
+        | aws s3 cp - "s3://$RELEASE_BUCKET/releases/$COMMIT.json" --content-type application/json --quiet
 fi
+echo "Release $COMMIT is built.  No instance runs it until it is moved there."

@@ -410,13 +410,13 @@ const VIEW = {
       c.images.map((i) => `<tr><td class="mono">${esc(i.repo)}</td><td class="mono">${esc((i.tags || []).join(', '))}</td><td>${when(i.pushed)}</td></tr>`).join('') + '</table></div>';
     h += '<div class="card gap"><h2>Builds and deployments</h2><table><tr><th class="num">Build</th><th>Started</th><th>Took</th><th>Result</th><th>Commit</th></tr>' +
       c.builds.map((b) => `<tr><td class="num">${esc(b.number)}</td><td>${when(b.started)}</td><td>${b.ended ? num(Math.round((b.ended - b.started) / 60)) + ' min' : 'running'}</td><td class="${b.status === 'SUCCEEDED' ? 'goodText' : b.status === 'IN_PROGRESS' ? '' : 'badText'}">${esc(String(b.status).toLowerCase().replace('_', ' '))}</td><td class="mono">${esc(b.commit)}</td></tr>`).join('') +
-      '</table><div class="tools gap"><button id="rebuild">Rebuild and redeploy</button><span class="note">Builds the branch\'s latest commit and restarts the tasks one at a time.  About ten minutes.</span></div></div>';
+      '</table><div class="tools gap"><button id="rebuild">Build a release</button><span class="note">Builds the branch\'s latest commit as a release, for every instance.  About ten minutes.  It changes nothing that runs:  run it here with “Run this one” below.</span></div></div>';
     h += '<div class="card gap"><h2>Earlier images</h2><table><tr><th>Commit</th><th>Built</th><th></th></tr>' +
-      (c.earlier || []).map((i) => `<tr><td class="mono">${esc(i.tag)}</td><td>${when(i.pushed)}</td><td>${i.live ? '<span class="goodText">running</span>' : `<button class="sm" data-back="${esc(i.tag)}">Run this one</button>`}</td></tr>`).join('') +
-      '</table><p class="note">Running an earlier image moves the "live" tag to it and restarts the tasks.  The next rebuild moves it forward again.</p></div>';
+      (c.earlier || []).map((i) => `<tr><td class="mono">${esc(i.tag)}</td><td>${when(i.pushed)}</td><td>${i.live ? '<span class="goodText">running here</span>' : `<button class="sm" data-back="${esc(i.tag)}">Run this one</button>`}${(i.elsewhere || []).length ? ` <span class="note">also run by ${i.elsewhere.map(esc).join(', ')}</span>` : ''}</td></tr>`).join('') +
+      `</table><p class="note">Running a release moves this instance’s own tag (<span class="mono">at-${esc((c.stack || {}).instance || '')}</span>) to it on all three images and restarts the tasks one at a time.  No other instance is touched, and a build moves nothing.</p></div>`;
     setTimeout(() => {
-      const r = $('#rebuild'); if (r) r.onclick = () => { if (confirm('Rebuild the service from the latest commit on its branch and redeploy it?')) act({action: 'rebuild'}, (o) => 'Build ' + o.build + ' started.'); };
-      document.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => { if (confirm('Run the image built from commit ' + b.dataset.back + '?\n\nThe tasks restart one at a time;  the service stays up.')) act({action: 'rollback', tag: b.dataset.back}, (o) => 'Now running ' + o.live + (o.restarted ? ';  tasks are restarting.' : '.')); }; });
+      const r = $('#rebuild'); if (r) r.onclick = () => { if (confirm('Build a release from the latest commit on the branch?\n\nNothing that runs changes;  run the release here afterwards with “Run this one”.')) act({action: 'rebuild'}, (o) => 'Build ' + o.build + ' started.  When it is done, the release appears below.'); };
+      document.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => { if (confirm('Run release ' + b.dataset.back + ' here?\n\nThe tasks restart one at a time;  the service stays up.')) act({action: 'rollback', tag: b.dataset.back}, (o) => 'Now running ' + o.live + (o.restarted ? ';  tasks are restarting.' : '.')); }; });
     });
     return h;
   },

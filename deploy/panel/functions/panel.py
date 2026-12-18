@@ -97,6 +97,8 @@ CATALOG_PREFIX = os.environ.get('CATALOG_PREFIX', 'catalogs').strip('/')
 STATE_BUCKET = os.environ.get('STATE_BUCKET', '')
 ECR_PREFIX = os.environ.get('ECR_PREFIX', 'aiab')
 BUILD_PROJECT = os.environ.get('BUILD_PROJECT', '')
+INSTANCE = os.environ.get('INSTANCE', 'pilot')
+AT = f'at-{INSTANCE}'           # the tag this instance's service and ingest tasks run (INSTANCES-DESIGN.md)
 TASK_CAP = int(os.environ.get('TASK_CAP', '3'))
 LOG_GROUP = '/ecs/' + STACK
 INGEST_CLUSTER = os.environ.get('INGEST_CLUSTER', '')
@@ -1353,25 +1355,29 @@ def view_cost(params):
 
 
 def image_tags(repo):
-    """The tags on the image now tagged 'live', and when it was pushed."""
+    """The release this instance runs (the tags beside its own, at-<instance>), and when it was pushed."""
     try:
-        d = aws('ecr').describe_images(repositoryName=repo, imageIds=[{'imageTag': 'live'}])['imageDetails'][0]
-        tags = [t for t in d.get('imageTags', []) if t != 'live']
+        d = aws('ecr').describe_images(repositoryName=repo, imageIds=[{'imageTag': AT}])['imageDetails'][0]
+        tags = [t for t in d.get('imageTags', []) if not t.startswith('at-') and t != 'live']
         return {'repo': repo, 'tags': tags, 'pushed': d['imagePushedAt'].timestamp(), 'digest': d['imageDigest'][7:19]}
     except (ClientError, IndexError, KeyError):
         return {'repo': repo}
 
 
+RELEASE = re.compile(r'[0-9a-f]{7,40}')
+
+
 def earlier_images():
-    """The service images that can be run again, newest first."""
+    """The releases that can be run, newest first;  'live' marks the one this instance runs."""
     try:
         out = []
         for page in aws('ecr').get_paginator('describe_images').paginate(repositoryName=f'{ECR_PREFIX}-tap'):
             for d in page['imageDetails']:
                 tags = d.get('imageTags', [])
-                commit = [t for t in tags if t != 'live']
+                commit = [t for t in tags if RELEASE.fullmatch(t)]
                 if commit:
-                    out.append({'tag': commit[0], 'pushed': d['imagePushedAt'].timestamp(), 'live': 'live' in tags})
+                    out.append({'tag': commit[0], 'pushed': d['imagePushedAt'].timestamp(), 'live': AT in tags,
+                                'elsewhere': sorted(t[3:] for t in tags if t.startswith('at-') and t != AT)})
         return sorted(out, key=lambda i: -i['pushed'])[:12]
     except ClientError:
         return []
@@ -1437,8 +1443,8 @@ def view_components(params):
     p = stack.get('params', {})
 
     return {
-        'stack': {'name': STACK, 'status': stack.get('status'), 'updated': stack.get('updated'),
-                  'sourceRepo': p.get('SourceRepo'), 'sourceRef': p.get('SourceRef'),
+        'stack': {'name': STACK, 'status': stack.get('status'), 'updated': stack.get('updated'), 'instance': INSTANCE,
+                  'sourceRepo': 'https://github.com/donalgrant/nexsciTAP.git', 'sourceRef': 'duckdb-backend',
                   'allowed': [p.get('AllowedCidr1'), p.get('AllowedCidr2')]},
         'task': {'definition': td['taskDefinitionArn'].split('/')[-1], 'cpu': td.get('cpu'),
                  'memory': td.get('memory'), 'containers': containers},
@@ -1938,25 +1944,36 @@ def start_build(who):
     return {'build': b.get('buildNumber')}
 
 
+def firefly_tag(release):
+    """The tag of Firefly's image built with a release:  <version>-aiab-<release>."""
+    for page in aws('ecr').get_paginator('describe_images').paginate(repositoryName=f'{ECR_PREFIX}-firefly'):
+        for d in page['imageDetails']:
+            for t in d.get('imageTags', []):
+                if t.endswith(f'-aiab-{release}'):
+                    return t
+    raise Refused(f'There is no Firefly image built with release {release}.')
+
+
 def roll_back(tag, who):
-    """Run an earlier image: move the 'live' tag to it and restart the tasks."""
-    if not re.fullmatch(r'[0-9a-f]{7,40}', tag or ''):
-        raise Refused('Name the image by its commit tag.')
+    """Run a release:  move this instance's tag (at-<instance>) on all three images to it, and restart
+    the tasks.  No other instance is touched (INSTANCES-DESIGN.md)."""
+    if not RELEASE.fullmatch(tag or ''):
+        raise Refused('Name the release by its commit.')
     ecr = aws('ecr')
     before = (image_tags(f'{ECR_PREFIX}-tap').get('tags') or ['?'])[0]
     moved = []
-    for repo in (f'{ECR_PREFIX}-tap', f'{ECR_PREFIX}-proxy'):
-        got = ecr.batch_get_image(repositoryName=repo, imageIds=[{'imageTag': tag}],
+    for repo, source in ((f'{ECR_PREFIX}-tap', tag), (f'{ECR_PREFIX}-proxy', tag), (f'{ECR_PREFIX}-firefly', firefly_tag(tag))):
+        got = ecr.batch_get_image(repositoryName=repo, imageIds=[{'imageTag': source}],
                                   acceptedMediaTypes=['application/vnd.docker.distribution.manifest.v2+json',
                                                       'application/vnd.oci.image.manifest.v1+json',
                                                       'application/vnd.oci.image.index.v1+json',
                                                       'application/vnd.docker.distribution.manifest.list.v2+json'])
         if not got.get('images'):
-            raise Refused(f'There is no image tagged {tag} in {repo}.')
+            raise Refused(f'There is no image tagged {source} in {repo}.')
         image = got['images'][0]
         try:
             ecr.put_image(repositoryName=repo, imageManifest=image['imageManifest'],
-                          imageManifestMediaType=image.get('imageManifestMediaType'), imageTag='live')
+                          imageManifestMediaType=image.get('imageManifestMediaType'), imageTag=AT)
             moved.append(repo)
         except ClientError as e:
             if e.response['Error']['Code'] != 'ImageAlreadyExistsException':
@@ -1965,7 +1982,7 @@ def roll_back(tag, who):
     if ecs_service()['desiredCount'] > 0:
         aws('ecs').update_service(cluster=STACK, service=STACK, forceNewDeployment=True)
         restarted = True
-    record(who, 'rollback', {'before': before, 'after': tag, 'moved': moved, 'restarted': restarted})
+    record(who, 'rollback', {'instance': INSTANCE, 'before': before, 'after': tag, 'moved': moved, 'restarted': restarted})
     return {'live': tag, 'moved': moved, 'restarted': restarted}
 
 

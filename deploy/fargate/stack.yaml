@@ -168,10 +168,16 @@ Parameters:
       in us-east-1): the rate limit per address.  Empty for none.
   TapImage:
     Type: String
+    Description: >-
+      The TAP server's image, by the instance's own tag:  <registry>/aiab-tap:at-<instance>.  The tag is
+      moved to a release on purpose (tools/rebuild.sh, the panel's "run release");  releases are built by
+      the fleet's build (deploy/fleet/stack.yaml), which moves no instance's tag (INSTANCES-DESIGN.md).
   ProxyImage:
     Type: String
+    Description: The proxy's image, <registry>/aiab-proxy:at-<instance>.
   FireflyImage:
     Type: String
+    Description: Firefly's image, <registry>/aiab-firefly:at-<instance>.
   CatalogBucket:
     Type: String
   CatalogPrefix:
@@ -394,29 +400,6 @@ Parameters:
     Type: Number
     Default: 7
     Description: Days a query's results and uploads are kept in the work area.
-  ImagePrefix:
-    Type: String
-    Default: aiab
-    Description: ECR repositories <prefix>-tap, <prefix>-proxy and <prefix>-firefly must exist.
-  SourceRepo:
-    Type: String
-    Default: https://github.com/donalgrant/nexsciTAP.git
-    Description: Public git repository the build project clones.
-  SourceRef:
-    Type: String
-    Default: duckdb-backend
-    Description: Branch, tag or commit built when a build names none.
-  SpatialIndexRepo:
-    Type: String
-    Default: https://github.com/Caltech-IPAC/SpatialIndex.git
-  SpatialIndexRef:
-    Type: String
-    Default: 6b073ae6d7dd0c30dd24eb51a9353c089ab350fd
-  FireflySource:
-    Type: String
-    Default: ipac/firefly:2026.4.0
-    Description: Public Firefly image the build copies into ECR.
-
 Rules:
   # Outside access rests on two things this stack can check (found in review,
   # 14 December 2026):  HTTPS on the hop from CloudFront to the load balancer,
@@ -1485,82 +1468,7 @@ Resources:
   #   --environment-variables-override name=SOURCE_REF,value=<commit>
   # It builds the images from source, pushes them, and restarts the service.
 
-  BuildRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal: {Service: codebuild.amazonaws.com}
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: build-and-roll
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${AWS::StackName}-build*
-              - Effect: Allow
-                Action: ecr:GetAuthorizationToken
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - ecr:BatchCheckLayerAvailability
-                  - ecr:InitiateLayerUpload
-                  - ecr:UploadLayerPart
-                  - ecr:CompleteLayerUpload
-                  - ecr:PutImage
-                  - ecr:BatchGetImage
-                  - ecr:GetDownloadUrlForLayer
-                  - ecr:DescribeImages
-                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ImagePrefix}-*
-              # May restart this one service; may not change what it is.
-              - Effect: Allow
-                Action: [ecs:UpdateService, ecs:DescribeServices]
-                Resource: !Ref Service
-
-  BuildProject:
-    Type: AWS::CodeBuild::Project
-    Properties:
-      Name: !Sub ${AWS::StackName}-build
-      Description: Builds the Archive in a Box images from source and restarts the service on them.
-      ServiceRole: !GetAtt BuildRole.Arn
-      Artifacts: {Type: NO_ARTIFACTS}
-      TimeoutInMinutes: 30
-      Environment:
-        Type: LINUX_CONTAINER
-        ComputeType: BUILD_GENERAL1_MEDIUM
-        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
-        PrivilegedMode: true   # needed to run Docker
-        EnvironmentVariables:
-          - {Name: SOURCE_REPO, Value: !Ref SourceRepo}
-          - {Name: SOURCE_REF, Value: !Ref SourceRef}
-          - {Name: SPATIAL_REPO, Value: !Ref SpatialIndexRepo}
-          - {Name: SPATIAL_REF, Value: !Ref SpatialIndexRef}
-          - {Name: FIREFLY_SOURCE, Value: !Ref FireflySource}
-          - {Name: IMAGE_PREFIX, Value: !Ref ImagePrefix}
-          - {Name: REGISTRY, Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'}
-          - {Name: ECS_CLUSTER, Value: !Ref Cluster}
-          # The service is named after the stack.  Naming it so here, not by the resource, keeps a
-          # change of the task definition (a new limit, say) from reaching into the build project.
-          - {Name: ECS_SERVICE, Value: !Ref AWS::StackName}
-      Source:
-        Type: NO_SOURCE
-        # The steps themselves live in the repository being built.
-        BuildSpec: |
-          version: 0.2
-          phases:
-            build:
-              commands:
-                - git clone --quiet "$SOURCE_REPO" nexsciTAP
-                - git -C nexsciTAP checkout --quiet "$SOURCE_REF"
-                - bash nexsciTAP/deploy/fargate/build-images.sh
-
 Outputs:
-  BuildProject:
-    Value: !Ref BuildProject
   FireflyUrl:
     Value: !If [HaveDomain, !Sub 'https://${DomainName}/firefly/', !Sub 'https://${Distribution.DomainName}/firefly/']
   TapUrl:
