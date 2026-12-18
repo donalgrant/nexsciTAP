@@ -89,7 +89,7 @@ def test_the_object_is_found_in_each_catalog_with_its_chance(service):
     assert got['wise']['best']['id'] == 'wise-star' and got['wise']['best']['verdict'] == 'match'
     assert got['deep']['described'] and got['wise']['described'] and not got['plain']['described']
     assert 'best' not in got['plain']
-    assert got['deep']['adql'] == "SELECT * FROM deep WHERE object_id = 'deep-star'"
+    assert got['deep']['adql'].startswith("SELECT * FROM deep WHERE object_id = 'deep-star' AND CONTAINS(")
     assert 'secret' not in got, 'a private table is not named to someone outside its group'
     assert 'position alone' in r.json()['said']
 

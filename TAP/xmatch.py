@@ -259,7 +259,9 @@ def match_table(cursor, table, cols, vector, seed, desc, series=False):
         entry['others'] = ranked[1:1 + OTHERS]
         if ident is not None and best['id'] is not None:
             raw = next(r[ident] for r in rows if r.get(ident) is not None and str(r[ident]) == best['id'])
-            entry['adql'] = f'SELECT * FROM {table} WHERE {ident} = {_literal(raw)}'
+            # (The circle lets the index find it:  by its name alone, every row would be read.)
+            entry['adql'] = (f"SELECT * FROM {table} WHERE {ident} = {_literal(raw)} AND CONTAINS(POINT('ICRS', ra, dec), "
+                             f"CIRCLE('ICRS', {best['ra']:.9f}, {best['dec']:.9f}, {1 / 3600:.9f})) = 1")
         else:
             entry['adql'] = (f"SELECT * FROM {table} WHERE CONTAINS(POINT('ICRS', ra, dec), "
                              f"CIRCLE('ICRS', {best['ra']:.9f}, {best['dec']:.9f}, {0.01 / 3600:.9f})) = 1")

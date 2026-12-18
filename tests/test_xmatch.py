@@ -101,7 +101,7 @@ def test_the_object_is_found_among_its_neighbours():
     e = xm.match_table(con.cursor(), 'cat', {'ra', 'dec', 'sigra', 'sigdec', 'name', *VECTOR}, VECTOR, seed, desc)
     assert e['best']['id'] == 'it' and e['best']['verdict'] == 'match', e
     assert 50 < e['density'] < 100
-    assert e['adql'] == "SELECT * FROM cat WHERE name = 'it'"
+    assert e['adql'].startswith("SELECT * FROM cat WHERE name = 'it' AND CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', ")
 
 
 def test_nothing_near_says_so():
