@@ -3736,8 +3736,15 @@ def replaced_check(compare, replaced, at):
     return dict(one, status='warn' if c.get('warn') else 'pass', detail=detail)
 
 
+def canary_seed_file():
+    """The canary's first questions:  canary-<instance>.json beside the code if there is one (an instance's own
+    tables, INSTANCES-DESIGN.md), else canary.json (the pilot's)."""
+    own = os.path.join(HERE, f'canary-{INSTANCE}.json')
+    return own if os.path.exists(own) else os.path.join(HERE, 'canary.json')
+
+
 def canary_state():
-    with open(os.path.join(HERE, 'canary.json')) as f:
+    with open(canary_seed_file()) as f:
         seed = {}
         for c in json.load(f)['checks']:
             m = re.search(r'\bFROM\s+(\w+)', c['query'], re.IGNORECASE)
@@ -3920,7 +3927,7 @@ def canary_checks():
     been hidden, removed or restored is left alone, since its answer is
     gone or unknown.
     """
-    with open(os.path.join(HERE, 'canary.json')) as f:
+    with open(canary_seed_file()) as f:
         seed = json.load(f)['checks']
     held, out, seen = load_state('canary_tables', {}), [], set()
 

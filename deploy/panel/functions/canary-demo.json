@@ -1,0 +1,14 @@
+{
+  "comment": "The demonstration instance's first questions (instances/demo.json):  its three tables, copied from the pilot on 18 December 2026, with the answers they gave there.",
+  "checks": [
+    {"name": "row count, gaia_bright",
+     "query": "SELECT count(*) AS n FROM gaia_bright",
+     "expected": 12119},
+    {"name": "row count, census_20pc",
+     "query": "SELECT count(*) AS n FROM census_20pc",
+     "expected": 3139},
+    {"name": "row count, hops_obscore",
+     "query": "SELECT count(*) AS n FROM hops_obscore",
+     "expected": 589}
+  ]
+}

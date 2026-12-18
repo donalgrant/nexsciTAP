@@ -88,3 +88,13 @@ def test_the_pilot_is_never_deleted_by_the_tool(monkeypatch):
     monkeypatch.setattr(instance, 'same_account', lambda d: None)
     with pytest.raises(instance.Wrong, match='pilot'):
         instance.delete(instance.load('pilot'))
+
+
+def test_each_instance_has_its_own_canary_seed_or_the_pilots():
+    import importlib
+    funcs = os.path.join(ROOT, 'deploy', 'panel', 'functions')
+    for n in ('pilot', 'demo'):
+        own = os.path.join(funcs, f'canary-{n}.json')
+        seed = json.load(open(own if os.path.exists(own) else os.path.join(funcs, 'canary.json')))
+        assert seed['checks'] and all({'name', 'query', 'expected'} <= set(c) for c in seed['checks'])
+    assert 'gaia_bright' in open(os.path.join(funcs, 'canary-demo.json')).read()
