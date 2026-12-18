@@ -166,6 +166,32 @@ Parameters:
     Description: >-
       A web ACL for the distribution, from deploy/fargate/waf.yaml (a stack
       in us-east-1): the rate limit per address.  Empty for none.
+  ServiceTitle:
+    Type: String
+    Default: Archive in a Box pilot
+    AllowedPattern: '[A-Za-z0-9 .,()&-]{1,60}'
+    Description: >-
+      The instance's name as people see it (INSTANCES-DESIGN.md):  Firefly's label for the service and the
+      door's sign-in prompt.  Plain letters, digits, spaces and .,()&- only, since it is written into the
+      door's code and Firefly's settings.
+  HomeName:
+    Type: String
+    Default: Caltech
+    AllowedPattern: '[A-Za-z0-9 .,()&-]{1,40}'
+    Description: What the two address ranges let in without a sign-in are called, in the door's words.
+  PeoplePool:
+    Type: String
+    Default: ''
+    Description: >-
+      The instance's people's pool (its people stack, output People), its account page's client and its
+      sign-in host, for the account page.  Empty:  the image's own (the pilot's, before 18 December 2026).
+  PeopleClient:
+    Type: String
+    Default: ''
+  PeopleSignInHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '[A-Za-z0-9.-]*'
   TapImage:
     Type: String
     Description: >-
@@ -420,6 +446,7 @@ Rules:
         AssertDescription: OutsideAccess=on or panel needs TaskRoleReads=no, so that Firefly cannot read the catalogs in the bucket itself.
 
 Conditions:
+  HavePeoplePool: !Not [!Equals [!Ref PeoplePool, '']]
   HavePreviousSecret: !Not [!Equals [!Ref OriginSecretPrevious, '']]
   HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, '']]
   HaveAccessLog: !Not [!Equals [!Ref AccessLogBucket, '']]
@@ -992,7 +1019,7 @@ Resources:
             }
             if (OPEN.test(request.uri)) { return request; }
             return { statusCode: 401, statusDescription: 'Unauthorized',
-                     headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
+                     headers: { 'www-authenticate': { value: 'Basic realm="${ServiceTitle}"' },
                                 'content-type': { value: 'text/plain' } },
                      body: 'That access token is not known to this service, or has expired or been revoked.\n' };
         }
@@ -1010,9 +1037,9 @@ Resources:
             }
             if (PROTOCOL.test(u)) {
                 return { statusCode: 401, statusDescription: 'Unauthorized',
-                         headers: { 'www-authenticate': { value: 'Basic realm="Archive in a Box"' },
+                         headers: { 'www-authenticate': { value: 'Basic realm="${ServiceTitle}"' },
                                     'content-type': { value: 'text/plain' } },
-                         body: 'Outside Caltech this service needs a sign-in:  a personal access token, as a bearer or as the password.  Make one at /account/.\n' };
+                         body: 'Outside ${HomeName} this service needs a sign-in:  a personal access token, as a bearer or as the password.  Make one at /account/.\n' };
             }
             var back = /^\/[A-Za-z0-9._~\/-]*$/.test(u) && u.indexOf('//') < 0 ? u : '/';
             return { statusCode: 302, statusDescription: 'Found',
@@ -1277,6 +1304,7 @@ Resources:
             - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
             - {Name: VIEWER_KEY_FILE, Value: /handshake/viewer-key}
             - {Name: CATALOG_PREFIX, Value: !Sub 's3://${CatalogBucket}/${CatalogPrefix}'}
+            - {Name: SERVICE_TITLE, Value: !Ref ServiceTitle}
             - {Name: DATA_FILES, Value: !Sub 's3://${CatalogBucket}/images/'}
             - {Name: PRIVATE_FILES, Value: !Ref PrivateFiles}
             - {Name: ADDRESS_STORE, Value: !GetAtt TaskAddresses.Arn}
@@ -1377,7 +1405,7 @@ Resources:
             # archive's list of them.  Public tables only:  Firefly asks for the list as nobody.
             - {Name: PROPS_lsst__moc__masterUrl, Value: 'http://localhost/TAP/coverage/mocs.csv'}
             - Name: PROPS_FIREFLY_OPTIONS
-              Value: '{"tap":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/TAP"}]},"defaultMaxrec":500000},"SIAv2":{"additional":{"services":[{"label":"Archive in a Box pilot","value":"http://localhost/sia"}]}},"hips":{"adhocMocIncludeAdditionSources":"irsa,lsst","adhocMocSource":{"label":"Featured MOC","sources":["ivo://CDS/P/allWISE/color","ivo://CDS/P/2MASS/color","ivo://CDS/P/GALEXGR6/AIS/color","ivo://CDS/P/GALEXGR6/AIS/FUV","ivo://CDS/P/GALEXGR6/AIS/NUV","ivo://CDS/P/ROSATWFC/color","ivo://cxc.harvard.edu/P/cda/hips/allsky/rgb","ivo://CDS/P/PanSTARRS/DR1/color-z-zg-g","ivo://CDS/P/SDSS9/color","ivo://CDS/P/ZTF/DR7/color","ivo://CDS/P/ZTF/DR7/g","ivo://CDS/P/ZTF/DR7/i","ivo://CDS/P/ZTF/DR7/r","ivo://CDS/P/DES-DR1/Y","ivo://CDS/P/DES-DR1/g","ivo://CDS/P/DES-DR1/i","ivo://CDS/P/DES-DR1/r","ivo://CDS/P/DES-DR1/z","ivo://CDS/P/VISTA/VVV/DR4/J","ivo://CDS/P/VISTA/VVV/DR4/Y","ivo://CDS/P/VISTA/VVV/DR4/Z","ivo://CDS/C/HIPASS","ivo://CDS/P/NVSS","ivo://CDS/P/SUMSS","ivo://ov-gso/P/SUMSS","ivo://ESAVO/P/HERSCHEL/PACS-color","ivo://CDS/P/SPITZER/IRAC1","ivo://CDS/P/SPITZER/IRAC2","ivo://CDS/P/SPITZER/IRAC3","ivo://CDS/P/SPITZER/IRAC4","ivo://xcatdb/P/XMM/PN/eb4","ivo://ESAVO/P/EXOSAT/all","ivo://CDS/P/HST/PHAT/F275W","ivo://CDS/P/HLA/SDSSg"]}}}'
+              Value: !Sub '{"tap":{"additional":{"services":[{"label":"${ServiceTitle}","value":"http://localhost/TAP"}]},"defaultMaxrec":500000},"SIAv2":{"additional":{"services":[{"label":"${ServiceTitle}","value":"http://localhost/sia"}]}},"hips":{"adhocMocIncludeAdditionSources":"irsa,lsst","adhocMocSource":{"label":"Featured MOC","sources":["ivo://CDS/P/allWISE/color","ivo://CDS/P/2MASS/color","ivo://CDS/P/GALEXGR6/AIS/color","ivo://CDS/P/GALEXGR6/AIS/FUV","ivo://CDS/P/GALEXGR6/AIS/NUV","ivo://CDS/P/ROSATWFC/color","ivo://cxc.harvard.edu/P/cda/hips/allsky/rgb","ivo://CDS/P/PanSTARRS/DR1/color-z-zg-g","ivo://CDS/P/SDSS9/color","ivo://CDS/P/ZTF/DR7/color","ivo://CDS/P/ZTF/DR7/g","ivo://CDS/P/ZTF/DR7/i","ivo://CDS/P/ZTF/DR7/r","ivo://CDS/P/DES-DR1/Y","ivo://CDS/P/DES-DR1/g","ivo://CDS/P/DES-DR1/i","ivo://CDS/P/DES-DR1/r","ivo://CDS/P/DES-DR1/z","ivo://CDS/P/VISTA/VVV/DR4/J","ivo://CDS/P/VISTA/VVV/DR4/Y","ivo://CDS/P/VISTA/VVV/DR4/Z","ivo://CDS/C/HIPASS","ivo://CDS/P/NVSS","ivo://CDS/P/SUMSS","ivo://ov-gso/P/SUMSS","ivo://ESAVO/P/HERSCHEL/PACS-color","ivo://CDS/P/SPITZER/IRAC1","ivo://CDS/P/SPITZER/IRAC2","ivo://CDS/P/SPITZER/IRAC3","ivo://CDS/P/SPITZER/IRAC4","ivo://xcatdb/P/XMM/PN/eb4","ivo://ESAVO/P/EXOSAT/all","ivo://CDS/P/HST/PHAT/F275W","ivo://CDS/P/HLA/SDSSg"]}}}'
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -1422,6 +1450,11 @@ Resources:
             - {Name: PROXY_SECRET_FILE, Value: /handshake/proxy-secret}
             - {Name: VIEWER_KEY_FILE, Value: /handshake/viewer-key}
             - {Name: ACCOUNT_HOST, Value: !If [HaveAccountName, !Ref AccountDomainName, '']}
+            # The instance's own people's pool, for the account page (account-config.sh, INSTANCES-DESIGN.md).
+            - !If [HavePeoplePool, {Name: ACCOUNT_POOL, Value: !Ref PeoplePool}, !Ref AWS::NoValue]
+            - !If [HavePeoplePool, {Name: ACCOUNT_CLIENT, Value: !Ref PeopleClient}, !Ref AWS::NoValue]
+            - !If [HavePeoplePool, {Name: SIGNIN_HOST, Value: !Ref PeopleSignInHost}, !Ref AWS::NoValue]
+            - !If [HavePeoplePool, {Name: COGNITO_REGION, Value: !Ref AWS::Region}, !Ref AWS::NoValue]
           MountPoints:
             - {SourceVolume: handshake, ContainerPath: /handshake, ReadOnly: true}
           LogConfiguration:

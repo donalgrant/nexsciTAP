@@ -16,6 +16,9 @@ out="${NGINX_CONF_D:-/etc/nginx/conf.d}/00-account-host.conf"
 host="$(printf '%s' "${ACCOUNT_HOST:-}" | tr -cd 'A-Za-z0-9.-')"
 public="$(printf '%s' "${PUBLIC_HOST:-}" | tr -cd 'A-Za-z0-9.-')"
 scheme="${PUBLIC_SCHEME:-https}"
+# The people's pool's sign-in host and region (INSTANCES-DESIGN.md:  each instance has its own pool).
+signin="$(printf '%s' "${SIGNIN_HOST:-}" | tr -cd 'A-Za-z0-9.-')"
+region="$(printf '%s' "${COGNITO_REGION:-us-west-2}" | tr -cd 'a-z0-9-')"
 if [ -z "$host" ]; then
     echo 'map $host $account_host { default ""; }' > "$out"
     echo "account-host: none"
@@ -60,7 +63,7 @@ server {
     # talks to nothing but this service and the people's pool, is never framed, sends
     # no referrer and is never kept.
     location /account/ {
-        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://$public https://cognito-idp.us-west-2.amazonaws.com https://aiab-people-024489621410.auth.us-west-2.amazoncognito.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://$public https://cognito-idp.$region.amazonaws.com https://$signin; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
         add_header X-Frame-Options "DENY" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "no-referrer" always;
@@ -69,6 +72,19 @@ server {
         try_files \$uri \$uri/index.html =404;
     }
     location /about/ { try_files \$uri =404; }
+    location /workspace/brand/ {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP \$viewer_ip;
+        proxy_set_header X-User \$door_user;
+        proxy_set_header X-Groups \$door_groups;
+        proxy_set_header X-Panel-Anonymous \$door_anonymous;
+        proxy_set_header X-Proxy-Secret \$tap_secret;
+        proxy_set_header Authorization "";
+        proxy_set_header X-Portal-Groups "";
+        proxy_set_header X-Portal-Statement "";
+        proxy_set_header Host \$http_host;
+    }
     location = /workspace/banner.json {
         proxy_pass http://127.0.0.1:8081;
         proxy_set_header X-Viewer-IP \$viewer_ip;

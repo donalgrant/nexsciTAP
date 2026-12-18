@@ -198,6 +198,12 @@ if [ "${BANNER:-on}" = "on" ] && [ "${CATALOG_PREFIX#s3://}" != "$CATALOG_PREFIX
     as_tap python /opt/tap/banner.py "${CATALOG_PREFIX}" /work/banner.json "${BANNER_INTERVAL:-60}" &
 fi
 
+# The instance's look (INSTANCES-DESIGN.md), if its control panel has set one:  <CATALOG_PREFIX>_brand/,
+# checked and copied to the work area, where the pages' brand.js fetches it (brand.py).
+if [ "${BRAND:-on}" = "on" ] && [ "${CATALOG_PREFIX#s3://}" != "$CATALOG_PREFIX" ]; then
+    as_tap python /opt/tap/brand.py "${CATALOG_PREFIX}" /work/brand "${BANNER_INTERVAL:-60}" &
+fi
+
 # The portal beside this service fetches image files through the service's
 # public name, from this task's own address:  tell the address check what
 # that is (register_address.py).

@@ -177,7 +177,7 @@ server {
     # 12 December 2026).  The pool's sign-in host is the one in config.json.
     location /account/ {
         if ($account_host) { return 301 ${PUBLIC_SCHEME}://$account_host$request_uri; }
-        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cognito-idp.us-west-2.amazonaws.com https://aiab-people-024489621410.auth.us-west-2.amazoncognito.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cognito-idp.${COGNITO_REGION}.amazonaws.com https://${SIGNIN_HOST}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
         add_header X-Frame-Options "DENY" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "no-referrer" always;

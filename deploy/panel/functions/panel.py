@@ -73,6 +73,7 @@ the page where to sign in, is the one request answered without a token.
 """
 
 import copy
+import base64
 import csv
 import hashlib
 import html
@@ -98,7 +99,9 @@ STATE_BUCKET = os.environ.get('STATE_BUCKET', '')
 ECR_PREFIX = os.environ.get('ECR_PREFIX', 'aiab')
 BUILD_PROJECT = os.environ.get('BUILD_PROJECT', '')
 INSTANCE = os.environ.get('INSTANCE', 'pilot')
-AT = f'at-{INSTANCE}'           # the tag this instance's service and ingest tasks run (INSTANCES-DESIGN.md)
+AT = f'at-{INSTANCE}'
+SERVICE_TITLE = os.environ.get('SERVICE_TITLE') or 'Archive in a Box'
+HOME_NAME = os.environ.get('HOME_NAME') or 'Caltech'     # what the two address ranges let in are called           # the tag this instance's service and ingest tasks run (INSTANCES-DESIGN.md)
 TASK_CAP = int(os.environ.get('TASK_CAP', '3'))
 LOG_GROUP = '/ecs/' + STACK
 INGEST_CLUSTER = os.environ.get('INGEST_CLUSTER', '')
@@ -1574,6 +1577,143 @@ def set_banner(body, who):
     return {'banner': doc if want['message'] else None, 'paused': paused}
 
 
+# ---- the instance's look (INSTANCES-DESIGN.md, 18 December 2026) ---------------
+#
+# brand.json and its pictures, beside the catalogs (<prefix>/_brand/), where the service's brand.py reads
+# them and copies them, checked again, to the pages.  The same rules here and there:  known fields only,
+# plain text cut to length, colors #rrggbb, links https, pictures PNG, JPEG or WebP by their bytes.
+
+BRAND_PREFIX = CATALOG_PREFIX + '/_brand/'
+BRAND_TEXT = {'title': 80, 'short': 24, 'tagline': 400, 'status': 600, 'credit': 600, 'contact': 200,
+              'homeName': 40, 'about': 1200}
+BRAND_COLORS = ('dark', 'accent', 'link', 'background')
+BRAND_PICTURE_MOST = 300_000
+BRAND_PICTURES_MOST = 12
+BRAND_NAME = re.compile(r'[a-z0-9][a-z0-9_.-]{0,60}\.(png|jpg|jpeg|webp)')
+
+
+def picture_kind(data):
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'webp'
+    return None
+
+
+def brand_pictures():
+    out = []
+    for o in some_keys(BRAND_PREFIX, CATALOG_BUCKET, 100):
+        name = o['Key'][len(BRAND_PREFIX):]
+        if BRAND_NAME.fullmatch(name):
+            out.append({'file': name, 'bytes': int(o['Size'])})
+    return out
+
+
+def view_look(params=None):
+    """The instance's brand as set, and its pictures."""
+    try:
+        d = json.loads(aws('s3').get_object(Bucket=CATALOG_BUCKET, Key=BRAND_PREFIX + 'brand.json')['Body'].read())
+    except ClientError as e:
+        if e.response['Error']['Code'] not in ('NoSuchKey', '404'):
+            raise
+        d = None
+    except ValueError:
+        d = None
+    return {'brand': d if isinstance(d, dict) else None, 'pictures': brand_pictures(), 'instance': INSTANCE,
+            'limits': {'text': BRAND_TEXT, 'picture': BRAND_PICTURE_MOST}}
+
+
+def _https(v):
+    v = str(v or '').strip()
+    if v and not (re.fullmatch(r'https://[A-Za-z0-9.-]+(/[^\s<>"\'`]*)?', v) and len(v) <= 300):
+        raise Refused(f'A link is an https address:  {v[:60]!r} is not.')
+    return v
+
+
+def brand_settings(body, have):
+    """The brand.json to write, from what was asked;  Refused with the reason for anything wrong."""
+    out = {}
+    for k, most in BRAND_TEXT.items():
+        v = ' '.join(str(body.get(k) or '').split())
+        if len(v) > most:
+            raise Refused(f'The {k} is at most {most} characters;  this one has {len(v)}.')
+        if v:
+            out[k] = v
+    colors = {}
+    for k in BRAND_COLORS:
+        v = str((body.get('colors') or {}).get(k) or '').strip()
+        if v and not re.fullmatch(r'#[0-9a-fA-F]{6}', v):
+            raise Refused(f'A color is written #rrggbb;  {k} is {v[:20]!r}.')
+        if v:
+            colors[k] = v
+    out['colors'] = colors
+    for place, most in (('header', 2), ('footer', BRAND_PICTURES_MOST)):
+        got = []
+        for g in (body.get(place) or [])[:most + 1]:
+            if not isinstance(g, dict):
+                raise Refused('Each logo is a picture, its words and a link.')
+            if g.get('file') not in have:
+                raise Refused(f'There is no picture {str(g.get("file"))[:60]!r}:  add it first.')
+            got.append({'file': g['file'], 'alt': ' '.join(str(g.get('alt') or '').split())[:120], 'href': _https(g.get('href'))})
+        if len(got) > most:
+            raise Refused(f'The {place} has at most {most} logos.')
+        out[place] = got
+    links = []
+    for x in (body.get('links') or [])[:9]:
+        text = ' '.join(str((x or {}).get('text') or '').split())[:80]
+        if text:
+            links.append({'text': text, 'href': _https((x or {}).get('href')) or _https('x')})
+    if len(links) > 8:
+        raise Refused('At most 8 links.')
+    out['links'] = links
+    return out
+
+
+def look_control(body, who):
+    """Set the look, or add or remove a picture.  Each change is in the Record, and emailed."""
+    do = body.get('do')
+    s3 = aws('s3')
+    if do == 'set':
+        have = {p['file'] for p in brand_pictures()}
+        doc = brand_settings(body.get('brand') or {}, have)
+        s3.put_object(Bucket=CATALOG_BUCKET, Key=BRAND_PREFIX + 'brand.json', Body=json.dumps(doc).encode(),
+                      ContentType='application/json')
+        record(who, 'look', {'set': sorted(k for k in doc if doc[k])})
+        announce('the look changed', f'{who} changed the look of the instance {INSTANCE}.  The pages show it within about a minute.')
+        return {'brand': doc}
+    if do == 'picture':
+        name = str(body.get('file') or '').lower()
+        if not BRAND_NAME.fullmatch(name):
+            raise Refused('A picture\'s name is letters, digits and ._- , ending .png, .jpg or .webp.')
+        try:
+            data = base64.b64decode(str(body.get('data') or ''), validate=True)
+        except ValueError:
+            raise Refused('The picture did not arrive whole.')
+        if len(data) > BRAND_PICTURE_MOST:
+            raise Refused(f'A picture is at most {BRAND_PICTURE_MOST // 1000} KB;  this one is {len(data) // 1000} KB.')
+        kind = picture_kind(data)
+        if not kind or not name.endswith(('.' + kind,) + (('.jpeg',) if kind == 'jpg' else ())):
+            raise Refused('A picture is PNG, JPEG or WebP, named for what it is.  (Not SVG:  served from the '
+                          'service\'s own host, an SVG could carry a script.)')
+        if name not in {p['file'] for p in brand_pictures()} and len(brand_pictures()) >= BRAND_PICTURES_MOST:
+            raise Refused(f'At most {BRAND_PICTURES_MOST} pictures:  remove one first.')
+        s3.put_object(Bucket=CATALOG_BUCKET, Key=BRAND_PREFIX + name, Body=data,
+                      ContentType={'png': 'image/png', 'jpg': 'image/jpeg', 'webp': 'image/webp'}[kind])
+        record(who, 'look', {'picture': name, 'bytes': len(data)})
+        announce('a picture added', f'{who} added the picture {name} to the look of the instance {INSTANCE}.')
+        return {'picture': name}
+    if do == 'unpicture':
+        name = str(body.get('file') or '')
+        if name not in {p['file'] for p in brand_pictures()}:
+            raise Refused('There is no such picture.')
+        s3.delete_object(Bucket=CATALOG_BUCKET, Key=BRAND_PREFIX + name)
+        record(who, 'look', {'removed': name})
+        return {'removed': name}
+    raise Refused('Unknown change of the look.')
+
+
 # ---- who may reach the service (17 December 2026) ---------------------------
 #
 # Two things the door (AccessFunction in deploy/fargate/stack.yaml) reads from its store, beside the
@@ -1703,7 +1843,7 @@ def reach_control(body, who):
         _write_ranges(state['ranges'])
         record(who, 'reach', {'added': cidr, 'for': note})
         _tell(f'{cidr} may now reach the service',
-                 f'{who} let {cidr} in, as Caltech\'s ranges are:  "{note}".  The door has it within about a minute.')
+                 f'{who} let {cidr} in, as {HOME_NAME}\'s ranges are:  "{note}".  The door has it within about a minute.')
         return {'ranges': state['ranges']}
     if do == 'drop':
         cidr = _reach_range(body.get('range'))
@@ -1735,7 +1875,7 @@ def reach_control(body, who):
         change_state('reach', lambda d: dict(d, open=opened, history=_reach_history(d, {'did': 'opened', 'until': until, 'by': who})), {})
         record(who, 'reach', {'opened until': until, 'for': note})
         _tell('Outside access is open',
-                 f'{who} opened the service to people outside Caltech who sign in, until '
+                 f'{who} opened the service to people outside {HOME_NAME} who sign in, until '
                  f'{datetime.fromtimestamp(until, timezone.utc):%Y-%m-%d %H:%M} UTC:  "{note}".  '
                  'It closes by itself then.  Without a sign-in nobody outside gets in.')
         return {'open': opened}
@@ -2281,6 +2421,8 @@ def control(body, who):
         return block_address(body, who)
     if action == 'banner':
         return set_banner(body, who)
+    if action == 'look':
+        return look_control(body, who)
     if action == 'reach':
         return reach_control(body, who)
     if action == 'upload':
@@ -3422,7 +3564,7 @@ def do_move(move):
     return {'status': status}
 
 
-VIEWS = {'record': view_record, 'jobs': view_jobs, 'columns': view_columns, 'ingestlog': view_ingestlog,
+VIEWS = {'look': view_look, 'record': view_record, 'jobs': view_jobs, 'columns': view_columns, 'ingestlog': view_ingestlog,
          'status': view_status, 'load': view_load, 'activity': view_activity, 'datasets': view_datasets,
          'cost': view_cost, 'components': view_components, 'logs': view_logs}
 
@@ -4165,7 +4307,7 @@ def check_rules(watch):
 
 def announce(subject, text):
     if ALERT_TOPIC:
-        aws('sns').publish(TopicArn=ALERT_TOPIC, Subject=('Archive in a Box: ' + subject)[:99],
+        aws('sns').publish(TopicArn=ALERT_TOPIC, Subject=(SERVICE_TITLE + ': ' + subject)[:99],
                            Message=text + f'\n\nControl panel:  {SIGN_IN_RETURN}#Watch\n')
 
 
@@ -5527,7 +5669,8 @@ def handler(event, context):
 
     if name == 'config':
         return respond(200, {'signIn': SIGN_IN, 'host': SIGN_IN_HOST, 'client': SIGN_IN_CLIENT,
-                             'returnTo': SIGN_IN_RETURN})
+                             'returnTo': SIGN_IN_RETURN, 'title': SERVICE_TITLE, 'homeName': HOME_NAME,
+                             'instance': INSTANCE})
 
     user = None
     if SIGN_IN:

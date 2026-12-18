@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Archive in a Box:  your account</title>
 <link rel="stylesheet" href="/about/site.css">
+<script src="/about/brand.js"></script>
 <style>
   .who { display:flex; gap:1em; align-items:center; flex-wrap:wrap; margin:0 0 1.5em }
   .who b { font-weight:600 }
@@ -25,9 +26,9 @@
 </head>
 <body>
 <header><div class="wrap">
-  <a href="/"><img src="/about/ipac.png" alt="IPAC"></a>
-  <a class="name" href="/">Archive in a Box</a>
-  <img class="caltech" src="/about/caltech.png" alt="Caltech">
+  <a href="/" data-brand-logo="left"><img src="/about/ipac.png" alt="IPAC"></a>
+  <a class="name" href="/" data-brand="title">Archive in a Box</a>
+  <img class="caltech" src="/about/caltech.png" alt="Caltech" data-brand-logo="right">
 </div></header>
 
 <main><div class="wrap doc">
@@ -37,7 +38,7 @@
 </div></main>
 
 <footer><div class="wrap">
-  <p class="credit">Archive in a Box is a pilot of IPAC at Caltech.  It is built on nexsciTAP, from the NASA Exoplanet Science Institute (NExScI), and on Firefly, from the NASA/IPAC Infrared Science Archive (IRSA).</p>
+  <p class="credit" data-brand="credit">Archive in a Box is a pilot of IPAC at Caltech.  It is built on nexsciTAP, from the NASA Exoplanet Science Institute (NExScI), and on Firefly, from the NASA/IPAC Infrared Science Archive (IRSA).</p>
 </div></footer>
 <script src="/account/qr.js"></script>
 <script src="/account/account.js"></script>

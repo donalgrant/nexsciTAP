@@ -39,7 +39,7 @@ def _store():
 def _run(outside, cases, tmp_path, store=None):
     text = open(STACK).read()
     code = text[text.index("      FunctionCode: !Sub |\n") + len("      FunctionCode: !Sub |\n"):text.index("  Distribution:")]
-    code = (textwrap.dedent(code).replace('${AllowedCidr1}', '134.4.0.0/16').replace('${AllowedCidr2}', '131.215.0.0/16')
+    code = (textwrap.dedent(code).replace('${ServiceTitle}', 'Archive in a Box pilot').replace('${HomeName}', 'Caltech').replace('${AllowedCidr1}', '134.4.0.0/16').replace('${AllowedCidr2}', '131.215.0.0/16')
             .replace('${PanelSecretHash}', '5038c7555dd6ff8eb15facee3767eb94693e70e7f55630269943676dca91b845').replace('${OutsideAccess}', outside).replace('${AccountDomainName}', 'aiab-account.ipac.caltech.edu'))
     assert '${' not in code
     code = code.replace("import cf from 'cloudfront';",

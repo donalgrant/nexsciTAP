@@ -89,7 +89,9 @@ def test_the_door_names_nobody_a_client_names():
     assert handler.count("known(request)") == 1
     assert handler.index("inRange(ip, r)") < handler.index("if (inside)") < handler.index("known(request)")
     # Nothing CloudFormation would fill in, but the account page's own host, whose pages may send a session's request (13 December 2026).
-    assert "${" not in known.replace("${AllowedCidr", "").replace("'https://${AccountDomainName}'", "")
+    # (The service's title and its home's name are settings of the instance, plain words by their patterns.)
+    assert "${" not in (known.replace("${AllowedCidr", "").replace("'https://${AccountDomainName}'", "")
+                        .replace('realm="${ServiceTitle}"', '').replace('Outside ${HomeName}', ''))
 
 
 def test_the_door_and_the_tool_agree_on_what_a_token_and_an_owner_are():

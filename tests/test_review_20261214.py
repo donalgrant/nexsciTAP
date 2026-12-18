@@ -209,6 +209,7 @@ def test_the_door_names_nobody_from_a_bad_record_and_strips_the_panels_requests(
     # CloudFront takes 10,240 bytes of function, with its settings filled in.
     body = textwrap.dedent(code.split('\n', 1)[1])
     for name, value in (('AllowedCidr1', '255.255.255.255/32'), ('AllowedCidr2', '255.255.255.255/32'), ('PanelSecretHash', 'a' * 64),
-                        ('AccountDomainName', 'aiab-account.ipac.caltech.edu'), ('OutsideAccess', 'panel')):
+                        ('AccountDomainName', 'aiab-account.ipac.caltech.edu'), ('OutsideAccess', 'panel'),
+                        ('ServiceTitle', 'x' * 60), ('HomeName', 'x' * 40)):      # (each at its longest)
         body = body.replace('${' + name + '}', value)
     assert '${' not in body and len(body.encode()) <= 10240, len(body.encode())

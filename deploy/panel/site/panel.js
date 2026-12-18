@@ -33,6 +33,7 @@ const store = {};
 // ---- sign-in --------------------------------------------------------------
 // The page holds an access token from Cognito for this tab only, and sends it with each request.
 let CONFIG = null;
+const HOME = () => (CONFIG && CONFIG.homeName) || 'Caltech';
 const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const token = () => sessionStorage.getItem('panelToken') || '';
 async function goSignIn() {
@@ -46,6 +47,10 @@ async function goSignIn() {
 }
 async function signIn() {
   CONFIG = await (await fetch('/api/config', {cache: 'no-store'})).json();
+  if (CONFIG.title) {           // the instance's own name (INSTANCES-DESIGN.md)
+    document.title = CONFIG.title + ' control panel';
+    const h = document.getElementById('paneltitle'); if (h) h.textContent = CONFIG.title + '\u2002control panel';
+  }
   if (!CONFIG.signIn) return;
   const q = new URLSearchParams(location.search);
   if (q.get('code')) {
@@ -227,6 +232,8 @@ const VIEW = {
     }
     h += reachCard(s);
     h += bannerCard(s);
+    h += '<div id="lookslot"></div>';
+    setTimeout(lookCard);
     h += scheduleCard(s);
     h += '<div class="card gap"><h2>Service events</h2><table>' + s.events.map((e) => `<tr><td class="note" style="white-space:nowrap">${when(e.at)}</td><td>${esc(e.message)}</td></tr>`).join('') + '</table></div>';
     return h;
@@ -673,7 +680,7 @@ function reachCard(s) {
       const range = $('#rrange').value.trim(), note = $('#rnote').value.trim();
       if (!range || !note) { toast('Give the range, and what it is for.'); return; }
       const cidr = range.includes('/') ? range : range + '/32';
-      if (!confirm(`Let ${cidr} reach the service, as Caltech's addresses do?\n\nAnyone there may then search and download without signing in, within the limits for each address.  The door has it within about a minute.\n\nFor:  ${note}`)) return;
+      if (!confirm(`Let ${cidr} reach the service, as ${HOME()}'s addresses do?\n\nAnyone there may then search and download without signing in, within the limits for each address.  The door has it within about a minute.\n\nFor:  ${note}`)) return;
       act({action: 'reach', do: 'add', range, note, confirm: cidr}, () => `${cidr} let in.  The door has it within about a minute.`);
     };
     document.querySelectorAll('[data-rdrop]').forEach((b) => { b.onclick = () => {
@@ -684,7 +691,7 @@ function reachCard(s) {
     if (open) open.onclick = () => {
       const hours = +$('#rhours').value, note = $('#rwhy').value.trim();
       if (!note) { toast('Say what the opening is for.'); return; }
-      if (!confirm(`Open the service to people OUTSIDE Caltech who sign in, for ${hours >= 24 ? hours / 24 + ' day(s)' : hours + ' hour(s)'}?\n\nWithout a sign-in nobody outside gets in.  It closes by itself, and you are emailed when it opens and closes.\n\nFor:  ${note}`)) return;
+      if (!confirm(`Open the service to people OUTSIDE ${HOME()} who sign in, for ${hours >= 24 ? hours / 24 + ' day(s)' : hours + ' hour(s)'}?\n\nWithout a sign-in nobody outside gets in.  It closes by itself, and you are emailed when it opens and closes.\n\nFor:  ${note}`)) return;
       act({action: 'reach', do: 'open', hours, note, confirm: 'open'}, () => 'Outside access is open.  The door has it within about a minute.');
     };
     const close = $('#rclose');
@@ -693,20 +700,20 @@ function reachCard(s) {
   const ranges = r.ranges || [], inStore = r.inStore || [];
   const differs = ranges.map((x) => x.cidr).join(' ') !== inStore.join(' ');
   let h = '<div class="card gap"><h2>Who may reach the service</h2>';
-  h += `<p class="note">Always, without a sign-in:  ${(r.fixed || []).map((c) => `<span class="mono">${esc(c)}</span>`).join(' and ')} (Caltech and IPAC;  the service's stack).  The control panel itself has ranges of its own.</p>`;
+  h += `<p class="note">Always, without a sign-in:  ${(r.fixed || []).map((c) => `<span class="mono">${esc(c)}</span>`).join(' and ')} (${esc(HOME())};  the service's stack).  The control panel itself has ranges of its own.</p>`;
   h += '<table><tr><th>Also let in</th><th>For</th><th>Added</th><th></th></tr>' +
     (ranges.length ? ranges.map((x) => `<tr><td class="mono">${esc(x.cidr)}</td><td>${esc(x.note)}</td><td class="note">${when(x.at)}, ${esc(x.by)}</td><td><button data-rdrop="${esc(x.cidr)}">Take away</button></td></tr>`).join('')
                    : '<tr><td colspan="4" class="note">No other range.</td></tr>') + '</table>';
   if (differs) h += `<p class="note warnText">The door's store holds ${inStore.length ? inStore.map(esc).join(', ') : 'no range'}, which is not this list.  Adding or taking away a range writes the list again.</p>`;
   h += `<div class="form"><input id="rrange" placeholder="128.149.0.0/16" size="18"><input id="rnote" placeholder="What it is for, e.g. JPL, for the testers there" style="flex:1;min-width:16em" maxlength="120"><button id="radd">Let it in</button></div>`;
-  h += `<p class="note">A range as wide as /${num(r.widest || 12)} at most, ${num(r.most || 20)} in all.  Everyone at such an address comes in as from Caltech:  no sign-in, the same limits for each address.  To find an organization's ranges, look up its name at ARIN (search.arin.net), or ask its network people.</p>`;
+  h += `<p class="note">A range as wide as /${num(r.widest || 12)} at most, ${num(r.most || 20)} in all.  Everyone at such an address comes in as from ${esc(HOME())}:  no sign-in, the same limits for each address.  To find an organization's ranges, look up its name at ARIN (search.arin.net), or ask its network people.</p>`;
   h += '<h3>Outside access, with a sign-in</h3>';
   if (r.mode === 'on') h += '<p class="note">Open all the time, by the service\'s stack (<span class="mono">OutsideAccess=on</span>).</p>';
   else if (r.mode !== 'panel') h += '<p class="note">Closed, and the panel cannot open it:  the service\'s stack has <span class="mono">OutsideAccess=off</span>.  <span class="mono">tools/stack-set.sh OutsideAccess=panel</span> lets this card open it for a time;  that alone opens nothing.</p>';
   else if (r.open) h += `<p class="note warnText"><b>Open</b> until ${when(r.open.until)}, opened ${when(r.open.at)} by ${esc(r.open.by)}:  ${esc(r.open.note)}.  It closes by itself then.</p><div class="form"><button id="rclose">Close it now</button></div>`;
-  else h += '<p class="note">Closed.  Anyone outside Caltech is refused.</p>' +
+  else h += `<p class="note">Closed.  Anyone outside ${esc(HOME())} is refused.</p>` +
     '<div class="form"><select id="rhours"><option value="1">for 1 hour</option><option value="4">for 4 hours</option><option value="8">for 8 hours</option><option value="24" selected>for a day</option><option value="72">for 3 days</option><option value="168">for a week</option><option value="336">for 2 weeks</option></select>' +
-    '<input id="rwhy" placeholder="What for, e.g. the testers away from Caltech" style="flex:1;min-width:16em" maxlength="120"><button id="ropen">Open it</button></div>' +
+    `<input id="rwhy" placeholder="What for, e.g. the testers away from ${esc(HOME())}" style="flex:1;min-width:16em" maxlength="120"><button id="ropen">Open it</button></div>` +
     '<p class="note">Opened, a person outside comes in only with an account\'s sign-in or access token;  anyone else gets the sign-in page, or 401.  There is no way here to let the whole world in without a sign-in.</p>';
   return h + '</div>';
 }
@@ -735,6 +742,50 @@ function bannerCard(s) {
     `<div class="form"><select id="blevel"><option value="info" ${b.level === 'warn' ? '' : 'selected'}>Information (blue)</option><option value="warn" ${b.level === 'warn' ? 'selected' : ''}>Warning (amber)</option></select>` +
     `<span class="note" id="bleft"></span><button id="bsave">Show this notice</button>${b.message ? '<button id="bclear">Take it away</button>' : ''}</div>` +
     '<p class="note">A strip across the top of the front page, the examples page and Firefly, as plain text.  In standby it is on the paused page.  It is not sent to TAP clients such as pyvo or TOPCAT.</p></div>';
+}
+// The instance's look (INSTANCES-DESIGN.md):  what the front page, the examples page and the account page
+// show of it.  Logos and links are written one to a line, "picture | words | https link".
+async function lookCard() {
+  const slot = $('#lookslot'); if (!slot) return;
+  let L;
+  try { L = await api('look'); } catch (e) { slot.innerHTML = `<div class="card gap"><h2>Look</h2><p class="note warnText">The look could not be read:  ${esc(e.message)}</p></div>`; return; }
+  const b = L.brand || {}, c = b.colors || {}, lim = (L.limits || {}).text || {};
+  const lines = (list) => (list || []).map((g) => [g.file, g.alt || '', g.href || ''].join(' | ')).join('\n');
+  const field = (k, label, rows) => `<label class="d" style="display:block;margin:.4em 0">${label}<br>` + (rows
+    ? `<textarea id="lk_${k}" rows="${rows}" maxlength="${lim[k] || 600}" style="width:100%">${esc(b[k] || '')}</textarea>`
+    : `<input id="lk_${k}" maxlength="${lim[k] || 80}" style="width:100%" value="${esc(b[k] || '')}">`) + '</label>';
+  const color = (k, label) => `<label class="d">${label} <input id="lc_${k}" placeholder="#rrggbb" size="8" value="${esc(c[k] || '')}"></label>`;
+  slot.innerHTML = `<div class="card gap"><h2>Look</h2>` +
+    `<p class="note">How the instance <span class="mono">${esc(L.instance || '')}</span> looks to its users:  its title, words, colors and logos on the front page, the examples page and the account page.  Empty fields keep the page's own words.  ${L.brand ? '' : 'No look is set:  the pages show the pilot\u2019s.'}</p>` +
+    field('title', 'Title') + field('tagline', 'What it is (under the title)', 2) + field('status', 'Who may use it, and when', 2) +
+    field('credit', 'Credit line (at the foot)', 2) + field('homeName', 'What the always-admitted addresses are called (e.g. Caltech)') +
+    `<div class="form">${color('dark', 'Dark')}${color('accent', 'Accent')}${color('link', 'Links')}${color('background', 'Background')}</div>` +
+    `<label class="d" style="display:block;margin:.4em 0">Header logos, left then right (picture | words | link)<br><textarea id="lk_header" rows="2" style="width:100%">${esc(lines(b.header))}</textarea></label>` +
+    `<label class="d" style="display:block;margin:.4em 0">Footer logos (picture | words | link)<br><textarea id="lk_footer" rows="3" style="width:100%">${esc(lines(b.footer))}</textarea></label>` +
+    `<label class="d" style="display:block;margin:.4em 0">Links at the foot (words | https link)<br><textarea id="lk_links" rows="2" style="width:100%">${esc((b.links || []).map((x) => x.text + ' | ' + x.href).join('\n'))}</textarea></label>` +
+    `<div class="form"><button id="lksave">Save the look</button></div>` +
+    `<h3>Pictures</h3><table>${(L.pictures || []).map((p) => `<tr><td class="mono">${esc(p.file)}</td><td class="num">${bytes(p.bytes)}</td><td><button class="sm" data-unpic="${esc(p.file)}">Remove</button></td></tr>`).join('') || '<tr><td class="note">None yet.</td></tr>'}</table>` +
+    `<div class="form"><input type="file" id="lkfile" accept=".png,.jpg,.jpeg,.webp"><button id="lkadd">Add the picture</button><span class="note">PNG, JPEG or WebP, at most ${Math.round(((L.limits || {}).picture || 300000) / 1000)} KB.  Not SVG.</span></div>` +
+    '<p class="note">Each change is in the Record and emailed.  The pages show it within about a minute;  nothing restarts.</p></div>';
+  const parse = (id, n) => $(id).value.split('\n').map((l) => l.split('|').map((x) => x.trim())).filter((p) => p[0]);
+  $('#lksave').onclick = () => {
+    const brand = {};
+    ['title', 'tagline', 'status', 'credit', 'homeName'].forEach((k) => { brand[k] = $('#lk_' + k).value; });
+    brand.colors = {}; ['dark', 'accent', 'link', 'background'].forEach((k) => { brand.colors[k] = $('#lc_' + k).value.trim(); });
+    brand.header = parse('#lk_header').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || ''}));
+    brand.footer = parse('#lk_footer').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || ''}));
+    brand.links = parse('#lk_links').map((p) => ({text: p[0], href: p[1] || ''}));
+    if (!confirm('Show this look to everyone who uses the service?')) return;
+    act({action: 'look', do: 'set', brand}, () => 'Look saved.  The pages show it within about a minute.');
+  };
+  $('#lkadd').onclick = () => {
+    const f = $('#lkfile').files[0]; if (!f) return toast('Choose a picture first.');
+    if (f.size > ((L.limits || {}).picture || 300000)) return toast('That picture is too large.');
+    const r = new FileReader();
+    r.onload = () => act({action: 'look', do: 'picture', file: f.name.toLowerCase(), data: String(r.result).split(',')[1] || ''}, (o) => 'Added ' + o.picture + '.  Name it in the header or footer logos to show it.');
+    r.readAsDataURL(f);
+  };
+  document.querySelectorAll('[data-unpic]').forEach((x) => { x.onclick = () => { if (confirm('Remove the picture ' + x.dataset.unpic + '?')) act({action: 'look', do: 'unpicture', file: x.dataset.unpic}, () => 'Removed.'); }; });
 }
 function scheduleCard(s) {
   const c = s.schedule || {};

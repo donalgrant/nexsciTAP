@@ -16,11 +16,16 @@ RUN { echo 'load_module modules/ngx_http_js_module.so;'; cat /etc/nginx/nginx.co
 COPY own-addresses.sh /docker-entrypoint.d/29-aiab-own-addresses.sh
 COPY proxy-secret.sh /docker-entrypoint.d/30-aiab-proxy-secret.sh
 COPY account-host.sh /docker-entrypoint.d/31-aiab-account-host.sh
-RUN chmod 755 /docker-entrypoint.d/29-aiab-own-addresses.sh /docker-entrypoint.d/30-aiab-proxy-secret.sh /docker-entrypoint.d/31-aiab-account-host.sh
+COPY account-config.sh /docker-entrypoint.d/32-aiab-account-config.sh
+RUN chmod 755 /docker-entrypoint.d/29-aiab-own-addresses.sh /docker-entrypoint.d/30-aiab-proxy-secret.sh /docker-entrypoint.d/31-aiab-account-host.sh /docker-entrypoint.d/32-aiab-account-config.sh
 
 # Defaults for a deployment with no TLS in front of it.  One that is served
 # over HTTPS sets PUBLIC_SCHEME=https and turns the cookie line into a comment.
+# The people's pool's sign-in host and region, for the account page's policy:  the pilot's unless the
+# stack says (INSTANCES-DESIGN.md).
 ENV PUBLIC_SCHEME=http \
+    SIGNIN_HOST=aiab-people-024489621410.auth.us-west-2.amazoncognito.com \
+    COGNITO_REGION=us-west-2 \
     HSTS_HEADER="" \
     TAP_BODY_MAX="60m" \
     PROXY_COOKIE_FLAGS="proxy_cookie_flags ~ nosecure samesite=lax;"

@@ -113,6 +113,16 @@ Parameters:
     Type: String
     Default: aiab-fleet-build
     Description: The fleet's build of releases (stack aiab-fleet), which moves no instance's images.
+  ServiceTitle:
+    Type: String
+    Default: Archive in a Box
+    AllowedPattern: '[A-Za-z0-9 .,()&-]{1,60}'
+    Description: The instance's name as its administrators see it, in the panel and its emails.
+  HomeName:
+    Type: String
+    Default: Caltech
+    AllowedPattern: '[A-Za-z0-9 .,()&-]{1,40}'
+    Description: What the two address ranges let in without a sign-in are called.
   Instance:
     Type: String
     Default: pilot
@@ -640,7 +650,7 @@ Resources:
                 Action: s3:ListBucket
                 Resource: !Sub arn:aws:s3:::${CatalogBucket}
                 Condition:
-                  StringLike: {s3:prefix: [staging/*, hidden/*, versions/*]}
+                  StringLike: {s3:prefix: [staging/*, hidden/*, versions/*, !Sub '${CatalogPrefix}/_brand/*']}
               - Effect: Allow
                 Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
                 Resource:
@@ -750,6 +760,8 @@ Resources:
           ECR_PREFIX: !Ref ImagePrefix
           BUILD_PROJECT: !Ref BuildProject
           INSTANCE: !Ref Instance
+          SERVICE_TITLE: !Ref ServiceTitle
+          HOME_NAME: !Ref HomeName
           TASK_CAP: !Ref TaskCap
           INGEST_CLUSTER: !Ref IngestCluster
           INGEST_TASKDEF: !Sub ${AWS::StackName}-ingest

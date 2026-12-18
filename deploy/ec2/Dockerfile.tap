@@ -67,6 +67,7 @@ COPY nexsciTAP/deploy/ec2/refresh_secret.py /opt/tap/refresh_secret.py
 COPY nexsciTAP/deploy/ec2/data_credentials.py /opt/tap/data_credentials.py
 COPY nexsciTAP/deploy/ec2/aws-config /opt/tap/aws-config
 COPY nexsciTAP/deploy/ec2/banner.py /opt/tap/banner.py
+COPY nexsciTAP/deploy/ec2/brand.py /opt/tap/brand.py
 COPY nexsciTAP/deploy/ec2/register_address.py /opt/tap/register_address.py
 COPY nexsciTAP/deploy/ec2/tap-entrypoint.sh /opt/tap/entrypoint.sh
 COPY nexsciTAP/deploy/ec2/TAP.conf.template /opt/tap/TAP.conf.template

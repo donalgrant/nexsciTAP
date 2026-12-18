@@ -205,7 +205,7 @@ def test_the_statement_goes_to_firefly_and_only_firefly_hands_one_on(tmp_path):
     conf = (tmp_path / '00-account-host.conf').read_text()
     for header, value in (('X-Portal-Statement', '""'), ('X-Portal-Groups', '""'), ('Authorization', '""'), ('X-User', '$door_user'),
                           ('X-Groups', '$door_groups'), ('X-Panel-Anonymous', '$door_anonymous'), ('X-Viewer-IP', '$viewer_ip')):
-        assert conf.count(f'proxy_set_header {header} {value};') == conf.count('proxy_pass http://127.0.0.1:8081;') == 2, header
+        assert conf.count(f'proxy_set_header {header} {value};') == conf.count('proxy_pass http://127.0.0.1:8081;') == 3, header      # the API, the notice, the brand
 
 
 def test_the_adapter_passes_it_on_as_it_is():

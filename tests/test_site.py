@@ -238,6 +238,11 @@ def test_the_account_page_keeps_its_sign_in_in_memory_and_runs_only_its_own_scri
     block = conf[conf.index('    location /account/ {'):]
     block = block[:block.index('\n    }')]
     csp = re.search(r'add_header Content-Security-Policy "([^"]+)" always;', block).group(1)
+    # The pool's sign-in host and region are the task's settings, filled in at start;  the image's own by
+    # default (INSTANCES-DESIGN.md).
+    docker = open(os.path.join(FARGATE, 'Dockerfile.proxy')).read()
+    for name in ('SIGNIN_HOST', 'COGNITO_REGION'):
+        csp = csp.replace('${%s}' % name, re.search(name + r'=(\S+)', docker).group(1))
     rules = dict((r.split()[0], r.split()[1:]) for r in csp.split('; '))
     assert rules['script-src'] == ["'self'"] and rules['frame-ancestors'] == ["'none'"] and rules['default-src'] == ["'none'"]
     host = json.load(open(os.path.join(SITE, 'account', 'config.json')))['host']
@@ -298,8 +303,10 @@ def test_without_an_account_host_nothing_changes(tmp_path):
 
 def test_the_account_page_is_served_on_its_own_host_only(tmp_path):
     # Security review of 12 December 2026, item 2.
+    host = json.load(open(os.path.join(SITE, 'account', 'config.json')))['host']
     code, conf = _account_host(tmp_path, ACCOUNT_HOST='acct.example.org";evil', PUBLIC_HOST='svc.example.org',
-                               PUBLIC_SCHEME='https', HSTS_HEADER='add_header Strict-Transport-Security "max-age=1" always;')
+                               PUBLIC_SCHEME='https', HSTS_HEADER='add_header Strict-Transport-Security "max-age=1" always;',
+                               SIGNIN_HOST=host)
     assert code == 0
     assert conf.startswith('map $host $account_host { default "acct.example.orgevil"; }')
     assert 'server_name acct.example.orgevil;' in conf
@@ -313,7 +320,7 @@ def test_the_account_page_is_served_on_its_own_host_only(tmp_path):
     assert 'location = /account/api {' in conf and 'location /about/ {' in conf
     assert 'location = /account/session { return 404; }' in conf
     assert 'return 301 https://svc.example.org$request_uri;' in conf
-    assert conf.count('proxy_set_header X-Proxy-Secret $tap_secret;') == 2
+    assert conf.count('proxy_set_header X-Proxy-Secret $tap_secret;') == 3        # (the API, the notice, the brand)
     assert 'proxy_set_header Authorization "";' in conf and '$http_authorization' not in conf
     assert conf.count('Strict-Transport-Security') == 2
     assert _account_host(tmp_path, ACCOUNT_HOST='acct.example.org', PUBLIC_HOST='')[0] != 0
@@ -433,10 +440,29 @@ def test_the_filter_for_fireflys_replies_is_built_in_and_named():
 def test_fireflys_options_are_json_and_say_what_they_should():
     import json
     stack = read(FARGATE, 'stack.yaml')
-    said = json.loads(re.search(r"PROPS_FIREFLY_OPTIONS\n\s+Value: '(.*)'", stack).group(1))
+    said = json.loads(re.search(r"PROPS_FIREFLY_OPTIONS\n\s+Value: !Sub '(.*)'", stack).group(1).replace('${ServiceTitle}', 'X'))
+    assert said['tap']['additional']['services'][0]['label'] == 'X' and said['SIAv2']['additional']['services'][0]['label'] == 'X'
     assert said['tap']['additional']['services'][0]['value'] == 'http://localhost/TAP' and said['tap']['defaultMaxrec'] == 500000
     assert said['SIAv2']['additional']['services'][0]['value'] == 'http://localhost/sia'
     mocs = said['hips']['adhocMocSource']['sources']
     # Our own tables' maps, in the place Firefly has for another archive's list.
     assert said['hips']['adhocMocIncludeAdditionSources'] == 'irsa,lsst' and "PROPS_lsst__moc__masterUrl, Value: 'http://localhost/TAP/coverage/mocs.csv'" in stack
     assert mocs[0] == 'ivo://CDS/P/allWISE/color' and len(mocs) == len(set(mocs)) == 34 and all(re.fullmatch(r'ivo://[^,\s]+', m) for m in mocs)
+
+
+def test_the_account_pages_settings_are_the_instances_own(tmp_path):
+    """account-config.sh writes config.json from the task's settings (INSTANCES-DESIGN.md);  without a
+    pool it leaves the image's own, and it keeps only plain characters."""
+    script = os.path.join(FARGATE, 'account-config.sh')
+    (tmp_path / 'account').mkdir()
+    (tmp_path / 'account' / 'config.json').write_text('{"pool": "image"}')
+    run = lambda **env: subprocess.run(['sh', script], env=dict(os.environ, SITE_ROOT=str(tmp_path), **env),
+                                       capture_output=True, text=True)
+    assert run(ACCOUNT_POOL='').returncode == 0
+    assert json.loads((tmp_path / 'account' / 'config.json').read_text()) == {'pool': 'image'}
+    r = run(ACCOUNT_POOL='us-west-2_ABC"};x', ACCOUNT_CLIENT='abc123', SIGNIN_HOST='demo-people.auth.example.com',
+            PUBLIC_HOST='demo.aiab.example.org', ACCOUNT_HOST='demo-account.aiab.example.org')
+    assert r.returncode == 0, r.stderr
+    got = json.loads((tmp_path / 'account' / 'config.json').read_text())
+    assert got == {'pool': 'us-west-2_ABCx', 'client': 'abc123', 'host': 'demo-people.auth.example.com',
+                   'service': 'demo.aiab.example.org', 'account': 'demo-account.aiab.example.org', 'secondFactor': 'required'}
