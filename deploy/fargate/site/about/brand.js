@@ -39,14 +39,14 @@
                 each('[data-brand-logo="' + side + '"]', function (e) {
                     var g = b.header[i];
                     if (!g) { e.remove(); return; }
-                    e.replaceWith(picture(g, side === 'right' ? 'caltech' : ''));
+                    e.replaceWith(picture(g, g.size === 'small' ? 'caltech' : ''));
                 });
             });
         }
         if (b.footer) {
             each('[data-brand-logos="footer"]', function (e) {
                 e.textContent = '';
-                b.footer.forEach(function (g) { e.appendChild(picture(g, 'tall')); });
+                b.footer.forEach(function (g) { e.appendChild(picture(g, g.size === 'large' ? 'tall' : g.size === 'small' ? 'caltech' : '')); });
             });
         }
         if (b.links && b.links.length) {

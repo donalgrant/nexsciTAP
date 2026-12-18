@@ -750,7 +750,7 @@ async function lookCard() {
   let L;
   try { L = await api('look'); } catch (e) { slot.innerHTML = `<div class="card gap"><h2>Look</h2><p class="note warnText">The look could not be read:  ${esc(e.message)}</p></div>`; return; }
   const b = L.brand || {}, c = b.colors || {}, lim = (L.limits || {}).text || {};
-  const lines = (list) => (list || []).map((g) => [g.file, g.alt || '', g.href || ''].join(' | ')).join('\n');
+  const lines = (list) => (list || []).map((g) => [g.file, g.alt || '', g.href || '', g.size || ''].join(' | ').replace(/( \| )+$/, '')).join('\n');
   const field = (k, label, rows) => `<label class="d" style="display:block;margin:.4em 0">${label}<br>` + (rows
     ? `<textarea id="lk_${k}" rows="${rows}" maxlength="${lim[k] || 600}" style="width:100%">${esc(b[k] || '')}</textarea>`
     : `<input id="lk_${k}" maxlength="${lim[k] || 80}" style="width:100%" value="${esc(b[k] || '')}">`) + '</label>';
@@ -760,8 +760,8 @@ async function lookCard() {
     field('title', 'Title') + field('tagline', 'What it is (under the title)', 2) + field('status', 'Who may use it, and when', 2) +
     field('credit', 'Credit line (at the foot)', 2) + field('homeName', 'What the always-admitted addresses are called (e.g. Caltech)') +
     `<div class="form">${color('dark', 'Dark')}${color('accent', 'Accent')}${color('link', 'Links')}${color('background', 'Background')}</div>` +
-    `<label class="d" style="display:block;margin:.4em 0">Header logos, left then right (picture | words | link)<br><textarea id="lk_header" rows="2" style="width:100%">${esc(lines(b.header))}</textarea></label>` +
-    `<label class="d" style="display:block;margin:.4em 0">Footer logos (picture | words | link)<br><textarea id="lk_footer" rows="3" style="width:100%">${esc(lines(b.footer))}</textarea></label>` +
+    `<label class="d" style="display:block;margin:.4em 0">Header logos, left then right (picture | words | link | small or large)<br><textarea id="lk_header" rows="2" style="width:100%">${esc(lines(b.header))}</textarea></label>` +
+    `<label class="d" style="display:block;margin:.4em 0">Footer logos (picture | words | link | small or large)<br><textarea id="lk_footer" rows="3" style="width:100%">${esc(lines(b.footer))}</textarea></label>` +
     `<label class="d" style="display:block;margin:.4em 0">Links at the foot (words | https link)<br><textarea id="lk_links" rows="2" style="width:100%">${esc((b.links || []).map((x) => x.text + ' | ' + x.href).join('\n'))}</textarea></label>` +
     `<div class="form"><button id="lksave">Save the look</button></div>` +
     `<h3>Pictures</h3><table>${(L.pictures || []).map((p) => `<tr><td class="mono">${esc(p.file)}</td><td class="num">${bytes(p.bytes)}</td><td><button class="sm" data-unpic="${esc(p.file)}">Remove</button></td></tr>`).join('') || '<tr><td class="note">None yet.</td></tr>'}</table>` +
@@ -772,8 +772,8 @@ async function lookCard() {
     const brand = {};
     ['title', 'tagline', 'status', 'credit', 'homeName'].forEach((k) => { brand[k] = $('#lk_' + k).value; });
     brand.colors = {}; ['dark', 'accent', 'link', 'background'].forEach((k) => { brand.colors[k] = $('#lc_' + k).value.trim(); });
-    brand.header = parse('#lk_header').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || ''}));
-    brand.footer = parse('#lk_footer').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || ''}));
+    brand.header = parse('#lk_header').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || '', size: p[3] || ''}));
+    brand.footer = parse('#lk_footer').map((p) => ({file: p[0], alt: p[1] || '', href: p[2] || '', size: p[3] || ''}));
     brand.links = parse('#lk_links').map((p) => ({text: p[0], href: p[1] || ''}));
     if (!confirm('Show this look to everyone who uses the service?')) return;
     act({action: 'look', do: 'set', brand}, () => 'Look saved.  The pages show it within about a minute.');

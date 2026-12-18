@@ -57,7 +57,7 @@ def test_a_look_is_written_and_the_service_keeps_all_of_it(look):
     picture(panel)
     want = {'title': 'Palomar 200-inch Archive', 'tagline': 'Spectra and images from the Hale telescope',
             'homeName': 'Caltech', 'colors': {'dark': '#102030', 'accent': '#E07020'},
-            'header': [{'file': 'mark.png', 'alt': 'Palomar', 'href': 'https://www.astro.caltech.edu/palomar/'}],
+            'header': [{'file': 'mark.png', 'alt': 'Palomar', 'href': 'https://www.astro.caltech.edu/palomar/', 'size': 'small'}],
             'footer': [], 'links': [{'text': 'Help', 'href': 'https://example.org/help'}]}
     panel.look_control({'do': 'set', 'brand': want}, 'me')
     written = s3.objects['catalogs/_brand/brand.json']
@@ -74,6 +74,7 @@ def test_a_look_is_written_and_the_service_keeps_all_of_it(look):
     ({'header': [{'file': 'mark.png', 'href': 'javascript:alert(1)'}]}, 'https'),
     ({'header': [{'file': 'mark.png'}] * 3}, 'at most 2'),
     ({'links': [{'text': 'Help', 'href': 'http://x'}]}, 'https'),
+    ({'header': [{'file': 'mark.png', 'size': 'huge'}]}, 'size'),
 ])
 def test_a_wrong_look_is_refused_with_its_reason(look, bad, says):
     panel, s3, _, _ = look

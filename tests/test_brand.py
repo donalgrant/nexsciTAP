@@ -28,7 +28,7 @@ def test_only_known_fields_are_kept_as_plain_text():
     assert 'secret' not in got
     assert got['colors'] == {'dark': '#123456', 'link': '#ABCDEF'}
     assert [g['file'] for g in got['header']] == ['mark.png']
-    assert got['footer'] == [{'file': 'photo.jpg', 'alt': 'Dome', 'href': ''}], 'a link that is not https is dropped'
+    assert got['footer'] == [{'file': 'photo.jpg', 'alt': 'Dome', 'href': '', 'size': ''}], 'a link that is not https is dropped'
     assert got['links'] == [{'text': 'Help', 'href': 'https://example.org/help'}]
 
 

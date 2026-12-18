@@ -26,6 +26,7 @@ FOLDER = '_brand/'
 TEXT = {'title': 80, 'short': 24, 'tagline': 400, 'status': 600, 'credit': 600, 'contact': 200, 'homeName': 40,
         'about': 1200}
 COLORS = ('dark', 'accent', 'link', 'background')
+SIZES = ('small', 'large')       # a logo's size beside the others;  none:  the usual
 MAX_PICTURE = 300_000
 MAX_PICTURES = 12
 MAX_LINKS = 8
@@ -70,7 +71,8 @@ def brand(given, have):
         for g in (d.get(key) or [])[:MAX_PICTURES] if isinstance(d.get(key), list) else []:
             if not isinstance(g, dict) or not NAME.fullmatch(str(g.get('file', ''))) or g['file'] not in have:
                 continue
-            got.append({'file': g['file'], 'alt': text(g.get('alt'), 120), 'href': https(g.get('href'))})
+            got.append({'file': g['file'], 'alt': text(g.get('alt'), 120), 'href': https(g.get('href')),
+                        'size': g.get('size') if g.get('size') in SIZES else ''})
         return got
     out['header'], out['footer'] = logos('header'), logos('footer')
     out['links'] = [{'text': text(x.get('text'), 80), 'href': https(x.get('href'))}

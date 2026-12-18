@@ -1656,7 +1656,11 @@ def brand_settings(body, have):
                 raise Refused('Each logo is a picture, its words and a link.')
             if g.get('file') not in have:
                 raise Refused(f'There is no picture {str(g.get("file"))[:60]!r}:  add it first.')
-            got.append({'file': g['file'], 'alt': ' '.join(str(g.get('alt') or '').split())[:120], 'href': _https(g.get('href'))})
+            size = str(g.get('size') or '').strip()
+            if size not in ('', 'small', 'large'):
+                raise Refused(f'A logo\'s size is small, large or nothing:  not {size[:20]!r}.')
+            got.append({'file': g['file'], 'alt': ' '.join(str(g.get('alt') or '').split())[:120], 'href': _https(g.get('href')),
+                        'size': size})
         if len(got) > most:
             raise Refused(f'The {place} has at most {most} logos.')
         out[place] = got
