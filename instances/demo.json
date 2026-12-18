@@ -1,5 +1,5 @@
 {
-  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Not made yet:  making it is billable and waits on David Imel.  Its host names wait on IPAC delegating aiab.ipac.caltech.edu (decision 1);  its certificates are made then.",
+  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Not made yet:  making it is billable and waits on David Imel.  Its host names wait on IPAC delegating archives.ipac.caltech.edu (decision 1;  aiab.ipac.caltech.edu is a CNAME and cannot be delegated);  its certificates are made then.",
   "name": "demo",
   "title": "Archive in a Box demonstration",
   "homeName": "Caltech",
@@ -11,8 +11,8 @@
   "adminRanges": ["134.4.0.0/16", "131.215.0.0/16"],
   "outsideAccess": "off",
   "domain": {
-    "service": "demo.aiab.ipac.caltech.edu",
-    "admin": "demo-admin.aiab.ipac.caltech.edu",
-    "account": "demo-account.aiab.ipac.caltech.edu"
+    "service": "demo.archives.ipac.caltech.edu",
+    "admin": "demo-admin.archives.ipac.caltech.edu",
+    "account": "demo-account.archives.ipac.caltech.edu"
   }
 }
