@@ -59,11 +59,11 @@ aws cloudformation package --template-file stack.yaml --s3-bucket "$BUCKET" --s3
 param() { local v; v=${!1:-}; [ -n "$v" ] && echo "$2=$v" || true; }
 CALLBACK=$(have CallbackUrl); [ "$CALLBACK" = None ] && CALLBACK=''
 deploy() {
+    local over=($(param ADMIN_CIDR AdminCidr) $(param DOMAIN_NAME DomainName) $(param CERTIFICATE_ARN CertificateArn) ${CALLBACK:+CallbackUrl=$CALLBACK})
     aws cloudformation deploy --stack-name "$STACK" --template-file "$OUT/packaged.yaml" \
         --s3-bucket "$BUCKET" --s3-prefix deploy/fleet --capabilities CAPABILITY_IAM \
         --tags Project=archive-in-a-box aiab:instance=fleet \
-        --parameter-overrides $(param ADMIN_CIDR AdminCidr) $(param DOMAIN_NAME DomainName) $(param CERTIFICATE_ARN CertificateArn) \
-            ${CALLBACK:+CallbackUrl=$CALLBACK} --no-fail-on-empty-changeset
+        ${over[@]+--parameter-overrides "${over[@]}"} --no-fail-on-empty-changeset
 }
 deploy
 NAME=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='CloudFrontName'].OutputValue" --output text)
