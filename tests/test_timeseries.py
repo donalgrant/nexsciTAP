@@ -113,3 +113,12 @@ def test_the_tool_link_encodes_the_table_address():
     u = ts.tool_link('https://aiab.ipac.caltech.edu/firefly/', 'http://localhost/lightcurve?POS=270 66.5&TABLE=x')
     assert u.startswith('https://aiab.ipac.caltech.edu/firefly/ts.html?api=lc&dataset=other&execute=true&url=')
     assert 'http%3A%2F%2Flocalhost%2Flightcurve%3FPOS%3D270%2066.5%26TABLE%3Dx' in u.replace('+', '%20')
+
+
+def test_units_are_written_as_vounits_where_they_can_be():
+    from TAP import spectral as sp
+    assert sp.vounit('erg/s/cm2/Angstrom') == 'erg.Angstrom**-1.s**-1.cm**-2'
+    assert sp.vounit('MJy/sr') == 'MJy.sr**-1' and sp.vounit('mag') == 'mag'
+    assert sp.vounit('e-/s') == 'e-/s' and sp.vounit('') == '' and sp.vounit('no such unit') == 'no such unit'
+    data = ts.votable([{'mjd': 1.0, 'value': 1.0, 'band': 'x'}], 'x', ts.timesys('UTC', 'TOPOCENTER'), kind='flux', unit='erg/s/cm2/Angstrom')
+    assert b'unit="erg.Angstrom**-1.s**-1.cm**-2"' in data

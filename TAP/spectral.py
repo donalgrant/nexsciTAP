@@ -50,6 +50,90 @@ def other_keys(h):
     return sorted({k[-1] for k in h if re.fullmatch(r'(WCSAXES|CTYPE1)[A-Z]', k)})
 
 
+LENGTH_UNITS = {'ANGSTROM', 'ANGSTROMS', 'A', 'NM', 'UM', 'MICRON', 'MICRONS', 'M', 'CM', 'MM'}
+
+
+def one_d(h):
+    """
+    Whether this header-data unit is a spectrum written as a 1-D image:  one axis (more only if of length
+    1), and that axis spectral, by its CTYPE1 (WAVE, FREQ, WAVE-LOG ...) or as IRAF writes it, CTYPE1
+    LINEAR with a length for its unit.
+    """
+    if 'XTENSION' in h and str(h['XTENSION']).strip() != 'IMAGE':
+        return False
+    try:
+        dims = [int(h[f'NAXIS{i}']) for i in range(1, int(h.get('NAXIS', 0)) + 1)]
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not dims or dims[0] < 2 or any(d != 1 for d in dims[1:]):
+        return False
+    kind = str(h.get('CTYPE1', '')).strip().upper()
+    if kind[:4] in SPECTRAL:
+        return True
+    unit = str(h.get('CUNIT1', '') or '').strip().upper().rstrip('.')
+    return kind in ('LINEAR', '') and unit in LENGTH_UNITS and h.get('CRVAL1') is not None
+
+
+def wavelengths_1d(h):
+    """The wavelength of each pixel of a 1-D spectrum's image, in meters (a numpy array)."""
+    import warnings
+    import numpy as np
+    n = int(h['NAXIS1'])
+    kind = str(h.get('CTYPE1', '')).strip().upper()
+    if kind[:4] in SPECTRAL:
+        from astropy.wcs import WCS
+        from astropy.io import fits
+        hh = fits.Header()
+        for k in ('NAXIS1', 'CTYPE1', 'CUNIT1', 'CRVAL1', 'CDELT1', 'CRPIX1', 'CD1_1', 'PC1_1', 'RESTFRQ', 'RESTWAV',
+                  'SPECSYS', 'MJD-OBS', 'DATE-OBS'):
+            if h.get(k) is not None:
+                hh[k] = h[k]
+        hh['NAXIS'], hh['WCSAXES'] = 1, 1
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')
+                w = WCS(hh)
+                values = np.asarray(w.wcs_pix2world(np.arange(n, dtype=float), 0)[0], dtype=float)
+                unit = str(w.wcs.cunit[0]) or 'm'
+        except Exception as e:
+            raise NotSpectral(f'Its spectral axis could not be read ({str(e)[:120]}).')
+        return _meters(values, unit)
+    step = h.get('CDELT1', h.get('CD1_1'))
+    if step is None:
+        raise NotSpectral('Its axis has no step (CDELT1 or CD1_1).')
+    values = float(h['CRVAL1']) + (np.arange(n, dtype=float) + 1 - float(h.get('CRPIX1', 1))) * float(step)
+    if int(h.get('DC-FLAG', 0) or 0) == 1:
+        values = 10 ** values                                       # IRAF:  log10 of the wavelength
+    unit = str(h.get('CUNIT1', 'Angstrom')).strip().rstrip('.')
+    unit = {'ANGSTROMS': 'Angstrom', 'ANGSTROM': 'Angstrom', 'A': 'Angstrom', 'MICRONS': 'um', 'MICRON': 'um'}.get(unit.upper(), unit)
+    return _meters(values, unit)
+
+
+_VOUNITS = {}
+
+
+def vounit(text):
+    """
+    A unit as the IVOA's VOUnit standard writes it, where astropy can read it:  Euclid's "erg/s/cm2/Angstrom"
+    becomes "erg.Angstrom**-1.s**-1.cm**-2".  A unit it cannot read, or one VOUnit has no name for (TESS's
+    "e-/s"), is given back as it was.
+    """
+    text = (text or '').strip()
+    if not text or text in _VOUNITS:
+        return _VOUNITS.get(text, text)
+    import warnings
+    try:
+        from astropy import units as u
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            out = u.Unit(text, parse_strict='raise').to_string('vounit')
+    except Exception:
+        out = text
+    if len(_VOUNITS) < 256:
+        _VOUNITS[text] = out
+    return out
+
+
 def _meters(values, unit):
     """Wavelengths in a unit, or frequencies, energies or wave numbers, as wavelengths in meters."""
     import numpy as np

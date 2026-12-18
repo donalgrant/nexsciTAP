@@ -480,3 +480,26 @@ def test_the_panels_own_requests_leave_nothing_for_others(private_service):
     theirs = r.headers['Location']
     requests.post(theirs + '/phase', data={'PHASE': 'ABORT'}, headers=panel, allow_redirects=False, timeout=60)
     assert requests.get(theirs + '/phase', headers=nobody, timeout=30).status_code == 200
+
+
+@pytest.mark.parametrize('ask', [('/spectrum', {'POS': '150 20', 'TABLE': 'secret'}), ('/spectrum', {'ID': ID}),
+                                 ('/lightcurve', {'POS': '150 20', 'TABLE': 'secret'}), ('/lightcurve', {'ID': ID})])
+def test_spectra_and_light_curves_give_away_nothing_of_a_private_table(private_service, ask):
+    """
+    /spectrum and /lightcurve aimed at the private collection, by every kind of asker.  Its rows are
+    images, so a spectrum or light curve of them is empty for a member too:  whether a member alone sees a
+    private spectral or time-series collection is tested with real ones (tests/test_spectrum*.py,
+    tests/test_lightcurve*.py).  Here:  nobody outside the group is told anything of the table.
+    """
+    base, _ = private_service
+    path, params = ask
+    wrong = []
+    for name, (who, member) in ASKERS.items():
+        r = requests.get(base + path, params=params, headers=who, timeout=60)
+        if r.status_code >= 500:
+            wrong.append(f'{name}: {r.status_code}')
+        if not member:
+            for word in NEVER + ('SECRET', 'a.fits'):
+                if word in r.text:
+                    wrong.append(f'{name}: the answer holds {word!r}')
+    assert not wrong, (ask, wrong)

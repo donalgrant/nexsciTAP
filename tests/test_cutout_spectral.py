@@ -149,3 +149,33 @@ def test_a_plane_that_is_not_the_image_s_size_is_left_out(tmp_path):
     body, about = cutout.cut(reader(tmp_path / "z.fits"), 1, ("circle", (150.0, 2.0, 0.02)), "z.fits",
                              spectral=kept(tmp_path / "z.fits"), companions=json.dumps({"other": 5}))
     assert "ZODI" not in about["with"]
+
+
+def test_a_cube_s_planes_are_read_a_few_at_once_and_kept_in_order(tmp_path):
+    import threading
+    import time as _time
+    p = ts.linear_cube(tmp_path / "c.fits", start=1.0, step=0.01, n=20)
+    with fits.open(p) as hdul:
+        hdul[1].data = np.arange(20 * 20 * 30, dtype="float32").reshape(20, 20, 30)
+        hdul.writeto(tmp_path / "d.fits")
+    data = (tmp_path / "d.fits").read_bytes()
+    at_once, most = [0], [0]
+    lock = threading.Lock()
+
+    def slow(a, b):
+        with lock:
+            at_once[0] += 1
+            most[0] = max(most[0], at_once[0])
+        _time.sleep(0.05)
+        with lock:
+            at_once[0] -= 1
+        return data[a:b + 1]
+
+    started = _time.monotonic()
+    body, about = cutout.cut(slow, 1, None, "d.fits", band=(1.0e-6, 1.2e-6), spectral=kept(tmp_path / "d.fits"))
+    took = _time.monotonic() - started
+    assert about["planes"] == (0, 19)
+    with opened(body) as out, fits.open(tmp_path / "d.fits") as src:
+        assert np.array_equal(out[0].data, src[1].data[0:20])
+    assert most[0] > 1 and most[0] <= cutout.PLANES_AT_ONCE
+    assert took < 20 * 0.05 * 0.6                                  # not one plane after another

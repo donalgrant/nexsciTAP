@@ -259,6 +259,8 @@ def from_table(read, row, keep_bad=False):
     import warnings
     from TAP import spectral as sp
     kept = json.loads(row['spectral'])
+    if kept.get('kind') == 'image1d':
+        return _from_image1d(read, row, kept, keep_bad)
     lay = json.loads(row['companions'])['layout'][str(row['hdu'])]
     if lay['bytes'] > 32 * 1024 * 1024:
         raise SpectrumError('This spectrum is larger than this service reads for one.', 413)
@@ -300,7 +302,53 @@ def from_table(read, row, keep_bad=False):
     return out, int(bad.sum())
 
 
-STORED = ('A spectrum as this service holds it:  from {source}, the table {hdu} of its file, its flux times the '
+def _image_at(read, lay):
+    """The header and the data (as floats) of one image unit, at the place the ingest recorded."""
+    import warnings
+    import numpy as np
+    from astropy.io import fits
+    from TAP import cutout
+    if lay['bytes'] > 32 * 1024 * 1024:
+        raise SpectrumError('This spectrum is larger than this service reads for one.', 413)
+    h, length = cutout._header_at(read, int(lay['head']))
+    if int(lay['head']) + length != lay['start']:
+        raise SpectrumError('The spectrum\'s file is not as its table describes it.', 502)
+    raw = read(lay['start'], lay['start'] + lay['bytes'] - 1) if lay['bytes'] else b''
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        data = fits.ImageHDU.fromstring(h.tostring().encode('ascii') + raw + b'\0' * (-len(raw) % 2880)).data
+    return h, np.asarray(data, dtype=float).ravel()
+
+
+def _from_image1d(read, row, kept, keep_bad):
+    """The points of a spectrum written as a 1-D image (TAP/spectral.py, one_d), with its error image if it has one."""
+    import numpy as np
+    from TAP import spectral as sp
+    layout = json.loads(row['companions'])['layout']
+    h, flux = _image_at(read, layout[str(row['hdu'])])
+    try:
+        wave = sp.wavelengths_1d(h)
+    except sp.NotSpectral as e:
+        raise SpectrumError(str(e), 502)
+    err = None
+    if kept.get('error_hdu') is not None and str(kept['error_hdu']) in layout:
+        _, e = _image_at(read, layout[str(kept['error_hdu'])])
+        if len(e) == len(flux):
+            with np.errstate(invalid='ignore', divide='ignore'):
+                err = {'variance': np.sqrt(e), 'ivar': 1 / np.sqrt(e)}.get(kept.get('error_is'), e)
+    bad = ~np.isfinite(flux) | ~np.isfinite(wave) | (wave <= 0)
+    out = []
+    for i in range(len(wave)):
+        if bad[i] and not keep_bad:
+            continue
+        out.append({'wave': float(wave[i]), 'width': None, 'flux': float(flux[i]),
+                    'err': None if err is None or not np.isfinite(err[i]) else float(err[i]),
+                    'flags': None, 'partial': bool(bad[i]), 'npix': None, 'x': None, 'y': None, 'mjd': row.get('t_min'),
+                    'image': row['obs_publisher_did'], 'unit': kept.get('flux_unit') or ''})
+    return out, int(bad.sum())
+
+
+STORED = ('A spectrum as this service holds it:  from {source}, the unit {hdu} of its file, its flux times the '
           'table\'s scale, its error from the error column.  Points its mask marks not to use are left out.')
 
 
@@ -343,7 +391,8 @@ def _number(v):
 def votable(points, ra, dec, about, warnings_=()):
     """A Spectrum DM 1.1 VOTable of the points (sorted by wavelength), as bytes."""
     points = sorted(points, key=lambda q: q['wave'])
-    unit = next((q['unit'] for q in points if q.get('unit')), '') or ''
+    from TAP import spectral as sp
+    unit = sp.vounit(next((q['unit'] for q in points if q.get('unit')), '') or '')
     out = ['<?xml version="1.0" encoding="utf-8"?>',
            '<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">',
            '  <RESOURCE type="results" utype="spec:Spectrum">',

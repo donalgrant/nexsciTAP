@@ -110,6 +110,8 @@ def test_a_spectrum_is_given_with_its_scale_error_and_mask(service):
     assert len(t) == 65 and any('5 point(s)' in s for s in said)               # the 5 marked not to use, and not the 3 of another bit
     assert t['wavelength'][0] == pytest.approx(1.25) and str(t['wavelength'].unit) in ('um', 'micron')
     assert np.allclose(t['flux'], (5.0 + n) * 1e-16) and np.allclose(t['flux_err'], 2.0 * 1e-16)
+    r2 = requests.get(base + '/spectrum', params={'ID': r['obs_publisher_did']}, headers=tpp.ANON, timeout=30)
+    assert b'unit="erg.Angstrom**-1.s**-1.cm**-2"' in r2.content          # Euclid's unit, as a VOUnit
     k, _ = votable(requests.get(base + '/spectrum', params={'ID': r['obs_publisher_did'], 'PARTIAL': 'keep'}, headers=tpp.ANON, timeout=30))
     assert len(k) == 70 and int(k['partial'].sum()) == 5
 

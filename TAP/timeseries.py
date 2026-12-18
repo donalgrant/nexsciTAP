@@ -408,7 +408,9 @@ def votable(points, about, system, kind='mag', unit=None, ra=None, dec=None, ban
     (and dist).  bands:  {name: {'identifier', 'wavelength' (um), 'system'}}, any of them may be left
     out.  system:  as timesys() makes it.
     """
+    from TAP import spectral as sp
     points = sorted(points, key=lambda q: q['mjd'])
+    unit = sp.vounit(unit) if unit else unit
     bands = dict(bands or {})
     for q in points:
         bands.setdefault(q.get('band') or '', {})

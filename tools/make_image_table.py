@@ -871,6 +871,8 @@ def rows_of(source, f, settings):
         rows.append(row)
     if settings.get('spectrum'):
         rows += _spectra_of(source, f, units, settings)
+    if not settings.get('timeseries'):
+        rows += _image_spectra_of(source, f, units, settings)
     if settings.get('timeseries'):
         rows += _timeseries_of(source, f, units, settings)
         if not rows:
@@ -996,6 +998,92 @@ def _spectra_of(source, f, units, settings):
         for k, v in settings['constants'].items():
             row[k] = v
         _ = (t, step, u)
+        rows.append(row)
+    return rows
+
+
+ERROR_NAMES = {'ERR': 'sigma', 'ERROR': 'sigma', 'SIGMA': 'sigma', 'STDDEV': 'sigma', 'NOISE': 'sigma',
+               'VAR': 'variance', 'VARIANCE': 'variance', 'IVAR': 'ivar', 'INVVAR': 'ivar'}
+
+
+def _image_spectra_of(source, f, units, settings):
+    """
+    The rows of spectra written as 1-D images (TAP/spectral.py, one_d):  one axis, and that axis spectral,
+    as IRAF and others write them.  No mapping is needed.  An image of the same length beside it whose
+    EXTNAME says it is an error (ERROR_NAMES) is its error.
+    """
+    import numpy as np
+    from TAP import spectral as sp
+    kw = settings['keywords']
+    primary = units[0][1]
+    heads = {u[0]: (0 if i == 0 else units[i - 1][2] + units[i - 1][3]) for i, u in enumerate(units)}
+    rows = []
+    for index, h, start, nbytes in units:
+        if not sp.one_d(h) or not nbytes:
+            continue
+        name = str(h.get('EXTNAME', '')).strip()
+        if name.upper() in ERROR_NAMES:
+            continue                                        # an error, not a spectrum
+        if nbytes > TABLE_BYTES * 8:
+            raise Problem('spectral', f'The spectrum {name or index} is over {TABLE_BYTES * 8 // 1024 ** 2} MB.')
+        try:
+            meters = sp.wavelengths_1d(h)
+        except sp.NotSpectral as e:
+            raise Problem('spectral', f'The spectrum {name or index}:  {e}')
+        raw = units.read(start, start + nbytes - 1)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            from astropy.io import fits
+            flux = np.asarray(fits.ImageHDU.fromstring(h.tostring().encode('ascii') + raw + b'\0' * (-len(raw) % BLOCK)).data,
+                              dtype=float).ravel()
+        good = np.isfinite(meters) & (meters > 0) & np.isfinite(flux)
+        if not good.any():
+            continue
+        where = _position(h, units, primary)
+        if where is None:
+            raise Problem('spectral', f'The spectrum {name or index} has no position in its header or the primary\'s '
+                                      '(' + ', '.join(a + '/' + d for a, d in POSITION_KEYS) + ').')
+        ra, dec = where
+        error = next(((i, ERROR_NAMES[str(eh.get('EXTNAME', '')).strip().upper()]) for i, eh, _, eb in units
+                      if i != index and str(eh.get('EXTNAME', '')).strip().upper() in ERROR_NAMES
+                      and str(eh.get('XTENSION', '')).strip() == 'IMAGE' and eh.get('NAXIS1') == h.get('NAXIS1') and eb), None)
+        r = 1.0 / 3600
+        corners = _square(ra, dec, r)
+        stem = re.sub(FITS_NAME, '', f['name'])
+        did = f"ivo://{settings['authority']}/{settings['collection']}?{f['name']}#{index}"
+        funit = str(h.get('BUNIT', '') or '').strip()
+        kept = {'kind': 'image1d', 'flux_unit': funit, 'error_hdu': error[0] if error else None,
+                'error_is': error[1] if error else None, 'source': source.url(f, settings.get('base_url'))}
+        layout = {str(index): {'start': start, 'bytes': nbytes, 'head': heads[index]}}
+        if error:
+            e = next(u for u in units if u[0] == error[0])
+            layout[str(error[0])] = {'start': e[2], 'bytes': e[3], 'head': heads[error[0]]}
+        row = {
+            'obs_collection': settings['collection'], 'obs_id': f"{_first(kw['obs_id'], primary) or stem}" + (f':{name}' if name else ''),
+            'dataproduct_type': 'spectrum', 'calib_level': settings['calib_level'],
+            'target_name': _first(kw['target_name'], h, primary) or stem,
+            'ra': ra, 'dec': dec, 's_ra': ra, 's_dec': dec, 's_fov': 2 * r * math.sqrt(2) * 1.001,
+            's_region': 'POLYGON ICRS ' + ' '.join(f'{a:.7f} {b:.7f}' for a, b in corners),
+            's_xel1': 1, 's_xel2': 1, 's_pixel_scale': None, 't_min': _mjd(_first(kw['t_min'], h, primary)),
+            't_max': _mjd(_first(kw['t_max'], h, primary)), 't_exptime': None, 't_xel': None,
+            'em_min': float(meters[good].min()), 'em_max': float(meters[good].max()), 'em_res_power': None,
+            'em_xel': int(good.sum()), 'pol_xel': 0, 'o_ucd': 'phot.flux.density',
+            'facility_name': _first(kw['facility_name'], primary, h), 'instrument_name': _first(kw['instrument_name'], primary, h),
+            'filter': None, 'bunit': funit or None,
+            'access_url': (f"{settings['service_url']}/spectrum?ID={urllib.parse.quote(did, safe='')}" if settings.get('service_url')
+                           else source.url(f, settings.get('base_url'))),
+            'access_format': 'application/x-votable+xml' if settings.get('service_url') else 'application/fits',
+            'access_estsize': max(1, round(nbytes / 1000)), 'hdu': index, 'file': f['name'], 'file_etag': f.get('etag') or None,
+            'distortion_dropped': 0, 'sky_wcs': None, 'spectral': json.dumps(kept, separators=(',', ':')),
+            'companions': json.dumps({'layout': layout}, separators=(',', ':')), 'obs_publisher_did': did,
+        }
+        try:
+            exptime = float(_first(kw['t_exptime'], h, primary))
+            row['t_exptime'] = exptime if 0 <= exptime <= EXPTIME_MOST else None
+        except (TypeError, ValueError):
+            pass
+        for k, v in settings['constants'].items():
+            row[k] = v
         rows.append(row)
     return rows
 

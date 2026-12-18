@@ -682,6 +682,9 @@ def _row_tiles(read, h, start, y0, y1):
     return out
 
 
+PLANES_AT_ONCE = 8         # planes of a cube read at once for a cutout
+
+
 def _cut_unit(read, h, start, x0, x1, y0, y1, planes, nx, ny):
     """The data of one image (or cube) for a box and planes, as big-endian bytes;  and the bytes read."""
     import numpy as np
@@ -699,15 +702,22 @@ def _cut_unit(read, h, start, x0, x1, y0, y1, planes, nx, ny):
         raise CutoutError(f'This cutout spans {p1 - p0 + 1:,} plane(s) of {rows:,} rows of an image {nx:,} pixels wide, '
                           f'{want / 1e6:,.0f} MB to read, and this service reads at most {most() / 1e6:,.0f} MB for one.  '
                           'Ask for a smaller region or band.', 413)
-    pieces = []
-    for p in range(p0, p1 + 1):
+    def plane(p):
         first = start + (p * ny + y0) * nx * step
         got = read(first, first + rows * nx * step - 1)
         if len(got) != rows * nx * step:
             raise CutoutError('The image file is shorter than its header says.', 502)
         if x0 > 0 or x1 < nx - 1:
             got = np.frombuffer(got, dtype=np.dtype(f'V{step}')).reshape(rows, nx)[:, x0:x1 + 1].tobytes()
-        pieces.append(got)
+        return got
+
+    if p1 == p0:
+        return plane(p0), want
+    # The planes of a cube, a few at once:  each is a range read of its own, and one after another 23
+    # planes took 13 s (17 December 2026).  In order, whatever order they come back in.
+    import concurrent.futures as cf
+    with cf.ThreadPoolExecutor(min(PLANES_AT_ONCE, p1 - p0 + 1)) as pool:
+        pieces = list(pool.map(plane, range(p0, p1 + 1)))
     return b''.join(pieces), want
 
 
