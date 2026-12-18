@@ -125,7 +125,12 @@ def settings(d):
         'DomainName': dom.get('admin', ''), 'CertificateArn': certs.get('admin', ''),
         'ServiceUrl': 'https://' + dom['service'] if dom.get('service') else '',
     }
-    people = {'ServiceName': dom.get('service', ''), 'AccountName': dom.get('account', '')}
+    people = {'ServiceName': dom.get('service', ''), 'AccountName': dom.get('account') or dom.get('service', '')}
+    if not dom.get('service'):
+        # No host name yet:  the people's pool and the panel go on naming the service by CloudFront's own
+        # address, which only the stacks know (as the demo did from 18 December 2026).
+        people = {}
+        panel.pop('ServiceUrl')
     return {'service': service, 'panel': panel, 'people': people, 'firewall': {}}
 
 
@@ -259,9 +264,12 @@ def status(d):
         tags = aws('ecr', 'describe-images', '--repository-name', 'aiab-tap', '--image-ids',
                    f'imageDigest={digest}', region=d['region'])['imageDetails'][0].get('imageTags', [])
         line['release'] = next((t for t in tags if re.fullmatch(r'[0-9a-f]{7}', t)), '?')
-    dom = d['domain']
-    line['service'] = 'https://' + dom['service'] + '/' if dom.get('service') else ''
-    line['panel'] = 'https://' + dom['admin'] + '/' if dom.get('admin') else ''
+    # Where each answers now (its own name once it has one, else CloudFront's), from the stacks themselves.
+    out = lambda stack, key: next((o['OutputValue'] for o in (aws('cloudformation', 'describe-stacks', '--stack-name', stack,
+                                   region=d['region'], check=False).get('Stacks') or [{}])[0].get('Outputs', [])
+                                   if o['OutputKey'] == key), '')
+    line['service'] = out(st['service'], 'TapUrl').rsplit('/TAP', 1)[0] + '/'
+    line['panel'] = out(st['panel'], 'PanelUrl')
     return line
 
 

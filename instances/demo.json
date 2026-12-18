@@ -1,18 +1,28 @@
 {
-  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Not made yet:  making it is billable and waits on David Imel.  Its host names wait on IPAC delegating archives.ipac.caltech.edu (decision 1;  aiab.ipac.caltech.edu is a CNAME and cannot be delegated);  its certificates are made then.",
+  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Made on 18 December 2026.  It answers at CloudFront's own addresses until it has host names:  those wait on IPAC delegating a subdomain for instances (archives.ipac.caltech.edu was refused as too general;  another name is being chosen).",
   "name": "demo",
   "title": "Archive in a Box demonstration",
   "homeName": "Caltech",
   "account": "024489621410",
   "region": "us-west-2",
   "bucket": "aiab-demo-024489621410-catalogs",
-  "network": {"vpc": "vpc-4e4ff42b", "subnets": "subnet-f0be2d95,subnet-ff6ddc88"},
-  "allowedRanges": ["134.4.0.0/16", "131.215.0.0/16"],
-  "adminRanges": ["134.4.0.0/16", "131.215.0.0/16"],
+  "network": {
+    "vpc": "vpc-4e4ff42b",
+    "subnets": "subnet-f0be2d95,subnet-ff6ddc88"
+  },
+  "allowedRanges": [
+    "134.4.0.0/16",
+    "131.215.0.0/16"
+  ],
+  "adminRanges": [
+    "134.4.0.0/16",
+    "131.215.0.0/16"
+  ],
   "outsideAccess": "off",
   "domain": {
-    "service": "demo.archives.ipac.caltech.edu",
-    "admin": "demo-admin.archives.ipac.caltech.edu",
-    "account": "demo-account.archives.ipac.caltech.edu"
-  }
+    "service": "",
+    "admin": "",
+    "account": ""
+  },
+  "panelTitle": "Archive in a Box demonstration"
 }
