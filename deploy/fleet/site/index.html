@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Archive in a Box fleet</title>
+<link rel="stylesheet" href="fleet.css">
+<script src="fleet.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="top">
+    <h1>Archive in a Box:  every instance</h1>
+    <span class="stage" id="who"></span>
+    <button id="refresh">Refresh</button>
+    <button id="signout" hidden>Sign out</button>
+  </div>
+  <p class="quiet">Read-only.  Each instance is run from its own control panel;  nothing here changes one.</p>
+</header>
+<main>
+  <section id="state" class="quiet">Loading…</section>
+  <section id="fleet"></section>
+  <section id="releases"></section>
+  <section id="notes" class="quiet small"></section>
+</main>
+</body>
+</html>

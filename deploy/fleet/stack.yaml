@@ -1,13 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Archive in a Box - what all instances share (INSTANCES-DESIGN.md):  the build of a release, and the
-  record of releases.  An instance runs the images its own tag names (at-<instance>), and is moved to a
-  release on purpose;  a build here changes no instance.
+  Archive in a Box - what all instances share (INSTANCES-DESIGN.md):  the build of a release, the
+  record of releases, and the fleet view.  An instance runs the images its own tag names (at-<instance>),
+  and is moved to a release on purpose;  a build here changes no instance, and the fleet view only reads.
 
-# Deploy:
-#   aws cloudformation deploy --stack-name aiab-fleet --template-file deploy/fleet/stack.yaml \
-#     --capabilities CAPABILITY_IAM --tags Project=archive-in-a-box aiab:instance=fleet \
-#     --profile ipac-mgr --region us-west-2
+# Deploy with deploy/fleet/deploy.sh, which packages the fleet view's function and uploads its page and
+# the list of instances (from the fork's instances/*.json).
 #
 # The ECR repositories <ImagePrefix>-tap, -proxy and -firefly are not this stack's:  they were made
 # before it (by hand, November 2026) and hold every release.  Nothing here deletes them.
@@ -35,6 +33,37 @@ Parameters:
     Type: String
     Default: ipac/firefly:2026.4.1
     Description: Public Firefly image the build copies into ECR.
+  # ---- the fleet view (phase 5) ----
+  AdminCidr:
+    Type: String
+    Default: 134.4.0.0/16,131.215.0.0/16
+    AllowedPattern: '^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d)(,((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)/(3[0-2]|[12]?\d))*$'
+    Description: "The IPv4 ranges admitted to the fleet view, separated by commas.  The outer door;  sign-in is the inner one."
+  SignIn:
+    Type: String
+    AllowedValues: [required, 'off']
+    Default: required
+  SessionHours:
+    Type: Number
+    Default: 8
+    MinValue: 1
+    MaxValue: 24
+  CallbackUrl:
+    Type: String
+    Default: ''
+    Description: "Where sign-in returns when the view has no name of its own (CloudFront's address;  deploy.sh fills it in)."
+  DomainName:
+    Type: String
+    Default: ''
+    Description: "The fleet view's own host name, e.g. fleet.aiab-instances.ipac.caltech.edu.  Empty:  CloudFront's name."
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: A certificate in us-east-1 for DomainName.
+
+Conditions:
+  HaveDomain: !Not [!Equals [!Ref DomainName, '']]
+  HaveCallback: !Not [!Equals [!Ref CallbackUrl, '']]
 
 Resources:
   FleetBucket:
@@ -72,6 +101,14 @@ Resources:
             Action: 's3:*'
             Resource: [!GetAtt FleetBucket.Arn, !Sub '${FleetBucket.Arn}/*']
             Condition: {Bool: {'aws:SecureTransport': 'false'}}
+          - Sid: PageThroughCloudFrontOnly
+            Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub ${FleetBucket.Arn}/site/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
 
   BuildRole:
     Type: AWS::IAM::Role
@@ -143,8 +180,302 @@ Resources:
                 - git -C nexsciTAP checkout --quiet "$SOURCE_REF"
                 - bash nexsciTAP/deploy/fargate/build-images.sh
 
+  # ---- the fleet view (INSTANCES-DESIGN.md, phase 5) ------------------------------------------
+  # One page and one function, for IPAC:  every instance on one page.  It only reads:  its role may
+  # describe stacks, services, images and metrics, read four state files of each instance's panel, and
+  # write nothing but its own cache.  Its people are IPAC staff, invited by an administrator, each with
+  # a password and an authenticator app, in a pool of its own (not any instance's).
+
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AWS::StackName}-view
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailSubject: Archive in a Box fleet view - your account
+          EmailMessage: >-
+            An account for the Archive in a Box fleet view has been made for {username}.
+            Your temporary password is {####}  It is good for seven days.  At your first
+            sign-in you choose your own password and add the fleet view to an authenticator app.
+      MfaConfiguration: 'ON'
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - {Name: verified_email, Priority: 1}
+
+  UsersDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref Users
+      Domain: !Sub ${AWS::StackName}-${AWS::AccountId}
+
+  UsersClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      ClientName: fleet-page
+      GenerateSecret: false
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, aws.cognito.signin.user.admin]
+      CallbackURLs:
+        - !If [HaveDomain, !Sub 'https://${DomainName}/', !If [HaveCallback, !Ref CallbackUrl, 'https://example.invalid/']]
+      LogoutURLs:
+        - !If [HaveDomain, !Sub 'https://${DomainName}/', !If [HaveCallback, !Ref CallbackUrl, 'https://example.invalid/']]
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_ADMIN_USER_PASSWORD_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: !Ref SessionHours
+      IdTokenValidity: !Ref SessionHours
+      RefreshTokenValidity: 1
+      TokenValidityUnits: {AccessToken: hours, IdToken: hours, RefreshToken: days}
+
+  ViewRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-the-fleet
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: OwnLog
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-view*
+              - Sid: InstancesStacks
+                Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DescribeStackResource]
+                Resource: !Sub arn:aws:cloudformation:*:${AWS::AccountId}:stack/aiab-*/*
+              - Sid: InstancesServices
+                Effect: Allow
+                Action: ecs:DescribeServices
+                Resource: !Sub arn:aws:ecs:*:${AWS::AccountId}:service/*
+              - Sid: TaskSizes       # cannot be held to a resource
+                Effect: Allow
+                Action: ecs:DescribeTaskDefinition
+                Resource: '*'
+              - Sid: Releases
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:DescribeImages]
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ImagePrefix}-tap
+              - Sid: PanelsState     # four files of each instance's panel, read only
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - arn:aws:s3:::aiab-*/state/watch.json
+                  - arn:aws:s3:::aiab-*/state/canary.json
+                  - arn:aws:s3:::aiab-*/state/schedule.json
+                  - arn:aws:s3:::aiab-*/state/datasets.json
+              - Sid: FleetRead
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub ${FleetBucket.Arn}/instances.json
+                  - !Sub ${FleetBucket.Arn}/releases/*
+                  - !Sub ${FleetBucket.Arn}/state/*
+              - Sid: FleetList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt FleetBucket.Arn
+                Condition: {StringLike: {'s3:prefix': ['releases/*', 'state/*']}}
+              - Sid: OwnCache
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${FleetBucket.Arn}/state/cost.json
+              - Sid: Metrics         # neither can be held to a resource
+                Effect: Allow
+                Action: [cloudwatch:GetMetricData, ce:GetCostAndUsage]
+                Resource: '*'
+
+  ViewFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-view
+      Description: Archive in a Box fleet view - reads every instance, changes none
+      Runtime: python3.12
+      Handler: fleet.handler
+      Code: functions/
+      Role: !GetAtt ViewRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          FLEET_BUCKET: !Ref FleetBucket
+          IMAGE_PREFIX: !Ref ImagePrefix
+          SIGN_IN: !Ref SignIn
+          SIGN_IN_HOST: !Sub ${UsersDomain}.auth.${AWS::Region}.amazoncognito.com
+          SIGN_IN_CLIENT: !Ref UsersClient
+          SIGN_IN_POOL: !Ref Users
+          SIGN_IN_RETURN: !If [HaveDomain, !Sub 'https://${DomainName}/', !Ref CallbackUrl]
+
+  ViewLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ViewFunction}
+      RetentionInDays: 30
+
+  ViewUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt ViewFunction.Arn
+      AuthType: AWS_IAM
+
+  ViewUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ViewFunction.Arn
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      FunctionUrlAuthType: AWS_IAM
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  ViewInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ViewFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  AccessFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${AWS::StackName}-access
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Admit the allowed address ranges only
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        function toInt(ip) {
+            var p = ip.split('.');
+            if (p.length !== 4) { return null; }
+            return ((+p[0] << 24) | (+p[1] << 16) | (+p[2] << 8) | +p[3]) >>> 0;
+        }
+        function handler(event) {
+            var allowed = '${AdminCidr}'.split(',');
+            var ip = toInt(event.viewer.ip);
+            if (ip !== null) {
+                for (var i = 0; i < allowed.length; i++) {
+                    var parts = allowed[i].split('/');
+                    var bits = +parts[1];
+                    var mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
+                    if (((ip & mask) >>> 0) === ((toInt(parts[0]) & mask) >>> 0)) {
+                        return event.request;
+                    }
+                }
+            }
+            return { statusCode: 403, statusDescription: 'Forbidden' };
+        }
+
+  PageAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-page
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FunctionAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-view
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Script only from the page's own files;  connections only to its own /api/ and Cognito's token host.
+  PageHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub ${AWS::StackName}-page-headers
+        Comment: Security headers of the Archive in a Box fleet view
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: !Sub "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://${UsersDomain}.auth.${AWS::Region}.amazoncognito.com; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+          ContentTypeOptions: {Override: true}
+          FrameOptions: {Override: true, FrameOption: DENY}
+          ReferrerPolicy: {Override: true, ReferrerPolicy: no-referrer}
+          StrictTransportSecurity: {Override: true, AccessControlMaxAgeSec: 31536000, IncludeSubdomains: false, Preload: false}
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub ${AWS::StackName} - Archive in a Box fleet view
+        HttpVersion: http2
+        IPV6Enabled: false          # the access check understands IPv4 only
+        PriceClass: PriceClass_100
+        Aliases: !If [HaveDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HaveDomain
+          - {AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021}
+          - !Ref AWS::NoValue
+        DefaultRootObject: index.html
+        Origins:
+          - Id: page
+            DomainName: !GetAtt FleetBucket.RegionalDomainName
+            OriginPath: /site
+            S3OriginConfig: {OriginAccessIdentity: ''}
+            OriginAccessControlId: !Ref PageAccess
+          - Id: view
+            DomainName: !Select [2, !Split ['/', !GetAtt ViewUrl.FunctionUrl]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginReadTimeout: 60
+            OriginAccessControlId: !Ref FunctionAccess
+        DefaultCacheBehavior:
+          TargetOriginId: page
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad            # managed: CachingDisabled
+          ResponseHeadersPolicyId: !Ref PageHeaders
+          FunctionAssociations:
+            - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: view
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # managed: CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # managed: AllViewerExceptHostHeader
+            ResponseHeadersPolicyId: !Ref PageHeaders
+            FunctionAssociations:
+              - {EventType: viewer-request, FunctionARN: !GetAtt AccessFunction.FunctionMetadata.FunctionARN}
+
 Outputs:
   BuildProject:
     Value: !Ref BuildProject
   FleetBucket:
     Value: !Ref FleetBucket
+  ViewUrl:
+    Value: !If [HaveDomain, !Sub 'https://${DomainName}/', !Sub 'https://${Distribution.DomainName}/']
+  CloudFrontName:
+    Value: !GetAtt Distribution.DomainName
+  UserPool:
+    Value: !Ref Users
+  UserPoolClient:
+    Value: !Ref UsersClient
