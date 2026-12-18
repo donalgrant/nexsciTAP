@@ -37,6 +37,8 @@ def test_sums():
     c = fleet.canary_of({'last': {'ok': False, 'at': 5, 'checks': [{'name': 'a', 'ok': True}, {'name': 'b', 'ok': False}]}})
     assert c == {'ok': False, 'at': 5, 'checks': 2, 'failed': ['b']}
     assert fleet.canary_of({}) is None
+    assert fleet.canary_of({'last': {'ok': None, 'checks': [], 'skipped': 'standby', 'at': 3}})['skipped'] == 'standby'
+    assert fleet.tables_of(None) is None
     t = fleet.tables_of({'tables': {'a': {'rows': '10'}, 'b': {'rows': ''}, 'c': {}}, 'at': 7})
     assert t == {'tables': 3, 'rows': 10, 'at': 7}
     assert fleet.running_hours([0, 5, 3, 0, 1]) == 3
@@ -78,7 +80,7 @@ def test_one_instance_read_from_its_stacks_panel_and_metrics(aws):
         {'OutputKey': k, 'OutputValue': v} for k, v in outputs[StackName].items()]}]}
     answers[('cloudformation', 'describe_stack_resource')] = lambda StackName, LogicalResourceId: {
         'StackResourceDetail': {'PhysicalResourceId': f'{LogicalResourceId.lower()}-id'}}
-    answers[('ecs', 'describe_services')] = {'services': [{'runningCount': 0, 'desiredCount': 0, 'taskDefinition': 'td'}]}
+    answers[('ecs', 'describe_services')] = lambda cluster, services: services == ['service-id'] and {'services': [{'runningCount': 0, 'desiredCount': 0, 'taskDefinition': 'td'}]}
     answers[('ecs', 'describe_task_definition')] = {'taskDefinition': {'cpu': '2048', 'memory': '16384'}}
     answers[('ecr', 'batch_get_image')] = {'images': [{'imageId': {'imageDigest': 'sha256:1'}}]}
     answers[('ecr', 'describe_images')] = {'imageDetails': [{'imageTags': ['at-demo', '2bf5a53', 'live']}]}

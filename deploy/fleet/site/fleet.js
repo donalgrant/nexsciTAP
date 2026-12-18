@@ -66,6 +66,7 @@ function alerts(l) {
 }
 function canary(c) {
   if (!c) return '<span class="pill none">none</span>';
+  if (c.skipped) return `<span class="pill none">not run</span><div class="small quiet">${esc(c.skipped)}, ${esc(ago(+c.at))}</div>`;
   return `<span class="pill ${c.ok ? 'ok' : 'bad'}">${c.ok ? 'passing' : 'failing'}</span><div class="small quiet">${num(c.checks)} checks, ${esc(ago(+c.at))}${c.failed && c.failed.length ? ';  failed:  ' + esc(c.failed.join(', ')) : ''}</div>`;
 }
 function schedule(s) {
@@ -82,7 +83,7 @@ function draw(f) {
     <td><code>${esc(l.release || '')}</code></td>
     <td>${alerts(l)}</td>
     <td>${canary(l.canary)}</td>
-    <td class="n">${l.data ? num(l.data.tables) + '<div class="small quiet">' + num(l.data.rows) + ' rows</div>' : ''}</td>
+    <td class="n">${l.data ? num(l.data.tables) + '<div class="small quiet">' + num(l.data.rows) + ' rows</div>' : l.state === 'elsewhere' || l.state === 'not made' ? '' : '<span class="small quiet">not known yet</span>'}</td>
     <td class="n">${l.requests == null ? '' : num(l.requests)}${bars(l.byDay)}</td>
     <td class="n">${l.hours == null ? '' : num(l.hours) + ' h'}</td>
     <td class="n">${l.cost ? money(l.cost.estimate) : ''}</td>
@@ -93,7 +94,7 @@ function draw(f) {
   $('#releases').innerHTML = `<h2>Releases</h2><table><tr><th>Release</th><th>Built</th><th>Firefly</th><th>Run by</th></tr>` +
     f.releases.map((r) => `<tr><td><code>${esc(r.release)}</code></td><td>${esc((r.built || '').replace('T', ' ').slice(0, 16))} UTC</td><td>${esc(r.firefly || '')}</td><td>${esc(r.runBy.join(', '))}</td></tr>`).join('') + '</table>';
   const c = f.accountCost || {};
-  $('#notes').innerHTML = `<p>Tables, alerts and canary are each instance's own panel's, as that panel last saw them.  Requests are its CloudFront distribution's;  running hours are hours in which its service had a task.  <b>Cost is an estimate:</b>  running hours times the task's price, and about $30 a month standing (load balancer, firewall and the rest).  ` +
+  $('#notes').innerHTML = `<p>Tables, alerts and canary are each instance's own panel's, as that panel last saw them (its tables are known once its Datasets tab has been opened).  Requests are its CloudFront distribution's;  running hours are hours in which its service had a task.  <b>Cost is an estimate:</b>  running hours times the task's price, and about $30 a month standing (load balancer, firewall and the rest).  ` +
     (c.total != null ? `The whole AWS account spent ${money(c.total)} from ${esc(c.from)} to ${esc(c.to)}, all instances and its other work together, by Cost Explorer.` : '') + `</p><p>As of ${esc(new Date(f.asOf * 1000).toLocaleString())}.</p>`;
   $('#state').textContent = '';
 }

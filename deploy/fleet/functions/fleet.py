@@ -118,14 +118,18 @@ def canary_of(canary):
     last = (canary or {}).get('last') or {}
     if not last:
         return None
+    if last.get('skipped'):
+        return {'ok': None, 'at': last.get('at'), 'skipped': str(last['skipped'])[:60], 'checks': 0, 'failed': []}
     checks = last.get('checks') or []
     failed = [c.get('name') for c in checks if isinstance(c, dict) and not c.get('ok')]
     return {'ok': bool(last.get('ok')), 'at': last.get('at'), 'checks': len(checks), 'failed': failed[:5]}
 
 
 def tables_of(datasets):
-    """How many tables the panel last saw served, and their rows (those it knows)."""
-    tables = (datasets or {}).get('tables') or {}
+    """How many tables the panel last saw served, and their rows (those it knows);  None if it has not looked."""
+    if not datasets:
+        return None
+    tables = datasets.get('tables') or {}
     rows = 0
     for t in tables.values():
         try:
@@ -226,7 +230,8 @@ def instance_line(d, account, now=None):
     line['panel'] = pan_out.get('PanelUrl')
 
     cluster = part('cluster', lambda: _resource(st['service'], 'Cluster', region))
-    service = part('service', lambda: _resource(st['service'], 'Service', region))
+    # The stack gives the service's ARN;  ECS and its metrics name it by its last part.
+    service = part('service', lambda: (_resource(st['service'], 'Service', region) or '').split('/')[-1] or None)
     distribution = part('distribution', lambda: _resource(st['service'], 'Distribution', region))
     rate = None
     if cluster and service:
