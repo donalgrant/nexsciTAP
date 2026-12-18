@@ -188,14 +188,8 @@ def links(base, idents, found, overflow=False, public=None, sign=None, spectra=N
         kind = _kind(row)
         rows.append(_row((ident, own_way(row[1], base, public), None, None, f'The {kind} file', '#this', None,
                           row[2] or 'application/fits', size, '#' + kind, 'false', 'true')))
-        if kind == 'timeseries' and row[1] and '/lightcurve?' in row[1]:
-            # Firefly's Time Series Tool (phase folding), on this light curve:  Firefly's server fetches the
-            # table itself, inside the task, with the person it asks for (TIMESERIES-DESIGN.md, phase 4).
-            from TAP import timeseries as tsm
-            inner = 'http://localhost/lightcurve?' + row[1].split('/lightcurve?', 1)[1]
-            rows.append(_row((ident, tsm.tool_link((public or base).rstrip('/') + '/firefly', inner), None, None,
-                              'This light curve in Firefly\'s Time Series Tool (phase folding)', '#auxiliary', None,
-                              'text/html', None, None, 'false', 'true')))
+        # (No link to Firefly's Time Series Tool:  its api=lc does not load an address in Firefly 2026.4.1,
+        # seen 17 December 2026.  A light curve saved from Firefly's viewer can be given to it.)
         if cutout.packed(row[1], row[2]) or kind in ('spectrum', 'timeseries'):
             continue                                # a file compressed whole, a spectrum or a light curve:  itself, and nothing made from it
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),

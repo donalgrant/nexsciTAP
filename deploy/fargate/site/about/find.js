@@ -25,19 +25,21 @@
         var request = {id: 'IpacTableFromSource', source: source, tbl_id: 'spectrum-' + table, META_INFO: {title: 'Spectrum:  ' + table}};
         return '/firefly/?__action=table.search&request=' + encodeURIComponent(JSON.stringify(request));
     }
-    // The light curve at the place, in Firefly's Time Series Tool (phase folding):  its server fetches it
-    // from the service beside it (TAP/timeseries.py).
+    // The light curve at the place, in Firefly's viewer, drawn as the answer's own chart says:  its server
+    // fetches it from the service beside it (TAP/timeseries.py).  (Not Firefly's Time Series Tool:  its
+    // api=lc does not load an address in Firefly 2026.4.1, seen 17 December 2026.)
     function lightcurve(table, ra, dec) {
         var source = 'http://localhost/lightcurve?POS=' + encodeURIComponent(ra.toFixed(7) + ' ' + dec.toFixed(7)) +
             '&TABLE=' + encodeURIComponent(table) + '&RADIUS=2';
-        return '/firefly/ts.html?api=lc&dataset=generic&execute=true&url=' + encodeURIComponent(source);
+        var request = {id: 'IpacTableFromSource', source: source, tbl_id: 'lightcurve-' + table, META_INFO: {title: 'Light curve:  ' + table}};
+        return '/firefly/?__action=table.search&request=' + encodeURIComponent(JSON.stringify(request));
     }
     function nothing(t) {
         if (t.n === null) return 'Could not be searched just now.  Try again shortly.';
         var what = t.kind === 'images' ? 'image' : 'source';
         if (t.nearest === null) return 'No data in this part of the sky:  nothing within 30°.';
         if (t.nearest > 10) return 'No data in this part of the sky:  the nearest ' + what + ' is ' + far(t.nearest) + ' away.';
-        return (t.kind === 'images' ? 'No image covers it.  The nearest image\'s center is ' : 'None.  The nearest source is ') + far(t.nearest) + ' away.';
+        return (t.kind === 'images' ? 'No image or light curve covers it.  The nearest one\'s center is ' : 'None.  The nearest source is ') + far(t.nearest) + ' away.';
     }
 
     // The table's map of the sky (/TAP/coverage), with the place asked marked on it:  the same projection
@@ -90,7 +92,7 @@
                 if (t.lightcurve === true) {
                     var lc = el('a', 'Light curve here');
                     lc.href = lightcurve(t.table, a.ra, a.dec); lc.target = '_blank'; lc.rel = 'noopener';
-                    lc.title = 'Every detection within 2 arcseconds, by band, in Firefly\'s Time Series Tool:  nothing cross-matched or averaged.';
+                    lc.title = 'Every detection within 2 arcseconds, by band, in Firefly:  nothing cross-matched or averaged.';
                     open.appendChild(el('br')); open.appendChild(lc);
                 }
                 if (typeof t.lightcurves === 'number' && t.lightcurves > 0) {

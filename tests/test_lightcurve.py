@@ -159,12 +159,12 @@ def test_an_image_is_not_a_light_curve(service):
     assert requests.get(base + '/lightcurve', headers=tpp.ANON, timeout=30).status_code == 400
 
 
-def test_a_light_curve_s_links_are_itself_and_the_time_series_tool(service):
+def test_a_light_curve_s_links_are_itself_and_nothing_made_from_it(service):
     base, rows_by, _ = service
     did = rows_by['lcs'][0]['obs_publisher_did']
     text = requests.get(base + '/datalink/links', params={'ID': did}, headers=tpp.ANON, timeout=30).text
     assert '#this' in text and '/lightcurve?ID=' in text and '#preview' not in text and '#cutout' not in text
-    assert '/firefly/ts.html?api=lc' in text and 'http%3A%2F%2Flocalhost%2Flightcurve%3FID%3D' in text
+    assert 'ts.html' not in text                                 # (Firefly 2026.4.1's tool does not load an address)
 
 
 @pytest.mark.parametrize('bad', [{'hdu': 'X', 'time': 'T'}, {'hdu': 'X', 'time': 'T', 'flux': 'F', 'value': 'counts'},

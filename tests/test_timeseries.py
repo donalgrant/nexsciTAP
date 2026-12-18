@@ -90,7 +90,7 @@ def test_the_votable_reads_back_with_its_time_system_ucds_and_hints():
     assert (sys_.timescale, sys_.refposition, sys_.timeorigin) == ('UTC', 'TOPOCENTER', 'MJD-origin')
     infos = {i.name: i.value for i in t.infos}
     assert infos['ts_timeCName'] == 'mjd' and infos['ts_fluxCName'] == 'mag' and infos['ts_errorCName'] == 'mag_err'
-    assert infos['TSDatasetId'] == 'generic'
+    assert infos['TSDatasetId'] == 'other'
     c = json.loads(infos['defaultChartDef'])
     assert c['layout']['yaxis']['autorange'] == 'reversed'
     assert c['data'][0]['y'] == 'tables::mag' and c['data'][0]['marker']['color'] == 'tables::band_index'
@@ -111,5 +111,5 @@ def test_a_flux_light_curve_of_one_band_is_not_upside_down():
 
 def test_the_tool_link_encodes_the_table_address():
     u = ts.tool_link('https://aiab.ipac.caltech.edu/firefly/', 'http://localhost/lightcurve?POS=270 66.5&TABLE=x')
-    assert u.startswith('https://aiab.ipac.caltech.edu/firefly/ts.html?api=lc&dataset=generic&execute=true&url=')
+    assert u.startswith('https://aiab.ipac.caltech.edu/firefly/ts.html?api=lc&dataset=other&execute=true&url=')
     assert 'http%3A%2F%2Flocalhost%2Flightcurve%3FPOS%3D270%2066.5%26TABLE%3Dx' in u.replace('+', '%20')

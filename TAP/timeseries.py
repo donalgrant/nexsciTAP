@@ -430,7 +430,7 @@ def votable(points, about, system, kind='mag', unit=None, ra=None, dec=None, ban
             '      <INFO name="ts_timeCName" value="mjd"/>',
             f'      <INFO name="ts_fluxCName" value="{value}"/>',
             f'      <INFO name="ts_errorCName" value="{error}"/>',
-            '      <INFO name="TSDatasetId" value="generic"/>']
+            '      <INFO name="TSDatasetId" value="other"/>']
     if ra is not None and dec is not None:
         out += [f'      <PARAM name="ra" datatype="double" unit="deg" ucd="pos.eq.ra;meta.main" value="{float(ra)!r}"/>',
                 f'      <PARAM name="dec" datatype="double" unit="deg" ucd="pos.eq.dec;meta.main" value="{float(dec)!r}"/>']
@@ -470,5 +470,10 @@ def votable(points, about, system, kind='mag', unit=None, ra=None, dec=None, ban
 
 
 def tool_link(firefly, table_url):
-    """The address of Firefly's Time Series Tool, set to load the light curve at table_url."""
-    return f'{firefly.rstrip("/")}/ts.html?api=lc&dataset=generic&execute=true&url={quote(table_url, safe="")}'
+    """
+    The address of Firefly's Time Series Tool, set to load the light curve at table_url.  NOT USED:  in
+    Firefly 2026.4.1 the tool goes to its Upload panel and does not load the address (seen 17 December
+    2026);  kept for a Firefly that does.  "other" is the tool's mission for a table with no positions
+    or images ("generic" asks for both and refuses the Period Finder).
+    """
+    return f'{firefly.rstrip("/")}/ts.html?api=lc&dataset=other&execute=true&url={quote(table_url, safe="")}'
