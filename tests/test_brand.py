@@ -84,5 +84,8 @@ def test_the_pages_examples_follow_the_example_table():
         # Every AllWISE query names its table and columns in marked places the brand can change.
         assert 'FROM allwise' not in text and '<span data-brand-table>allwise</span>' in text
         assert 'SELECT designation' not in text
+        for table in ('allwise', 'sdss_dr16q', 'heasarc_csc', 'gaia_bright', 'fp_xsc', 'euclid_q1'):
+            # Any pilot table a query names is in a marked place.
+            assert f'FROM {table}' not in text, (page, table)
     js = (site / 'about' / 'brand.js').read_text()
     assert "[data-brand-table]" in js and "[data-brand-cols]" in js and "[data-brand-pilot]" in js

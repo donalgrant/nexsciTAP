@@ -79,18 +79,18 @@ for t in r['tables']:
 <pre>from astroquery.utils.tap.core import TapPlus
 tap = TapPlus(url='https://aiab.ipac.caltech.edu/TAP', verbose=False)
 
-<span class="c"># the brightest SDSS DR16 quasars beyond redshift 5</span>
+<span class="c" data-brand-pilot># the brightest SDSS DR16 quasars beyond redshift 5</span>
 job = tap.launch_job("""
-    SELECT TOP 10 sdss_name, ra, dec, z, psfmag_i
-    FROM sdss_dr16q
+    SELECT TOP 10 <span data-brand-cols>sdss_name, ra, dec, z, psfmag_i</span>
+    FROM <span data-brand-table>sdss_dr16q</span><span data-brand-pilot>
     WHERE z &gt; 5 AND psfmag_i &gt; 0
-    ORDER BY psfmag_i""")
+    ORDER BY psfmag_i</span>""")
 print(job.get_results())
 
-<span class="c"># an asynchronous job:  Chandra sources within 2 degrees of the Orion Nebula</span>
+<span class="c"># an asynchronous job:  <span data-brand-pilot>Chandra </span>sources within 2 degrees of the Orion Nebula</span>
 job = tap.launch_job_async("""
-    SELECT name, ra, dec, significance
-    FROM heasarc_csc
+    SELECT <span data-brand-cols>name, ra, dec, significance</span>
+    FROM <span data-brand-table>heasarc_csc</span>
     WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 83.82, -5.39, 2.0)) = 1""")
 orion = job.get_results()</pre>
   </section>
@@ -100,9 +100,9 @@ orion = job.get_results()</pre>
 <pre><span class="c"># a cone search, answered as CSV</span>
 curl -s https://aiab.ipac.caltech.edu/TAP/sync \
      --data-urlencode "LANG=ADQL" --data-urlencode "FORMAT=csv" \
-     --data-urlencode "QUERY=SELECT TOP 5 source_id, ra, dec, phot_g_mean_mag FROM gaia_bright
-                             WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 83.82, -5.39, 5.0)) = 1
-                             ORDER BY phot_g_mean_mag"
+     --data-urlencode "QUERY=SELECT TOP 5 <span data-brand-cols>source_id, ra, dec, phot_g_mean_mag</span> FROM <span data-brand-table>gaia_bright</span>
+                             WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 83.82, -5.39, 5.0)) = 1<span data-brand-pilot>
+                             ORDER BY phot_g_mean_mag</span>"
 
 <span class="c"># the standard TAP documents:  tables and columns, and what the service can do</span>
 curl -s https://aiab.ipac.caltech.edu/TAP/tables
