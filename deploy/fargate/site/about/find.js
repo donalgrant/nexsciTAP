@@ -95,6 +95,8 @@
                     lc.title = 'Every detection within 2 arcseconds, by band, in Firefly:  nothing cross-matched or averaged.';
                     open.appendChild(el('br')); open.appendChild(lc);
                 }
+                // Which of them is the object (/TAP/match, TAP/xmatch.py):  filled in when that answer comes.
+                if (t.kind !== 'images') { var same = el('span', '', 'same'); same.setAttribute('data-table', t.table); says.appendChild(same); }
                 if (typeof t.lightcurves === 'number' && t.lightcurves > 0) {
                     says.appendChild(el('br'));
                     says.appendChild(document.createTextNode(count(t.lightcurves, 'light curve', 'light curves') + ':  Firefly draws each'));
@@ -117,6 +119,41 @@
         }
     }
 
+    // The object in each catalog (/TAP/match):  "the same object is likely <id>, 0.4″ away, P = 0.98".
+    function sigmas(x) { return x < 10 ? x.toFixed(1) : Math.round(x); }
+    function arcsec(x) { return x < 10 ? x.toFixed(2) + '″' : x.toFixed(1) + '″'; }
+    function same(m) {
+        var by = {};
+        (m.tables || []).forEach(function (t) { by[t.table] = t; });
+        out.querySelectorAll('span.same').forEach(function (span) {
+            var t = by[span.getAttribute('data-table')];
+            if (!t || t.error) return;
+            span.textContent = '';
+            span.appendChild(el('br'));
+            var b = t.best;
+            if (t.kind === 'detections') {
+                // (A catalog with many rows an object:  detections, or light curves of one star by year.)
+                if (t.detections) span.appendChild(document.createTextNode(count(t.detections, 'row', 'rows') + ' within ' + arcsec(t.radius) + ' of the object'));
+                return;
+            }
+            if (!b) { span.appendChild(el('span', 'None of them is the object asked about.', 'note')); return; }
+            var p = (100 * b.p).toFixed(b.p > 0.99 ? 1 : 0) + '%';
+            if (b.verdict === 'uncertain') {
+                span.appendChild(el('span', count(t.candidates, 'candidate', 'candidates') + ' near the object, none likely (best ' + p + ')', 'note'));
+            } else {
+                span.appendChild(document.createTextNode((b.verdict === 'match' ? 'The object:  ' : 'Likely the object:  ')));
+                var row = el('a', b.id || 'its row');
+                row.href = firefly(t.adql); row.target = '_blank'; row.rel = 'noopener';
+                row.title = 'This row in Firefly';
+                span.appendChild(row);
+                span.appendChild(document.createTextNode(', ' + arcsec(b.sep) + ' away (' + sigmas(b.nsig) + 'σ), ' + p));
+            }
+            span.title = 'The chance that this row is the object asked about, by position alone:  the separation, the errors '
+                + (t.described ? 'the catalog gives' : 'taken as 1″ (the catalog does not say)') + ', and how crowded it is here.'
+                + (t.moved_by ? '  Moved ' + arcsec(t.moved_by) + ' by the object\'s motion to the catalog\'s epoch.' : '');
+        });
+    }
+
     var latest = 0;
     function search() {
         var mine = ++latest, t = target.value.trim();
@@ -132,7 +169,12 @@
             .then(function (a) {
                 if (mine !== latest) return;
                 if (a.error) throw new Error(a.error);
-                return allMaps().then(function (all) { if (mine === latest) show(a, all); });
+                return allMaps().then(function (all) {
+                    if (mine !== latest) return;
+                    show(a, all);
+                    fetch('/TAP/match?TARGET=' + encodeURIComponent(t)).then(function (r) { return r.ok ? r.json() : null; })
+                        .then(function (m) { if (m && mine === latest) same(m); }, function () {});
+                });
             })
             .catch(function (e) {
                 if (mine !== latest) return;

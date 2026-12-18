@@ -689,6 +689,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.rstrip('/') == '/TAP/search-all':
             return self._everywhere(parts.query)
 
+        if path.rstrip('/') == '/TAP/match':
+            return self._match(parts.query)
+
         if path == '/TAP/coverage' or path.startswith('/TAP/coverage/'):
             return self._coverage(unquote(path[len('/TAP/coverage'):]))
 
@@ -1813,6 +1816,94 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             sys.stderr.write(f'search-all: {e!r}\n')
             wrong('The catalogs could not be searched just now.  Try again shortly.', 503)
+        finally:
+            if conn is not None:
+                conn.close()
+            self._release()
+
+    def _match(self, query):
+        """
+        One object in every catalog (TAP/xmatch.py, XMATCH-DESIGN.md):  for each table this person may
+        see, the row most likely to be the object, with its chance.  JSON, or a VOTable with FORMAT=votable.
+        One request of its client's, with one place in the limits;  recorded as /match.
+        """
+        if self.command != 'GET':
+            return self.send_error(405)
+        from TAP import duckdbsupport, everywhere, xmatch
+        from TAP.configparam import configParam
+        started = time.time()
+        client = self._client()
+        asked = {k.upper(): v.strip() for k, v in parse_qsl(query, keep_blank_values=True)}
+        target = asked.get('TARGET', '')[:500]
+        note = {'q': ' '.join(v for v in (target, asked.get('TABLE', '')[:64], asked.get('ERROR', '')[:20]) if v)}
+        votable = asked.get('FORMAT', '').lower() in ('votable', 'vot', 'xml')
+
+        def answer(status, out):
+            if votable and status == 200:
+                body, kind = xmatch.as_votable(out), 'application/x-votable+xml'
+            else:
+                body, kind = json.dumps(out, separators=(',', ':')).encode(), 'application/json'
+            sent = 0
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', kind)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(body)
+                sent = len(body)
+            except OSError:
+                self.close_connection = True
+            self._sent(client, sent)
+            log_query(self.command, '/match', client, started, 0, None, False, sent=sent, note=note)
+
+        def wrong(message, status):
+            note['err'] = message
+            answer(status, {'error': message})
+
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 90))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        conn = None
+        try:
+            if self._over_volume(client):
+                return
+            if not target:
+                return wrong('Give the name of an object, or a position.', 400)
+            seed = xmatch.seed_from(asked, everywhere)
+            conf = configParam(self.conf)
+            info = dict(conf.connectInfo)
+            if str(info.get('dbms', '')).lower() != 'duckdb':
+                return self.send_error(404)
+            info['query_timeout'] = min(float(info.get('query_timeout') or 50), 50)      # CloudFront waits 60 s
+            vector = [conf.adqlparam.get(k) or k[0] for k in ('xcol', 'ycol', 'zcol')]
+            conn = duckdbsupport.connect(info)
+            cursor = conn.cursor()
+            try:
+                tables = everywhere._tables(cursor, vector)
+                try:
+                    cursor.execute('SELECT table_name FROM aiab.timeseries')
+                    series = {r[0] for r in cursor.fetchall()}
+                except Exception:
+                    series = set()
+            finally:
+                cursor.close()
+            only = asked.get('TABLE') or None
+            if only and only not in {t for t, _ in tables}:
+                return wrong(f'There is no table {only[:64]!r} to match in, or it holds images.', 404)
+            out = xmatch.match(conn, tables, vector, seed, series, only)
+            note['n'] = sum(1 for t in out['tables'] if (t.get('best') or {}).get('verdict') == 'match')
+            answer(200, {'target': target, 'ra': seed['lon'], 'dec': seed['lat'], 'name': seed.get('name'), 'by': seed['by'],
+                         'error': seed['error'], 'epoch': seed['year'], 'pm': seed['pm'] and list(seed['pm'][:2]), **out})
+        except (everywhere.Problem, xmatch.Problem) as e:
+            wrong(str(e), e.status)
+        except duckdbsupport.QueryTimeout:
+            wrong('The match took too long and was stopped.  Try one table (TABLE=).', 504)
+        except Exception as e:
+            sys.stderr.write(f'match: {e!r}\n')
+            wrong('The catalogs could not be matched just now.  Try again shortly.', 503)
         finally:
             if conn is not None:
                 conn.close()

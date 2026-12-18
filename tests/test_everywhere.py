@@ -53,7 +53,7 @@ def test_a_radius_out_of_bounds_is_refused(text):
 
 SESAME = '<Sesame><Target><Resolver name="Sca=Simbad"><jradeg>202.469575</jradeg><jdedeg>47.19525833</jdedeg><oname>M  51</oname></Resolver></Target></Sesame>'
 SESAME_NONE = '<Sesame><Target option="S"><INFO> *** Nothing found *** </INFO></Target></Sesame>'
-TAP, TAP_NONE = 'ra,dec,main_id\n202.469575,47.19525833,"M  51"\n', 'ra,dec,main_id\n'
+TAP, TAP_NONE = 'ra,dec,main_id,pmra,pmdec\n202.469575,47.19525833,"M  51",,\n', 'ra,dec,main_id,pmra,pmdec\n'
 NED = json.dumps({'Preferred': {'Name': 'Messier 051', 'Position': {'RA': 202.4841667, 'Dec': 47.23055556}}})
 NED_NONE = json.dumps({'ResultCode': 0})
 DOWN = urllib.error.URLError('no')
@@ -230,3 +230,22 @@ def test_what_cannot_be_answered_is_said_in_words(service):
 def test_simbads_own_mark_is_not_part_of_a_name(monkeypatch):
     _answers(monkeypatch, DOWN, DOWN, TAP.replace('M  51', "NAME Barnard's star"), NED_NONE)
     assert everywhere.resolve("Barnard's star")['name'] == "Barnard's star"
+
+
+# Its motion, for the match of one object across catalogs (TAP/xmatch.py, 18 December 2026).
+BARNARD = ('<Sesame><Target><Resolver name="Sca=Simbad"><jradeg>269.45207695</jradeg><jdedeg>4.69339088</jdedeg>'
+           "<oname>NAME Barnard's Star</oname><pm><v>10393.3</v><pmRA>-801.551</pmRA><epmRA>0.032</epmRA>"
+           '<pmDE>10362.394</pmDE><epmDE>0.036</epmDE></pm></Resolver></Target></Sesame>')
+BARNARD_TAP = 'ra,dec,main_id,pmra,pmdec\n269.45207695,4.69339088,"NAME Barnard\'s Star",-801.551,10362.394\n'
+
+
+@pytest.mark.parametrize('three', [(BARNARD, DOWN, DOWN), (DOWN, DOWN, BARNARD_TAP)])
+def test_a_star_comes_with_its_motion_at_j2000(monkeypatch, three):
+    _answers(monkeypatch, *three, NED_NONE)
+    at = everywhere.resolve("Barnard's star")
+    assert at['pm'][:2] == (-801.551, 10362.394) and at['epoch'] == 2000.0 and at['name'] == "Barnard's Star"
+
+
+def test_a_galaxy_has_no_motion(monkeypatch):
+    _answers(monkeypatch, SESAME, DOWN, DOWN, NED)
+    assert 'pm' not in everywhere.resolve('M51')

@@ -49,6 +49,18 @@ for t in r['tables']:
     <p><code>n</code> is the number of sources within the radius, or of images that cover the position.  Where it is 0, <code>nearest</code> is how far away the nearest one is, in degrees, or null if there is none within 30.  <code>adql</code> is the query that returns the rows.</p>
   </section>
 
+  <section id="match">
+    <h2>One object in every catalog</h2>
+    <p>Which row of each catalog is the object, and how likely, by position alone:  the separation, the errors each catalog gives, and how crowded the catalog is there.  This service's own, like the search above.</p>
+<pre>r = requests.get('https://aiab.ipac.caltech.edu/TAP/match',
+                 params={'TARGET': '53.10563 -27.81427', 'ERROR': 0.3}).json()
+for t in r['tables']:
+    b = t.get('best')
+    if b:
+        print(t['table'], b['id'], b['sep'], b['p'], b['verdict'])</pre>
+    <p><code>TARGET</code> is a position or a name;  <code>ERROR</code> is the position's error in arcseconds, one sigma (1 if not given).  For each catalog, <code>best</code> is the row most likely to be the object:  its separation in arcseconds (<code>sep</code>) and in units of the two errors together (<code>nsig</code>), and <code>p</code>, the chance that it is the object, with <code>verdict</code> "match" at 0.9 and above, "likely" from 0.5, and "uncertain" below.  <code>others</code> are the other candidates.  A star that moves is moved to each catalog's epoch:  by Simbad's motion when a name is given, by <code>PMRA</code>, <code>PMDEC</code> (mas/yr) and <code>EPOCH</code> (a year) when given, or else by the motion of its match in a catalog that has motions.  <code>TABLE=</code> asks one catalog;  <code>FORMAT=votable</code> gives one row a catalog.</p>
+  </section>
+
   <section id="upload">
     <h2>Cross-match with your own table</h2>
     <p>Send a table with the query and name it <code>TAP_UPLOAD.<i>name</i></code>.  Any table with positions will do;  an astropy table is the simplest.  Here, <code>galaxies</code> has columns <code>designation</code>, <code>ra</code> and <code>dec</code>.</p>

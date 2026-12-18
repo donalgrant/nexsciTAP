@@ -104,16 +104,25 @@ def _of_simbad(text):
     if not ra or not dec:
         return None
     name = re.search(r'<oname>([^<]{1,80})</oname>', text)
-    return float(ra.group(1)), float(dec.group(1)), ' '.join(name.group(1).split()) if name else ''
+    # Its motion, at Simbad's epoch J2000 (for the match of one object across catalogs, TAP/xmatch.py).
+    pm = [re.search(rf'<{t}>\s*({_NUMBER})\s*</{t}>', text) for t in ('pmRA', 'pmDE', 'epmRA', 'epmDE')]
+    motion = (float(pm[0].group(1)), float(pm[1].group(1)), float(pm[2].group(1)) if pm[2] else 0.0,
+              float(pm[3].group(1)) if pm[3] else 0.0) if pm[0] and pm[1] else None
+    return float(ra.group(1)), float(dec.group(1)), ' '.join(name.group(1).split()) if name else '', motion
 
 
 def _of_simbad_tap(text):
     rows = list(csv.reader(text.strip().splitlines()))
-    if not rows or [c.strip().lower() for c in rows[0]] != ['ra', 'dec', 'main_id']:
+    if not rows or [c.strip().lower() for c in rows[0]] != ['ra', 'dec', 'main_id', 'pmra', 'pmdec']:
         raise ValueError('not an answer of the Simbad TAP service')
     if len(rows) < 2 or not rows[1][0] or not rows[1][1]:
         return None
-    return float(rows[1][0]), float(rows[1][1]), ' '.join(rows[1][2].split())[:80]
+    r = rows[1] + [''] * 2
+    try:
+        motion = (float(r[3]), float(r[4]), 0.0, 0.0) if r[3] and r[4] else None
+    except ValueError:
+        motion = None
+    return float(r[0]), float(r[1]), ' '.join(r[2].split())[:80], motion
 
 
 def _of_ned(text):
@@ -129,7 +138,7 @@ def resolve(name):
     if len(name) > MOST_NAME or not re.fullmatch(r'[ -~]+', name):
         raise Problem(f'A name is at most {MOST_NAME} plain characters.')
     given = urllib.parse.quote(name, safe='')
-    adql = "SELECT ra, dec, main_id FROM basic JOIN ident ON oidref = oid WHERE id = '" + name.replace("'", "''") + "'"
+    adql = "SELECT ra, dec, main_id, pmra, pmdec FROM basic JOIN ident ON oidref = oid WHERE id = '" + name.replace("'", "''") + "'"
     ask = [('Simbad', a + given, _of_simbad) for a in SIMBAD]
     ask += [('Simbad', SIMBAD_TAP + urllib.parse.quote(adql, safe=''), _of_simbad_tap), ('NED', NED + given, _of_ned)]
 
@@ -154,6 +163,8 @@ def resolve(name):
             if not found or not (-90 <= found[1] <= 90 and 0 <= found[0] <= 360):
                 continue
             at = {'lon': found[0], 'lat': found[1], 'name': re.sub(r'^NAME ', '', found[2]) or name, 'by': by}      # ("NAME" is Simbad's own mark)
+            if len(found) > 3 and found[3] and all(math.isfinite(v) for v in found[3]):
+                at['pm'], at['epoch'] = found[3], 2000.0            # mas/yr (times cos dec), at J2000
             if by == 'Simbad':
                 return at
             ned, until = at, min(until, time.monotonic() + GRACE)

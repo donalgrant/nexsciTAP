@@ -2525,7 +2525,7 @@ def job_inputs(env):
     if env.get('SCHEMA_KEY'):
         one(env.get('SCHEMA_BUCKET') or bucket, env['SCHEMA_KEY'], 'schema')
     if env.get('MAPPING_KEY'):
-        one(bucket, env['MAPPING_KEY'], 'mapping')
+        one(env.get('MAPPING_BUCKET') or bucket, env['MAPPING_KEY'], 'mapping')
     if len(out) > INPUTS_MOST:
         raise Refused(f'That is more than {INPUTS_MOST:,} files, the most one conversion reads.  Put fewer files in the folder '
                       '(a catalog in fewer, larger files;  an image collection in parts).')
@@ -2838,7 +2838,7 @@ def upload_slot(body):
 # What the task is told in its environment.  Where its inputs are it learns from its job's manifest, not from here.
 TASK_SETTINGS = ('MODE', 'NAME', 'DESCRIPTION', 'RA', 'DEC', 'RENAME', 'ROW_GROUP', 'COLLECTION', 'CALIB_LEVEL', 'SKIP_BAD',
                  'SERVICE_URL')      # (the panel's own:  a stored spectrum's address is /spectrum on the service)
-SOURCE_SETTINGS = ('MODE', 'SRC_BUCKET', 'SRC_KEY', 'SRC_PREFIX', 'SCHEMA_BUCKET', 'SCHEMA_KEY', 'MAPPING_KEY')
+SOURCE_SETTINGS = ('MODE', 'SRC_BUCKET', 'SRC_KEY', 'SRC_PREFIX', 'SCHEMA_BUCKET', 'SCHEMA_KEY', 'MAPPING_KEY', 'MAPPING_BUCKET')
 
 
 def run_ingest(folder, env, who, what):
@@ -3057,6 +3057,12 @@ def start_describe(body, who):
     if not keys_under(f'{CATALOG_PREFIX}/{folder}/')[:1]:
         raise Refused(f'There is no served folder named {folder}.')
     more = rewrite_settings(body)
+    # An astrometry descriptor (XMATCH-DESIGN.md), in a mapping file uploaded beside:  {"astrometry": {...}}.
+    mapping = str(body.get('mappingKey') or '')
+    if mapping:
+        if not mapping.startswith('upload/') or '..' in mapping:
+            raise Refused('The mapping file was not uploaded.')
+        more.update(MAPPING_BUCKET=STATE_BUCKET, MAPPING_KEY=mapping)
     rows = body.get('columns') or []
     if not rows and not more:
         raise Refused('No columns were sent.')

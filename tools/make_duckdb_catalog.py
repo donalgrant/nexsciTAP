@@ -802,6 +802,7 @@ def main():
     keep = {}
     folders_served = {}         # {table: (path, private)} of the tables served, for the wall
     series = {}                 # {table: its time-series descriptor, JSON} of the catalogs of detections
+    astro = {}                  # {table: its astrometry descriptor, JSON} (TAP/astrometry.py)
 
     for name, path, discovered in tables:
 
@@ -871,6 +872,18 @@ def main():
                 except (ValueError, tsm.LightCurveError) as e:
                     warnings.append(f'its time-series descriptor is not used:  {e}')
                     print(f'warning: {path}: its time-series descriptor is not used:  {e}', file=sys.stderr)
+
+            # How good its positions are, when, and how its objects move (XMATCH-DESIGN.md);  listed in aiab.astrometry.
+            row = con.execute('SELECT value FROM parquet_kv_metadata(?) WHERE key = ? ORDER BY file_name LIMIT 1',
+                              [path, b'aiab.astrometry']).fetchone()
+            if row:
+                from TAP import astrometry as asm
+                try:
+                    astro[name] = json.dumps(asm.check_descriptor(json.loads(bytes(row[0]).decode('utf-8', 'replace')), have),
+                                             separators=(',', ':'))
+                except (ValueError, asm.AstrometryError) as e:
+                    warnings.append(f'its astrometry descriptor is not used:  {e}')
+                    print(f'warning: {path}: its astrometry descriptor is not used:  {e}', file=sys.stderr)
 
             # String widths from a sample, so fixed-width (IPAC) output has room.
             strcols = [c[0] for c in cols if tap_type(c[1])[0] == 'char']
@@ -965,6 +978,10 @@ def main():
     for name, d in sorted(series.items()):
         if name in served:
             con.execute(f'INSERT INTO {ACCESS_SCHEMA}.timeseries VALUES (?, ?)', [name, d])
+    con.execute(f'CREATE OR REPLACE TABLE {ACCESS_SCHEMA}.astrometry (table_name VARCHAR, descriptor VARCHAR)')
+    for name, d in sorted(astro.items()):
+        if name in served:
+            con.execute(f'INSERT INTO {ACCESS_SCHEMA}.astrometry VALUES (?, ?)', [name, d])
 
     con.close()
     old_stand_ins(args.db)

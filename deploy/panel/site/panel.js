@@ -355,9 +355,9 @@ const VIEW = {
       '<label>RA column <input id="ura" size="9" value="ra"></label><label>Dec column <input id="udec" size="9" value="dec"></label></div>' +
       '<div class="form" style="margin-top:10px"><label style="flex:1">Description <input id="udesc" style="width:100%" placeholder="What the table is, shown to users"></label>' +
       '<label>Column list (optional) <input type="file" id="uschema" accept=".csv"></label>' +
-      '<label>Time series (optional) <input type="file" id="umapping" accept=".json"></label><button id="ugo" class="go">Upload and convert</button></div>' +
+      '<label>Time series or astrometry (optional) <input type="file" id="umapping" accept=".json"></label><button id="ugo" class="go">Upload and convert</button></div>' +
       incomingBlock(d) +
-      '<p class="note" id="ustate">CSV, Parquet, FITS or VOTable, up to 5 GB from the browser.  Positions must be in degrees.  The column list is a CSV with a header and the columns <code>column_name, datatype, unit, ucd, description</code>;  it gives a CSV file its types and any file its units and descriptions.  The time-series file (JSON, <code>{"timeseries": {...}}</code>) marks a catalog of detections, one row an epoch, and says which columns are time, values and quality;  the service then makes a light curve at any position from it.  The result goes to staging for you to look at before anything is served.</p></div>';
+      '<p class="note" id="ustate">CSV, Parquet, FITS or VOTable, up to 5 GB from the browser.  Positions must be in degrees.  The column list is a CSV with a header and the columns <code>column_name, datatype, unit, ucd, description</code>;  it gives a CSV file its types and any file its units and descriptions.  The time-series file (JSON, <code>{"timeseries": {...}}</code>) marks a catalog of detections, one row an epoch, and says which columns are time, values and quality;  the service then makes a light curve at any position from it.  The same file may have <code>"astrometry": {...}</code>:  how good the positions are, their epoch and motions, which the match of one object across catalogs uses.  The result goes to staging for you to look at before anything is served.</p></div>';
 
     h += imageCard(d);
 
@@ -1042,17 +1042,24 @@ async function metaEditor(table, folder) {
       c.columns.map((x, i) => `<tr><td class="mono">${x.column_name === 'ra' || x.column_name === 'dec' ? esc(x.column_name) : `<input data-i="${i}" data-k="name" class="mono" size="18" value="${esc(x.column_name)}">`}</td><td class="note">${esc(x.datatype)}</td><td><input data-i="${i}" data-k="unit" size="9" value="${esc(x.unit)}"></td><td><input data-i="${i}" data-k="ucd" size="16" value="${esc(x.ucd)}"></td><td><input data-i="${i}" data-k="description" style="width:100%" value="${esc(x.description)}"></td></tr>`).join('') +
       '</table></div>' +
       `<label class="gap" style="display:block"><input type="checkbox" id="mregroup"> Also write the rows in row groups sized for this table's ${num(c.columns.length)} columns.  <span class="note">For a table written before 20 November 2026, or placed in the bucket by hand, on which a query for every column runs out of memory.  The rows and their order stay the same.</span></label>` +
+      '<label class="gap" style="display:block">Astrometry (optional) <input type="file" id="mastro" accept=".json"> <span class="note">A JSON file, <code>{"astrometry": {...}}</code>:  how good the positions are, their epoch and motions, for the match of one object across catalogs.  Without it, what the files say is kept.</span></label>' +
       '<div class="tools gap"><button class="go" id="msave">Save to staging</button><button id="mcancel">Cancel</button><span class="note">Saving rewrites the files, which takes about a minute for a small table.  The result then appears at the top of this page with a Publish button.  A column takes a new name if you change it here (<span class="mono">ra</span> and <span class="mono">dec</span> keep theirs);  queries that use the old name must change.  The rows do not change, and nothing is served until you publish.</span></div></div>';
     slot.scrollIntoView({behavior: 'smooth'});
     $('#mcancel').onclick = () => { slot.innerHTML = ''; };
-    $('#msave').onclick = () => {
+    $('#msave').onclick = async () => {
       slot.querySelectorAll('input[data-i]').forEach((el) => { c.columns[+el.dataset.i][el.dataset.k] = el.value; });
       const named = (x) => (x.name == null ? x.column_name : x.name.trim());
       const rename = c.columns.filter((x) => named(x) !== x.column_name).map((x) => ({from: x.column_name, to: named(x)}));
       const bad = rename.find((r) => !/^[a-z][a-z0-9_]{0,62}$/.test(r.to));
       if (bad) return toast(`"${bad.to}" cannot be a column name:  lower-case letters, digits and "_", starting with a letter.`);
       if (rename.length && !confirm('Rename ' + rename.map((r) => r.from + ' to ' + r.to).join(', ') + '?\n\nOnce published, queries that use the old name' + (rename.length > 1 ? 's' : '') + ' will fail.')) return;
-      act({action: 'describe', folder, description: $('#mdesc').value, rename, rowGroup: $('#mregroup').checked ? 'auto' : '',
+      let mappingKey = '';
+      const astro = $('#mastro').files[0];
+      if (astro) {
+        try { const m = await post({action: 'upload', filename: 'mapping.json'}); await putFile(m.url, astro, () => {}); mappingKey = m.key; }
+        catch (e) { return toast('The astrometry file could not be uploaded:  ' + e.message); }
+      }
+      act({action: 'describe', folder, description: $('#mdesc').value, rename, rowGroup: $('#mregroup').checked ? 'auto' : '', mappingKey,
            columns: c.columns.map((x) => ({column_name: named(x), unit: x.unit, ucd: x.ucd, description: x.description}))},
           () => { window.scrollTo({top: 0, behavior: 'smooth'}); return 'Rewriting ' + folder + '.  In about a minute it appears at the top of this page, to publish.'; });
     };

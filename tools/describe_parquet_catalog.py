@@ -54,6 +54,9 @@ def main():
                         'for a table this wide (default: keep each file\'s own)')
     p.add_argument('--rename', metavar='OLD=NEW', action='append', default=[],
                    help='give a column another name; may be repeated')
+    p.add_argument('--astrometry', metavar='FILE', default=None,
+                   help='a JSON astrometry descriptor to give the table (TAP/astrometry.py);  without it, '
+                        'the one the files have is kept')
     p.add_argument('--description', default=None, help='what the table is (default: keep what the files say)')
     args = p.parse_args()
 
@@ -139,6 +142,28 @@ def main():
         except (ValueError, KeyError, tsm.LightCurveError) as e:
             sys.exit(f'The table\'s time-series descriptor would not hold after this:  {e}.  Nothing was written.')
         series = f", 'aiab.timeseries': {lit(json.dumps(d, separators=(',', ':')))}"
+    # The astrometry descriptor (TAP/astrometry.py):  the one given, or the one the files have, renamed.
+    import json
+    from TAP import astrometry as asm
+    given = None
+    if args.astrometry:
+        try:
+            with open(args.astrometry) as f:
+                given = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f'The astrometry descriptor could not be read:  {e}.  Nothing was written.')
+    else:
+        row = con.execute('SELECT value FROM parquet_kv_metadata(?) WHERE key = ? ORDER BY file_name LIMIT 1',
+                          [files[0], asm.KEY.encode()]).fetchone()
+        if row:
+            given = asm.renamed(json.loads(bytes(row[0]).decode('utf-8', 'replace')), renames)
+    if given is not None:
+        try:
+            d = asm.check_descriptor(given, [c for c, _ in cols])
+        except (ValueError, KeyError, asm.AstrometryError) as e:
+            sys.exit(f'The table\'s astrometry descriptor would not hold:  {e}.  Nothing was written.')
+        series += f", 'aiab.astrometry': {lit(json.dumps(d, separators=(',', ':')))}"
+        print(f'astrometry:  {d["kind"]}, error {json.dumps(d["error"])}, epoch {json.dumps(d["epoch"])}', flush=True)
     kv = (f"KV_METADATA {{{lit(votable_metadata.VERSION_KEY)}: '1.0', "
           f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}{series}}}")
 

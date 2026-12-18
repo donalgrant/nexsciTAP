@@ -483,7 +483,8 @@ def test_the_panels_own_requests_leave_nothing_for_others(private_service):
 
 
 @pytest.mark.parametrize('ask', [('/spectrum', {'POS': '150 20', 'TABLE': 'secret'}), ('/spectrum', {'ID': ID}),
-                                 ('/lightcurve', {'POS': '150 20', 'TABLE': 'secret'}), ('/lightcurve', {'ID': ID})])
+                                 ('/lightcurve', {'POS': '150 20', 'TABLE': 'secret'}), ('/lightcurve', {'ID': ID}),
+                                 ('/TAP/match', {'TARGET': '150 20'}), ('/TAP/match', {'TARGET': '150 20', 'TABLE': 'secret'})])
 def test_spectra_and_light_curves_give_away_nothing_of_a_private_table(private_service, ask):
     """
     /spectrum and /lightcurve aimed at the private collection, by every kind of asker.  Its rows are

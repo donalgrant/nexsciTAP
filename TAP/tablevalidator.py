@@ -191,6 +191,70 @@ class TableValidator:
         re.IGNORECASE)
 
     @staticmethod
+    def _code_of(query):
+        """The query without its quoted strings and comments, read as the engine reads them, for the
+        semicolon check.  (A UCD has semicolons:  `ucd LIKE '%stat.error;pos%'` is one statement.
+        Changed 18 December 2026;  before, any semicolon at all was refused.)
+
+        Where the reading could differ from the engine's, the whole query is returned, so that any
+        semicolon in it is refused:  a backslash (DuckDB's E'...' strings escape a quote with one) or a
+        dollar sign (dollar quoting), an unclosed string or comment.  A double-quoted name is kept, so a
+        semicolon in one is refused.  Line comments end at a carriage return as well as a new line, and
+        block comments nest, as DuckDB's do (checked against DuckDB 2.0.1).
+        """
+        if '\\' in query or '$' in query:
+            return query
+        out, i, n = [], 0, len(query)
+        while i < n:
+            c = query[i]
+            if c == "'":
+                i += 1
+                while True:
+                    if i >= n:
+                        return query                    # unclosed
+                    if query[i] == "'":
+                        if query[i + 1:i + 2] == "'":
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                out.append("''")
+            elif c == '"':
+                j = i + 1
+                while True:
+                    if j >= n:
+                        return query
+                    if query[j] == '"':
+                        if query[j + 1:j + 2] == '"':
+                            j += 2
+                            continue
+                        break
+                    j += 1
+                out.append(query[i:j + 1])
+                i = j + 1
+            elif query.startswith('--', i):
+                while i < n and query[i] not in '\r\n':
+                    i += 1
+                out.append(' ')
+            elif query.startswith('/*', i):
+                depth, i = 1, i + 2
+                while depth:
+                    if i >= n:
+                        return query
+                    if query.startswith('/*', i):
+                        depth, i = depth + 1, i + 2
+                    elif query.startswith('*/', i):
+                        depth, i = depth - 1, i + 2
+                    else:
+                        i += 1
+                out.append(' ')
+            else:
+                out.append(c)
+                i += 1
+        return ''.join(out)
+
+    @staticmethod
     def validate_statement(query, debug=False):
         """Reject queries containing DML, DDL, or dangerous Oracle functions.
 
@@ -212,7 +276,7 @@ class TableValidator:
         # Semicolons indicate statement stacking.  TAP accepts a single
         # statement per request.  Reject before any other check so that
         # chained statements cannot bypass keyword scanning.
-        if ';' in query:
+        if ';' in TableValidator._code_of(query):
             if debug:
                 logging.debug(
                     'TableValidator: rejected semicolon (statement stacking)')

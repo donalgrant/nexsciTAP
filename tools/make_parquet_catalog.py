@@ -484,6 +484,9 @@ def main():
     p.add_argument('--timeseries', metavar='FILE',
                    help='a JSON time-series descriptor:  the table is a catalog of detections, and which columns are time, '
                         'values and quality (TAP/timeseries.py;  TIMESERIES-DESIGN.md)')
+    p.add_argument('--astrometry', metavar='FILE',
+                   help='a JSON astrometry descriptor:  how good the positions are, their epoch and motions, '
+                        'for the match of one object across catalogs (TAP/astrometry.py;  XMATCH-DESIGN.md)')
     p.add_argument('--rows-per-file', type=int, default=5_000_000)
     p.add_argument('--row-group', type=int, default=None,
                    help='rows in a row group (default: by the table\'s width; see row_group_size)')
@@ -667,6 +670,16 @@ def main():
             sys.exit(f'The time-series descriptor is not used, and nothing was written:  {e}')
         series = f", 'aiab.timeseries': {lit(json.dumps(d, separators=(',', ':')))}"
         print(f'time series:  {len(d["bands"])} band(s), time {d["time"]} ({d["timesys"]}, {d["refposition"]})')
+    if args.astrometry:
+        import json
+        from TAP import astrometry as asm
+        try:
+            with open(args.astrometry) as f:
+                d = asm.check_descriptor(json.load(f), [c for c, _ in out_cols])
+        except (OSError, ValueError, asm.AstrometryError) as e:
+            sys.exit(f'The astrometry descriptor is not used, and nothing was written:  {e}')
+        series += f", 'aiab.astrometry': {lit(json.dumps(d, separators=(',', ':')))}"
+        print(f'astrometry:  {d["kind"]}, error {json.dumps(d["error"])}, epoch {json.dumps(d["epoch"])}')
     kv = (f"KV_METADATA {{{lit(votable_metadata.VERSION_KEY)}: '1.0', "
           f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}{series}}}")
 
