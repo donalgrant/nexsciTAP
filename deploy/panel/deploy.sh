@@ -8,7 +8,8 @@
 #   PANEL_SECRET   the panel's secret;  the service stack's PanelSecretHash is its SHA-256 (leave out to keep the value)
 #                  the panel's stack already has (empty on a first deployment)
 #
-# Environment:  STACK (default aiab-panel), SERVICE_STACK (aiab-fargate),
+# Environment:  STACK (default aiab-panel), SERVICE_STACK (aiab-fargate), PEOPLE_STACK (aiab-people),
+# INSTANCE (pilot), PROJECT_TAG (archive-in-a-box-pilot), FIREWALL_STACK, SERVICE_TITLE, HOME_NAME,
 # ALERT_EMAIL (where alerts go; default: keep what the stack has),
 # SIGN_IN (required | off; default: keep what the stack has, required at first),
 # DOMAIN_NAME and CERTIFICATE_ARN (the panel's own name and its certificate in
@@ -130,7 +131,7 @@ fi
 aws cloudformation deploy --stack-name "$STACK" --template-file "$OUT/packaged.yaml" \
     --s3-bucket "$CATALOG_BUCKET" --s3-prefix deploy/panel \
     --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
-    --tags Project=archive-in-a-box-pilot --parameter-overrides "${PARAMS[@]}"
+    --tags "Project=${PROJECT_TAG:-archive-in-a-box-pilot}" "aiab:instance=${INSTANCE:-pilot}" --parameter-overrides "${PARAMS[@]}"
 
 BUCKET=$(aws cloudformation describe-stacks --stack-name "$STACK" \
     --query "Stacks[0].Outputs[?OutputKey=='Bucket'].OutputValue" --output text)
