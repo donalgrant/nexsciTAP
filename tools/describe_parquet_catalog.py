@@ -63,8 +63,8 @@ def main():
     con = duckdb.connect()
     con.execute('SET preserve_insertion_order = true')
 
-    if not args.schema and not args.rename and args.description is None and not args.row_group:
-        sys.exit('Nothing to do: give --schema, --rename, --row-group or --description.')
+    if not args.schema and not args.rename and args.description is None and not args.row_group and not args.astrometry:
+        sys.exit('Nothing to do: give --schema, --rename, --row-group, --description or --astrometry.')
     if args.row_group and args.row_group != 'auto' and not args.row_group.isdigit():
         sys.exit('--row-group takes a number or "auto"')
     _, declared = read_schema(args.schema) if args.schema else ({}, {})

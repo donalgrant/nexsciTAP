@@ -74,3 +74,32 @@ def test_epochs_from_a_column():
     assert am.year_of(d, {'jdate': None}) == 1999.0
     d = am.check_descriptor({'error': {'fixed': 0.5}, 'epoch': {'column': 'jdate', 'form': 'mjd', 'year': 2010}}, COLS)
     assert am.year_of(d, {'jdate': 51544.5 + 365.25 * 10}) == pytest.approx(2010.0)
+
+
+def test_the_tools_carry_a_descriptor_through_conversion_rewrite_and_catalog(tmp_path):
+    """The converter writes it, the describe tool replaces it alone and keeps it through a rename, and
+    the catalog tool lists it in aiab.astrometry (found live, 18 December 2026:  the describe tool
+    refused a rewrite that only gave a descriptor)."""
+    import json, subprocess, sys
+    from pathlib import Path
+    import duckdb
+    repo = Path(__file__).resolve().parent.parent
+    csv = tmp_path / 't.csv'
+    csv.write_text('ra,dec,sigra,sigdec,designation\n10.0,-20.0,0.2,0.3,a\n10.1,-20.1,0.2,0.3,b\n')
+    first = tmp_path / 'first.json'
+    first.write_text(json.dumps({'error': {'fixed': 0.4}}))
+    run = lambda *a: subprocess.run([sys.executable, *map(str, a)], capture_output=True, text=True)
+    r = run(repo / 'tools' / 'make_parquet_catalog.py', csv, tmp_path / 'conv', '--astrometry', first)
+    assert r.returncode == 0, r.stderr
+    second = tmp_path / 'second.json'
+    second.write_text(json.dumps({'error': {'ra': 'sigra', 'dec': 'sigdec'}, 'id': 'designation'}))
+    r = run(repo / 'tools' / 'describe_parquet_catalog.py', tmp_path / 'conv', tmp_path / 'desc', '--astrometry', second)
+    assert r.returncode == 0, r.stderr + r.stdout
+    r = run(repo / 'tools' / 'describe_parquet_catalog.py', tmp_path / 'desc', tmp_path / 'renamed', '--rename', 'designation=name')
+    assert r.returncode == 0, r.stderr + r.stdout
+    r = run(repo / 'tools' / 'make_duckdb_catalog.py', '--db', tmp_path / 'c.duckdb', '--table', f'tab={tmp_path}/renamed/*.parquet')
+    assert r.returncode == 0, r.stderr
+    con = duckdb.connect(str(tmp_path / 'c.duckdb'), read_only=True)
+    (name, d), = con.execute('SELECT table_name, descriptor FROM aiab.astrometry').fetchall()
+    d = json.loads(d)
+    assert name == 'tab' and d['error']['ra'] == 'sigra' and d['id'] == 'name'
