@@ -930,6 +930,21 @@ def main():
                 args += ['--schema', schema]
             if env('DESCRIPTION'):
                 args += ['--description', env('DESCRIPTION')]
+            # A mapping with "timeseries":  the table is a catalog of detections (TIMESERIES-DESIGN.md).
+            for i in inputs:
+                if i['role'] == 'mapping':
+                    given = os.path.join(indir, 'mapping.json')
+                    fetch(s3, i, given)
+                    try:
+                        with open(given) as f:
+                            series = json.load(f).get('timeseries')
+                    except (ValueError, AttributeError):
+                        raise RuntimeError('The mapping file is not a JSON object.')
+                    if not isinstance(series, dict):
+                        raise RuntimeError('The mapping for a catalog has "timeseries" and nothing else that is used.')
+                    with open(os.path.join(indir, 'timeseries.json'), 'w') as f:
+                        json.dump(series, f)
+                    args += ['--timeseries', os.path.join(indir, 'timeseries.json')]
             run_tool(args, report)
 
         elif mode in ('describe', 'check'):

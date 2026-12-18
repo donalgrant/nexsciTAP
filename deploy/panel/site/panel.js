@@ -354,9 +354,10 @@ const VIEW = {
       '<label>Table name <input id="uname" size="18" placeholder="my_catalog"></label>' +
       '<label>RA column <input id="ura" size="9" value="ra"></label><label>Dec column <input id="udec" size="9" value="dec"></label></div>' +
       '<div class="form" style="margin-top:10px"><label style="flex:1">Description <input id="udesc" style="width:100%" placeholder="What the table is, shown to users"></label>' +
-      '<label>Column list (optional) <input type="file" id="uschema" accept=".csv"></label><button id="ugo" class="go">Upload and convert</button></div>' +
+      '<label>Column list (optional) <input type="file" id="uschema" accept=".csv"></label>' +
+      '<label>Time series (optional) <input type="file" id="umapping" accept=".json"></label><button id="ugo" class="go">Upload and convert</button></div>' +
       incomingBlock(d) +
-      '<p class="note" id="ustate">CSV, Parquet, FITS or VOTable, up to 5 GB from the browser.  Positions must be in degrees.  The column list is a CSV with a header and the columns <code>column_name, datatype, unit, ucd, description</code>;  it gives a CSV file its types and any file its units and descriptions.  The result goes to staging for you to look at before anything is served.</p></div>';
+      '<p class="note" id="ustate">CSV, Parquet, FITS or VOTable, up to 5 GB from the browser.  Positions must be in degrees.  The column list is a CSV with a header and the columns <code>column_name, datatype, unit, ucd, description</code>;  it gives a CSV file its types and any file its units and descriptions.  The time-series file (JSON, <code>{"timeseries": {...}}</code>) marks a catalog of detections, one row an epoch, and says which columns are time, values and quality;  the service then makes a light curve at any position from it.  The result goes to staging for you to look at before anything is served.</p></div>';
 
     h += imageCard(d);
 
@@ -815,9 +816,11 @@ async function convertIncoming(key) {
   if (!/^[a-z][a-z0-9_]{0,62}$/.test(name)) return toast('Give the table a name first:  a letter, then lower-case letters, digits and "_".');
   if (!confirm(`Convert ${key.replace('upload/incoming/', '')} into a table named ${name}?`)) return;
   try {
-    let schemaKey = '';
+    let schemaKey = '', mappingKey = '';
     if (schema) { const s2 = await post({action: 'upload', filename: 'schema.csv'}); await putFile(s2.url, schema, () => {}); schemaKey = s2.key; }
-    await post({action: 'ingest', name, key, schemaKey, description: $('#udesc').value, ra: $('#ura').value, dec: $('#udec').value});
+    const map = $('#umapping').files[0];
+    if (map) { const m = await post({action: 'upload', filename: 'mapping.json'}); await putFile(m.url, map, () => {}); mappingKey = m.key; }
+    await post({action: 'ingest', name, key, schemaKey, mappingKey, description: $('#udesc').value, ra: $('#ura').value, dec: $('#udec').value});
     for (const k in store) delete store[k];
     toast('Conversion of ' + name + ' started.  A large table can take many minutes;  it appears at the top of this page when it finishes.');
     window.scrollTo({top: 0, behavior: 'smooth'});
@@ -933,10 +936,12 @@ async function uploadAndConvert() {
   try {
     const slot = await post({action: 'upload', filename: file.name});
     await putFile(slot.url, file, (f) => { state.textContent = `Uploading ${file.name}:  ${(100 * f).toFixed(0)}% of ${bytes(file.size)}`; });
-    let schemaKey = '';
+    let schemaKey = '', mappingKey = '';
     if (schema) { const s2 = await post({action: 'upload', filename: 'schema.csv'}); await putFile(s2.url, schema, () => {}); schemaKey = s2.key; }
+    const map = $('#umapping').files[0];
+    if (map) { const m = await post({action: 'upload', filename: 'mapping.json'}); await putFile(m.url, map, () => {}); mappingKey = m.key; }
     state.textContent = 'Uploaded.  Starting the conversion.';
-    await post({action: 'ingest', name, key: slot.key, schemaKey, description: $('#udesc').value, ra: $('#ura').value, dec: $('#udec').value});
+    await post({action: 'ingest', name, key: slot.key, schemaKey, mappingKey, description: $('#udesc').value, ra: $('#ura').value, dec: $('#udec').value});
     for (const k in store) delete store[k];
     toast('Conversion of ' + name + ' started.  In about a minute it appears at the top of this page, to publish.');
     window.scrollTo({top: 0, behavior: 'smooth'});

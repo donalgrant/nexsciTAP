@@ -25,6 +25,13 @@
         var request = {id: 'IpacTableFromSource', source: source, tbl_id: 'spectrum-' + table, META_INFO: {title: 'Spectrum:  ' + table}};
         return '/firefly/?__action=table.search&request=' + encodeURIComponent(JSON.stringify(request));
     }
+    // The light curve at the place, in Firefly's Time Series Tool (phase folding):  its server fetches it
+    // from the service beside it (TAP/timeseries.py).
+    function lightcurve(table, ra, dec) {
+        var source = 'http://localhost/lightcurve?POS=' + encodeURIComponent(ra.toFixed(7) + ' ' + dec.toFixed(7)) +
+            '&TABLE=' + encodeURIComponent(table) + '&RADIUS=2';
+        return '/firefly/ts.html?api=lc&dataset=generic&execute=true&url=' + encodeURIComponent(source);
+    }
     function nothing(t) {
         if (t.n === null) return 'Could not be searched just now.  Try again shortly.';
         var what = t.kind === 'images' ? 'image' : 'source';
@@ -79,6 +86,16 @@
                     sp.href = spectrum(t.table, a.ra, a.dec); sp.target = '_blank'; sp.rel = 'noopener';
                     sp.title = 'A spectrum at this place, from every image that covers it:  aperture photometry, one point an image.';
                     open.appendChild(el('br')); open.appendChild(sp);
+                }
+                if (t.lightcurve === true) {
+                    var lc = el('a', 'Light curve here');
+                    lc.href = lightcurve(t.table, a.ra, a.dec); lc.target = '_blank'; lc.rel = 'noopener';
+                    lc.title = 'Every detection within 2 arcseconds, by band, in Firefly\'s Time Series Tool:  nothing cross-matched or averaged.';
+                    open.appendChild(el('br')); open.appendChild(lc);
+                }
+                if (typeof t.lightcurves === 'number' && t.lightcurves > 0) {
+                    says.appendChild(el('br'));
+                    says.appendChild(document.createTextNode(count(t.lightcurves, 'light curve', 'light curves') + ':  Firefly draws each'));
                 }
                 [name, says, open].forEach(function (c) { tr.appendChild(c); });
                 body.appendChild(tr);

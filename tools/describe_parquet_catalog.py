@@ -126,8 +126,21 @@ def main():
     if set(back) != {c for c, _ in cols}:
         sys.exit('The units and descriptions of the columns could not be read back from what was to be written '
                  '(a column\'s name may hold a character XML cannot carry).  Nothing was written.')
+    # A time-series descriptor (TAP/timeseries.py) goes with the table, its columns renamed with it.
+    series = ''
+    row = con.execute('SELECT value FROM parquet_kv_metadata(?) WHERE key = ? ORDER BY file_name LIMIT 1',
+                      [files[0], b'aiab.timeseries']).fetchone()
+    if row:
+        import json
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from TAP import timeseries as tsm
+        try:
+            d = tsm.check_descriptor(tsm.renamed(json.loads(bytes(row[0]).decode('utf-8', 'replace')), renames), [c for c, _ in cols])
+        except (ValueError, KeyError, tsm.LightCurveError) as e:
+            sys.exit(f'The table\'s time-series descriptor would not hold after this:  {e}.  Nothing was written.')
+        series = f", 'aiab.timeseries': {lit(json.dumps(d, separators=(',', ':')))}"
     kv = (f"KV_METADATA {{{lit(votable_metadata.VERSION_KEY)}: '1.0', "
-          f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}}}")
+          f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}{series}}}")
 
     for path in files:
         # The row groups are what make positional searches fast; keep their size unless asked.

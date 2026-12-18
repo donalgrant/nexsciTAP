@@ -70,6 +70,8 @@ import time
 import duckdb
 import votable_metadata
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))      # (TAP/timeseries.py)
+
 
 # What each column of the TAP_SCHEMA tables holds, in the words of the TAP standard.
 TAP_SCHEMA_COLUMNS = {
@@ -331,7 +333,7 @@ def write_markers(db, members, access):
 # here, unit, utype, UCD, and what it is.  ivoa.obscore has every one of
 # them;  one that an image table lacks is null there.
 OBSCORE = [
-    ('dataproduct_type', 'VARCHAR', '', 'ObsDataset.dataProductType', 'meta.code.class', 'Type of product:  image, cube or spectrum'),
+    ('dataproduct_type', 'VARCHAR', '', 'ObsDataset.dataProductType', 'meta.code.class', 'Type of product:  image, cube, spectrum or timeseries'),
     ('calib_level', 'INTEGER', '', 'ObsDataset.calibLevel', 'meta.code;obs.calib', 'Calibration level, 0 to 4'),
     ('obs_collection', 'VARCHAR', '', 'DataID.collection', 'meta.id', 'Data collection'),
     ('obs_id', 'VARCHAR', '', 'DataID.observationID', 'meta.id', 'Observation identifier'),
@@ -799,6 +801,7 @@ def main():
         kept = {}
     keep = {}
     folders_served = {}         # {table: (path, private)} of the tables served, for the wall
+    series = {}                 # {table: its time-series descriptor, JSON} of the catalogs of detections
 
     for name, path, discovered in tables:
 
@@ -855,6 +858,19 @@ def main():
             row = con.execute('SELECT value FROM parquet_kv_metadata(?) WHERE key = ? ORDER BY file_name LIMIT 1',
                               [path, votable_metadata.CONTENT_KEY.encode()]).fetchone()
             about_table, about = votable_metadata.parse(bytes(row[0]).decode('utf-8', 'replace')) if row else ('', {})
+
+            # A catalog of detections marked as time series (TIMESERIES-DESIGN.md):  which columns are
+            # time, values and quality, checked against the table's own;  listed in aiab.timeseries.
+            row = con.execute('SELECT value FROM parquet_kv_metadata(?) WHERE key = ? ORDER BY file_name LIMIT 1',
+                              [path, b'aiab.timeseries']).fetchone()
+            if row:
+                from TAP import timeseries as tsm
+                try:
+                    series[name] = json.dumps(tsm.check_descriptor(json.loads(bytes(row[0]).decode('utf-8', 'replace')), have),
+                                              separators=(',', ':'))
+                except (ValueError, tsm.LightCurveError) as e:
+                    warnings.append(f'its time-series descriptor is not used:  {e}')
+                    print(f'warning: {path}: its time-series descriptor is not used:  {e}', file=sys.stderr)
 
             # String widths from a sample, so fixed-width (IPAC) output has room.
             strcols = [c[0] for c in cols if tap_type(c[1])[0] == 'char']
@@ -945,6 +961,10 @@ def main():
     labels = {n: g for n, g in access.items() if g is not None and n in served}
     shut = obscore_label(labels, [t for t, _ in images])
     seal(con, ts, dict(labels, **({'ivoa.obscore': shut} if shut is not None else {})), folders_served, args.db)
+    con.execute(f'CREATE OR REPLACE TABLE {ACCESS_SCHEMA}.timeseries (table_name VARCHAR, descriptor VARCHAR)')
+    for name, d in sorted(series.items()):
+        if name in served:
+            con.execute(f'INSERT INTO {ACCESS_SCHEMA}.timeseries VALUES (?, ?)', [name, d])
 
     con.close()
     old_stand_ins(args.db)

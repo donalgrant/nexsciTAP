@@ -107,7 +107,7 @@ def _cutout_service(ident, base, key, row):
 
 
 def _kind(row):
-    """'cube', 'image' or 'spectrum':  the row's dataproduct_type, where the row has it."""
+    """'cube', 'image', 'spectrum' or 'timeseries':  the row's dataproduct_type, where the row has it."""
     return str(row[7]).strip().lower() if len(row) > 7 and row[7] else 'image'
 
 
@@ -129,8 +129,9 @@ def own_way(address, base, public):
     """
     if not address or not public or not base or base.rstrip('/') == public.rstrip('/'):
         return address
-    # (/spectrum too:  a stored spectrum's address is the service's own, a VOTable made from its file.)
-    for part in ('/data/', '/spectrum?'):
+    # (/spectrum and /lightcurve too:  a stored spectrum's or light curve's address is the service's own,
+    # a VOTable made from its file.)
+    for part in ('/data/', '/spectrum?', '/lightcurve?'):
         root = public.rstrip('/') + part
         if address.startswith(root):
             return base.rstrip('/') + part + address[len(root):]
@@ -187,8 +188,16 @@ def links(base, idents, found, overflow=False, public=None, sign=None, spectra=N
         kind = _kind(row)
         rows.append(_row((ident, own_way(row[1], base, public), None, None, f'The {kind} file', '#this', None,
                           row[2] or 'application/fits', size, '#' + kind, 'false', 'true')))
-        if cutout.packed(row[1], row[2]) or kind == 'spectrum':
-            continue                                # a file compressed whole, or a spectrum:  itself, and nothing made from it
+        if kind == 'timeseries' and row[1] and '/lightcurve?' in row[1]:
+            # Firefly's Time Series Tool (phase folding), on this light curve:  Firefly's server fetches the
+            # table itself, inside the task, with the person it asks for (TIMESERIES-DESIGN.md, phase 4).
+            from TAP import timeseries as tsm
+            inner = 'http://localhost/lightcurve?' + row[1].split('/lightcurve?', 1)[1]
+            rows.append(_row((ident, tsm.tool_link((public or base).rstrip('/') + '/firefly', inner), None, None,
+                              'This light curve in Firefly\'s Time Series Tool (phase folding)', '#auxiliary', None,
+                              'text/html', None, None, 'false', 'true')))
+        if cutout.packed(row[1], row[2]) or kind in ('spectrum', 'timeseries'):
+            continue                                # a file compressed whole, a spectrum or a light curve:  itself, and nothing made from it
         for local, size, about in (('#preview', None, 'A picture of the image (PNG, up to %d pixels a side)' % preview.DEFAULT_SIZE),
                                    ('#thumbnail', preview.THUMBNAIL_SIZE, 'A small picture of the image (PNG, up to %d pixels a side)'
                                     % preview.THUMBNAIL_SIZE)):

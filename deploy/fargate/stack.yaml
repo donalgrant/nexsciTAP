@@ -1013,7 +1013,7 @@ Resources:
                                 'content-type': { value: 'text/plain' } },
                      body: 'That access token is not known to this service, or has expired or been revoked.\n' };
         }
-        var PROTOCOL = /^\/(TAP|sia|soda|datalink|spectrum|preview|data|workspace)(\/|$)/;
+        var PROTOCOL = /^\/(TAP|sia|soda|datalink|spectrum|lightcurve|preview|data|workspace)(\/|$)/;
         var OPEN = /^\/(TAP|sia|soda|datalink)\/(capabilities|availability)$/;
         async function outside(request) {
             var r = await known(request);

@@ -2955,7 +2955,12 @@ def start_ingest(body, who):
         except Exception as e:
             print(f'image files of the earlier staging not removed: {e!r}')
         return started
+    # A mapping for a catalog:  its "timeseries" marks a catalog of detections (TIMESERIES-DESIGN.md).
+    mapping = str(body.get('mappingKey') or '')
+    if mapping and (not mapping.startswith('upload/') or '..' in mapping):
+        raise Refused('The mapping file was not uploaded.')
     return run_ingest(folder, {'MODE': 'convert', 'SRC_BUCKET': STATE_BUCKET, 'SRC_KEY': key, 'SCHEMA_KEY': schema,
+                               'MAPPING_KEY': mapping,
                                'DESCRIPTION': str(body.get('description') or '')[:500], 'RA': ra, 'DEC': dec},
                       who, 'ingest')
 

@@ -74,6 +74,8 @@ CHECKS = [
      'is spectral.  Any other cube is refused.'),
     ('spectral', 'Each spectral axis can be read', 'A cube\'s planes, or a spectral image\'s pixels, give wavelengths that are '
      'positive numbers, from the header or the lookup table it names.'),
+    ('timeseries', 'Each light curve can be read', 'A light curve\'s table has the columns the mapping names, a position, '
+     'a time system and times that are numbers.'),
     ('wcs', 'Each image has sky coordinates', 'A celestial coordinate system that gives four finite corners.'),
     ('geometry', 'Each image\'s geometry agrees with itself',
      'The footprint contains the center, and its area is that of the pixels at the pixel scale.'),
@@ -772,7 +774,7 @@ def _first(keys, *headers):
 def rows_of(source, f, settings):
     """The rows of one file (one for each image in it), and its warnings."""
     from TAP import spectral as sp
-    units = headers_of(source, f, whole=bool(settings.get('spectrum')))
+    units = headers_of(source, f, whole=bool(settings.get('spectrum') or settings.get('timeseries')))
     primary = units[0][1]
     kw = settings['keywords']
     rows, notes, cube, bare = [], [], None, None
@@ -786,8 +788,8 @@ def rows_of(source, f, settings):
                     roles.setdefault(role, names[n])
     beside = set(roles.values())
     for index, h, _, _ in units:
-        if index in beside:
-            continue                            # a plane beside the image:  recorded in its row
+        if index in beside or settings.get('timeseries'):
+            continue                            # a plane beside the image:  recorded in its row;  or a light curve's file
         try:
             shape = _image_shape(h)
         except Problem as e:
@@ -869,10 +871,14 @@ def rows_of(source, f, settings):
         rows.append(row)
     if settings.get('spectrum'):
         rows += _spectra_of(source, f, units, settings)
+    if settings.get('timeseries'):
+        rows += _timeseries_of(source, f, units, settings)
+        if not rows:
+            raise Problem('timeseries', 'It holds no light curve the mapping names, or none with a good point.')
     if not rows:
         raise cube or bare or Problem('image', 'It holds no two-dimensional image' + (' and no spectrum the mapping names.' if settings.get('spectrum') else '.'))
     for r in rows:
-        if r['dataproduct_type'] != 'spectrum':         # (a spectrum's is its own table's, not its file's)
+        if r['dataproduct_type'] not in ('spectrum', 'timeseries'):     # (theirs is their own table's, not their file's)
             r['access_estsize'] = round(f['size'] / 1000) if f.get('size') else None
         r['file_etag'] = f.get('etag') or None
     return rows, notes
@@ -994,6 +1000,161 @@ def _spectra_of(source, f, units, settings):
     return rows
 
 
+# --- light curves -----------------------------------------------------------------------------------------
+
+def _timeseries_of(source, f, units, settings):
+    """
+    The rows of the light curves of a file:  binary tables whose EXTNAME the mapping's "timeseries" names
+    (TESS's and Kepler's LIGHTCURVE), one row each.  Its times are kept as the file gives them, with the
+    Julian date they count from and their time system, so that /lightcurve gives MJD in that system
+    (TAP/timeseries.py).  TIMESERIES-DESIGN.md, phase 2.
+    """
+    import numpy as np
+    from TAP import timeseries as tsm
+    spec = settings['timeseries']
+    kw = settings['keywords']
+    primary = units[0][1]
+    rows = []
+    heads = {u[0]: (0 if i == 0 else units[i - 1][2] + units[i - 1][3]) for i, u in enumerate(units)}
+    for index, h, start, nbytes in units:
+        name = str(h.get('EXTNAME', '')).strip()
+        if str(h.get('XTENSION', '')).strip() != 'BINTABLE' or not spec['hdu_re'].search(name):
+            continue
+        if nbytes > TABLE_BYTES * 8 or int(h.get('PCOUNT', 0) or 0):
+            raise Problem('timeseries', f'The light curve {name} is over {TABLE_BYTES * 8 // 1024 ** 2} MB, or has data of variable length.')
+        cols = {str(h.get(f'TTYPE{i}', '')).strip(): i for i in range(1, int(h.get('TFIELDS', 0)) + 1)}
+        for role in ('time', 'flux', 'error', 'mask'):
+            if spec.get(role) and spec[role] not in cols:
+                raise Problem('timeseries', f'The light curve {name} has no column {spec[role]} ({role});  it has ' + ', '.join(list(cols)[:20]))
+        raw = units.read(start, start + nbytes - 1) if nbytes else b''
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            from astropy.io import fits
+            data = fits.BinTableHDU.fromstring(h.tostring().encode('ascii') + raw + b'\0' * (-len(raw) % BLOCK)).data
+        try:
+            ref = tsm.jd_reference(h, spec.get('time_ref')) if spec.get('time_ref') else (
+                tsm.jd_reference(h) if spec.get('time_origin') is None else None)
+            if ref is None and spec.get('time_ref'):
+                raise tsm.LightCurveError('its header has no ' + ' + '.join(spec['time_ref']))
+            system = tsm.timesys_of_header(h if (h.get('TIMESYS') or h.get('TIMEREF')) else primary,
+                                           spec.get('timesys'), spec.get('refposition'))
+            times = tsm.to_mjd(np.asarray(data[spec['time']], dtype=float).ravel(), ref, spec.get('time_origin') or 'MJD')
+        except tsm.LightCurveError as e:
+            raise Problem('timeseries', f'The light curve {name}:  {e}')
+        flux = np.asarray(data[spec['flux']], dtype=float).ravel()
+        good = np.isfinite(times) & np.isfinite(flux)
+        if spec.get('mask'):
+            m = np.asarray(data[spec['mask']]).ravel().astype(np.int64)
+            good &= (m & spec['mask_bad']) == 0 if spec.get('mask_bad') else m == 0
+        if not good.any():
+            continue                                    # a light curve with no good point:  left out
+        where = _position(h, units, primary)
+        if where is None:
+            raise Problem('timeseries', f'The light curve {name} has no position in its header or the primary\'s '
+                                        '(' + ', '.join(a + '/' + d for a, d in POSITION_KEYS) + ').')
+        ra, dec = where
+        r = spec.get('aperture', 21.0) / 3600
+        corners = _square(ra, dec, r)
+        stem = re.sub(FITS_NAME, '', f['name'])
+        did = f"ivo://{settings['authority']}/{settings['collection']}?{f['name']}#{index}"
+        unit = str(h.get(f"TUNIT{cols[spec['flux']]}", '') or spec.get('flux_unit') or '').strip()
+        kept = {'kind': 'timeseries', 'time': spec['time'], 'reference_jd': ref, 'time_origin': spec.get('time_origin') or 'MJD',
+                'timesys': system, 'flux': spec['flux'], 'error': spec.get('error'), 'error_is': spec.get('error_is', 'sigma'),
+                'mask': spec.get('mask'), 'mask_bad': spec.get('mask_bad'), 'value': spec.get('value', 'flux'), 'unit': unit,
+                'band': spec.get('band') or '', 'band_id': spec.get('band_id'), 'wavelength': spec.get('wavelength'),
+                'source': source.url(f, settings.get('base_url'))}
+        t = times[good]
+        row = {
+            'obs_collection': settings['collection'], 'obs_id': f"{_first(kw['obs_id'], primary) or stem}:{name}",
+            'dataproduct_type': 'timeseries', 'calib_level': settings['calib_level'],
+            'target_name': _first(kw['target_name'], primary, h) or stem,
+            'ra': ra, 'dec': dec, 's_ra': ra, 's_dec': dec, 's_fov': 2 * r * math.sqrt(2) * 1.001,
+            's_region': 'POLYGON ICRS ' + ' '.join(f'{a:.7f} {b:.7f}' for a, b in corners),
+            's_xel1': 1, 's_xel2': 1, 's_pixel_scale': None, 't_min': float(t.min()), 't_max': float(t.max()),
+            't_exptime': None, 't_xel': int(good.sum()),
+            'em_min': spec['em_min'] * 1e-6 if spec.get('em_min') else None,
+            'em_max': spec['em_max'] * 1e-6 if spec.get('em_max') else None, 'em_res_power': None, 'em_xel': 1, 'pol_xel': 0,
+            'o_ucd': 'phot.mag' if spec.get('value') == 'mag' else 'phot.flux', 'facility_name': _first(kw['facility_name'], primary, h),
+            'instrument_name': _first(kw['instrument_name'], primary, h), 'filter': spec.get('band'), 'bunit': unit or None,
+            'access_url': (f"{settings['service_url']}/lightcurve?ID={urllib.parse.quote(did, safe='')}" if settings.get('service_url')
+                           else source.url(f, settings.get('base_url'))),
+            'access_format': 'application/x-votable+xml' if settings.get('service_url') else 'application/fits',
+            'access_estsize': max(1, round(nbytes / 1000)), 'hdu': index, 'file': f['name'], 'file_etag': f.get('etag') or None,
+            'distortion_dropped': 0, 'sky_wcs': None, 'spectral': json.dumps(kept, separators=(',', ':')),
+            'companions': json.dumps({'layout': {str(index): {'start': start, 'bytes': nbytes, 'rows': int(h.get('NAXIS2', 0)),
+                                                              'head': heads[index], 'rowbytes': int(h.get('NAXIS1', 0))}}},
+                                     separators=(',', ':')),
+            'obs_publisher_did': did,
+        }
+        try:
+            exptime = float(_first(kw['t_exptime'], h, primary))
+            row['t_exptime'] = exptime if 0 <= exptime <= EXPTIME_MOST else None
+        except (TypeError, ValueError):
+            pass
+        for k, v in settings['constants'].items():
+            row[k] = v
+        rows.append(row)
+    return rows
+
+
+# What a mapping's "timeseries" may say:  which binary tables of a file are light curves, and their columns.
+TIMESERIES_KEYS = {'hdu': 'a regular expression that the EXTNAME of a light curve\'s table matches',
+                   'time': 'the time column', 'time_ref': 'the header keywords whose sum is the Julian date the times count from '
+                   '(as ["BJDREFI", "BJDREFF"];  found by itself if not given)',
+                   'time_origin': 'MJD or JD, when the times count from neither a reference date nor the usual origin',
+                   'timesys': 'the time scale (TDB, UTC ...), if the header has no TIMESYS',
+                   'refposition': 'where the times refer to (SOLARSYSTEM, TOPOCENTER ...), if the header has no TIMEREF',
+                   'flux': 'the column of the value (a flux or a magnitude)', 'value': 'flux or mag:  what that column is',
+                   'error': 'its error column', 'error_is': 'sigma, variance or ivar',
+                   'mask': 'a quality column:  a row with a bit of mask_bad is left out',
+                   'mask_bad': 'the bits that mark a point not to use (any bit, if not given)',
+                   'flux_unit': 'the unit, if the column has none', 'band': 'the name of the band', 'band_id': 'the band\'s identifier (as SVO\'s)',
+                   'wavelength': 'the band\'s effective wavelength, um', 'em_min': 'the band\'s shortest wavelength, um',
+                   'em_max': 'the band\'s longest wavelength, um', 'aperture': 'the half-side of the footprint, arcseconds (21 if not given)'}
+
+
+def _timeseries_settings(given):
+    if given is None:
+        return None
+    if not isinstance(given, dict) or set(given) - set(TIMESERIES_KEYS) or not {'hdu', 'time', 'flux'} <= set(given):
+        raise SystemExit('In the mapping, "timeseries" is an object with "hdu", "time" and "flux", and may have: '
+                         + '; '.join(f'{k} ({v})' for k, v in TIMESERIES_KEYS.items()))
+    out = {}
+    for k, v in given.items():
+        if k == 'mask_bad':
+            if not (isinstance(v, int) and not isinstance(v, bool) and 0 < v < 2 ** 62):
+                raise SystemExit('In the mapping\'s "timeseries", mask_bad is a positive whole number:  the bits that mark a point not to use.')
+            out[k] = v
+        elif k in ('aperture', 'wavelength', 'em_min', 'em_max'):
+            if not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0):
+                raise SystemExit(f'In the mapping\'s "timeseries", {k} is a positive number.')
+            out[k] = float(v)
+        elif k == 'time_ref':
+            if not (isinstance(v, list) and 0 < len(v) <= 3 and all(isinstance(x, str) and re.fullmatch(r'[A-Z0-9_-]{1,8}', x) for x in v)):
+                raise SystemExit('In the mapping\'s "timeseries", time_ref is a list of one to three header keywords.')
+            out[k] = list(v)
+        elif not isinstance(v, str) or not 0 < len(v) <= 120 or not v.isprintable():
+            raise SystemExit(f'In the mapping\'s "timeseries", {k} is a piece of text of at most 120 characters.')
+        else:
+            out[k] = v
+    try:
+        out['hdu_re'] = re.compile(out['hdu'])
+    except re.error:
+        raise SystemExit('In the mapping\'s "timeseries", hdu is not a regular expression.')
+    if out.get('error_is', 'sigma') not in ('sigma', 'variance', 'ivar'):
+        raise SystemExit('In the mapping\'s "timeseries", error_is is sigma, variance or ivar.')
+    if out.get('value', 'flux') not in ('flux', 'mag'):
+        raise SystemExit('In the mapping\'s "timeseries", value is flux or mag.')
+    if out.get('time_origin') not in (None, 'MJD', 'JD'):
+        raise SystemExit('In the mapping\'s "timeseries", time_origin is MJD or JD.')
+    from TAP import timeseries as tsm
+    try:
+        tsm.timesys(out.get('timesys') or 'UNKNOWN', out.get('refposition') or 'TOPOCENTER')
+    except tsm.LightCurveError as e:
+        raise SystemExit(f'In the mapping\'s "timeseries":  {e}')
+    return out
+
+
 # --- the collection ------------------------------------------------------------------------------------
 
 def _mapping_value(what, v):
@@ -1042,7 +1203,8 @@ def settings_from(collection, calib_level=2, mapping=None, base_url=None, author
         raise SystemExit('The calibration level is 0 to 4.')
     return {'collection': collection, 'calib_level': int(calib_level), 'keywords': keywords, 'bands': bands,
             'constants': constants, 'base_url': base_url, 'authority': authority,
-            'spectrum': _spectrum_settings(mapping.get('spectrum')), 'service_url': (service_url or '').rstrip('/') or None}
+            'spectrum': _spectrum_settings(mapping.get('spectrum')), 'timeseries': _timeseries_settings(mapping.get('timeseries')),
+            'service_url': (service_url or '').rstrip('/') or None}
 
 
 # What a mapping's "spectrum" may say:  which binary tables of a file are 1-D spectra (by EXTNAME), and

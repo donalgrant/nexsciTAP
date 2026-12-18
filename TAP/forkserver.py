@@ -709,6 +709,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == '/spectrum' or path.startswith('/spectrum/'):
             return self._spectrum(path[len('/spectrum'):].rstrip('/'), parts.query)
+        if path == '/lightcurve' or path.startswith('/lightcurve/'):
+            return self._lightcurve(path[len('/lightcurve'):].rstrip('/'), parts.query)
 
         if path.startswith('/preview/'):
             return self._preview(path[len('/preview'):].rstrip('/'), parts.query)
@@ -1257,6 +1259,201 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._sent(client, sent + getattr(read, 'count', 0))
                 log_query(self.command, '/spectrum', client, started, 0, None, False, sent=sent,
                           note={'q': asked, 'points': len(points), 'read': getattr(read, 'count', 0)})
+        finally:
+            self._release()
+
+    def _lightcurve(self, what, query):
+        """
+        A light curve (TAP/timeseries.py;  TIMESERIES-DESIGN.md):  ID, one stored light curve (a row of
+        ivoa.obscore whose dataproduct_type is timeseries);  or POS (ra dec) with TABLE, the detections
+        of a catalog of single-epoch photometry near it.  Also TIME (two MJDs), BANDNAME, RADIUS
+        (arcsec), MAXREC and BAD=keep.  A VOTable with TIMESYS.  Limits, volume and record as for a spectrum.
+        """
+        if what in ('/capabilities', '/availability') and self.command == 'GET':
+            return self._tap(what, '')
+        if what not in ('', '/sync') or self.command not in ('GET', 'POST'):
+            return self.send_error(404)
+        pairs = self._pairs(query)
+        if pairs is None:
+            return
+        started = time.time()
+        client = self._client()
+        asked = ' '.join(f'{k}={v}' for k, v in pairs)[:500]
+
+        def refuse(message, status):
+            self._refuse(message, None, status=status)
+            log_query(self.command, '/lightcurve', client, started, 0, None, False, sent=0, note={'q': asked, 'err': message})
+
+        given = {}
+        for k, v in pairs:
+            if v is not None and v.strip():
+                given.setdefault(k.upper(), []).append(v.strip())
+        try:
+            window = None
+            if given.get('TIME'):
+                a, b = (float(x) for x in given['TIME'][0].replace(',', ' ').split())
+                if not (a <= b):
+                    raise ValueError
+                window = (a, b)
+        except ValueError:
+            return refuse('TIME is two MJDs, the earlier first:  TIME=59000 59100.', 400)
+        if given.get('ID') and not given.get('POS'):
+            return self._stored_lightcurve(given, client, started, asked, refuse, window)
+        if given.get('POS'):
+            return self._lightcurve_at(given, client, started, asked, refuse, window)
+        return refuse('A light curve is asked for by ID (a stored light curve\'s obs_publisher_did) or by POS=ra dec '
+                      'with TABLE (a catalog of single-epoch photometry).', 400)
+
+    def _lightcurve_at(self, given, client, started, asked, refuse, window):
+        """
+        /lightcurve?POS=&TABLE=:  the detections near a position, in a catalog of single-epoch photometry
+        marked as time series at ingest (aiab.timeseries).  Through the person's own connection:  a table
+        they may not see is not one of them.
+        """
+        import math as _math
+        from TAP import duckdbsupport, timeseries as tsm
+        from TAP.configparam import configParam
+        try:
+            pos = given['POS'][0].replace(',', ' ').split()
+            if pos and pos[0].upper() == 'CIRCLE':
+                pos = pos[1:3]
+            ra, dec = float(pos[0]), float(pos[1])
+            if not (_math.isfinite(ra) and _math.isfinite(dec) and -90 <= dec <= 90):
+                raise ValueError
+            ra %= 360.0
+        except (ValueError, IndexError):
+            return refuse('A light curve is asked for at a position:  POS=ra dec, in degrees (ICRS).', 400)
+        try:
+            radius = float(given['RADIUS'][0]) if 'RADIUS' in given else tsm.RADIUS
+            if not 0 < radius <= tsm.MOST_RADIUS:
+                raise ValueError
+        except ValueError:
+            return refuse(f'RADIUS is in arcseconds, more than 0 and at most {tsm.MOST_RADIUS:g}.', 400)
+        try:
+            most = int(given['MAXREC'][0]) if 'MAXREC' in given else tsm.DEFAULT_POINTS
+            if not 0 < most <= tsm.MOST_POINTS:
+                raise ValueError
+        except ValueError:
+            return refuse(f'MAXREC is a whole number of points, at most {tsm.MOST_POINTS}.', 400)
+        bands = {b.strip() for v in given.get('BANDNAME', []) for b in v.split(',') if b.strip()} or None
+        keep = (given.get('BAD') or [''])[0].lower() == 'keep'
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 120))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        conn = None
+        try:
+            if self._over_volume(client):
+                return
+            conf = configParam(self.conf)
+            info = dict(conf.connectInfo)
+            if str(info.get('dbms', '')).lower() != 'duckdb':
+                return self.send_error(404)
+            info['query_timeout'] = min(float(info.get('query_timeout') or 50), 50)      # CloudFront waits 60 s
+            vector = [conf.adqlparam.get(k) or k[0] for k in ('xcol', 'ycol', 'zcol')]
+            conn = duckdbsupport.connect(info)
+            cursor = conn.cursor()
+            try:
+                cursor.execute("SELECT s.table_name, s.descriptor FROM aiab.timeseries s JOIN tap_schema.tables t "
+                               "ON t.table_name = s.table_name AND t.schema_name = 'main' ORDER BY 1")
+                series = dict(cursor.fetchall())
+            except Exception:
+                series = {}                     # (a catalog made before 17 December 2026 has no such listing)
+            wanted = (given.get('TABLE') or [''])[0].strip().lower()
+            if wanted.startswith('main.'):
+                wanted = wanted[5:]
+            if wanted:
+                table = next((n for n in series if n.lower() == wanted), None)
+            else:
+                table = next(iter(series)) if len(series) == 1 else None
+            if table is None:
+                return refuse(('No table of this service by that name is a catalog of detections with light curves.  ' if wanted else
+                               'Name the catalog with TABLE.  ') + ('Those there are:  ' + ', '.join(series) + '.' if series else
+                                                                     'There are none.'), 404 if wanted else 400)
+            desc = json.loads(series[table])
+            try:
+                points, said = tsm.assemble(cursor, table, desc, vector, ra, dec, radius, window, bands, keep, most)
+            except tsm.LightCurveError as e:
+                return refuse(str(e), e.status)
+            bands_about = {b['name']: {'identifier': b.get('id'), 'wavelength': b.get('wavelength'), 'system': b.get('system')}
+                           for b in desc['bands'] if not bands or b['name'] in bands}
+            body = tsm.votable(points, tsm.ASSEMBLED.format(table=table, r=radius),
+                               tsm.timesys(desc['timesys'], desc['refposition']), kind=desc['value'], unit=desc['unit'],
+                               ra=ra, dec=dec, bands=bands_about, warnings_=said, has_distance=True)
+            self._send_votable(body, client, started, asked, {'points': len(points), 'table': table})
+        except duckdbsupport.QueryTimeout:
+            refuse('The light curve took too long and was stopped.  TIME or a smaller RADIUS narrows it.', 504)
+        except Exception as e:
+            sys.stderr.write(f'lightcurve: {e!r}\n')
+            refuse('The light curve could not be made just now.  Try again shortly.', 503)
+        finally:
+            if conn is not None:
+                conn.close()
+            self._release()
+
+    def _send_votable(self, body, client, started, asked, note, read=None):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-votable+xml')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        sent = 0
+        try:
+            self.wfile.write(body)
+            sent = len(body)
+        except OSError:
+            self.close_connection = True
+        finally:
+            self._sent(client, sent + getattr(read, 'count', 0))
+            log_query(self.command, '/lightcurve', client, started, 0, None, False, sent=sent,
+                      note=dict(note, q=asked, read=getattr(read, 'count', 0)))
+
+    def _stored_lightcurve(self, given, client, started, asked, refuse, window):
+        """/lightcurve?ID=:  one stored light curve, read by byte range from its file."""
+        from TAP import cutout, timeseries as tsm
+        ident = given['ID'][0]
+        if HARD_LIMIT > 0:
+            signal.alarm(min(HARD_LIMIT, 600))
+        if not self._admit(client):
+            return self._refuse('This service is busy with other requests.  Try again shortly.', 5)
+        try:
+            if self._over_volume(client):
+                return
+            try:
+                row = self._image(ident)
+                more = self._image_more(row) if row else {}
+            except Exception as e:
+                sys.stderr.write(f'lightcurve: not looked up: {e!r}\n')
+                return refuse('The light curve could not be looked up.  Try again shortly.', 503)
+            if not row or more.get('dataproduct_type') != 'timeseries' or not more.get('spectral') or not more.get('companions'):
+                return refuse('No light curve of this service has that ID (the obs_publisher_did of ivoa.obscore).  '
+                              'A light curve at a position is asked for with POS and TABLE.', 404)
+            kept = json.loads(more['spectral'])
+            source = kept.get('source') or ''
+            own = next((source[len(p):] for host in self.own_hosts for p in (f'https://{host}/data/', f'http://{host}/data/')
+                        if source.startswith(p)), None)
+            table = row[6] if len(row) > 6 else None
+            if kept.get('kind') != 'timeseries' or cutout._BAD_IN_URL.search(source) \
+                    or (own is not None and own.split('/', 1)[0] != table) \
+                    or (own is None and not source.startswith(('https://', 'http://'))):
+                return refuse('This light curve\'s file cannot be read.', 404)
+            keep = (given.get('BAD') or [''])[0].lower() == 'keep'
+            r = {'hdu': row[2], 'spectral': more['spectral'], 'companions': more['companions'], 'obs_publisher_did': ident}
+            read = None
+            try:
+                read, _ = cutout.reader(source, self.own_hosts, served=self._table_served)
+                points, bad, kept = tsm.from_stored(read, r, keep_bad=keep)
+            except (cutout.CutoutError, tsm.LightCurveError) as e:
+                return refuse(str(e), e.status)
+            if window:
+                points = [q for q in points if window[0] <= q['mjd'] <= window[1]]
+            said = [f'{bad} point(s) its quality flags mark not to use are left out (BAD=keep gives them, marked).'] if bad and not keep else []
+            ra, dec = self._center_of(ident)
+            band = kept.get('band') or ''
+            bands = {band: {'identifier': kept.get('band_id'), 'wavelength': kept.get('wavelength')}} if band else {}
+            body = tsm.votable(points, tsm.STORED.format(source=source.rsplit('/', 1)[-1], hdu=row[2]), kept['timesys'],
+                               kind=kept.get('value', 'flux'), unit=kept.get('unit'), ra=ra, dec=dec, bands=bands, warnings_=said)
+            self._send_votable(body, client, started, asked, {'points': len(points)}, read)
         finally:
             self._release()
 

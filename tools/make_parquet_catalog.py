@@ -65,6 +65,8 @@ import sys
 import duckdb
 import numpy as np
 import votable_metadata
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))      # (TAP/timeseries.py)
 import pyarrow as pa
 import pyarrow.parquet as pq
 from astropy_healpix import lonlat_to_healpix
@@ -479,6 +481,9 @@ def main():
                    help='CSV of column name and type, to use instead of guessing types from the values; '
                         'may also give unit, ucd, utype and description')
     p.add_argument('--description', default='', help='what the table is, shown in the table listing')
+    p.add_argument('--timeseries', metavar='FILE',
+                   help='a JSON time-series descriptor:  the table is a catalog of detections, and which columns are time, '
+                        'values and quality (TAP/timeseries.py;  TIMESERIES-DESIGN.md)')
     p.add_argument('--rows-per-file', type=int, default=5_000_000)
     p.add_argument('--row-group', type=int, default=None,
                    help='rows in a row group (default: by the table\'s width; see row_group_size)')
@@ -651,8 +656,19 @@ def main():
     if set(back) != {c for c, _ in out_cols}:
         sys.exit('The units and descriptions of the columns could not be read back from what was to be written.  '
                  'Nothing was written;  this is a fault of the converter to report.')
+    series = ''
+    if args.timeseries:
+        import json
+        from TAP import timeseries as tsm
+        try:
+            with open(args.timeseries) as f:
+                d = tsm.check_descriptor(json.load(f), [c for c, _ in out_cols])
+        except (OSError, ValueError, tsm.LightCurveError) as e:
+            sys.exit(f'The time-series descriptor is not used, and nothing was written:  {e}')
+        series = f", 'aiab.timeseries': {lit(json.dumps(d, separators=(',', ':')))}"
+        print(f'time series:  {len(d["bands"])} band(s), time {d["time"]} ({d["timesys"]}, {d["refposition"]})')
     kv = (f"KV_METADATA {{{lit(votable_metadata.VERSION_KEY)}: '1.0', "
-          f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}}}")
+          f"{lit(votable_metadata.CONTENT_KEY)}: {lit(votable)}{series}}}")
 
     group = args.row_group or row_group_size(len(out_cols))
 

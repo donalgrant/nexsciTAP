@@ -356,6 +356,22 @@ server {
         proxy_set_header Host $http_host;
     }
 
+    location /lightcurve {
+        # A light curve (TAP/timeseries.py):  a stored one read by range, or the detections near a position.
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:8081;
+        proxy_set_header X-Viewer-IP $viewer_ip;
+        proxy_set_header X-User $door_user;
+        proxy_set_header X-Groups $door_groups;
+        proxy_set_header X-Panel-Anonymous $door_anonymous;
+        proxy_set_header X-Proxy-Secret $tap_secret;
+        proxy_set_header Authorization $inside_authorization;
+        proxy_set_header X-Portal-Groups $inside_portal_groups;
+        proxy_set_header X-Portal-Statement $inside_portal_statement;
+        proxy_set_header Host $http_host;
+    }
+
     # Pictures of images (TAP/preview.py), made by the TAP server and kept in its work area.
     location /preview/ {
         # Not in the request log:  a picture's address may carry a signature that is

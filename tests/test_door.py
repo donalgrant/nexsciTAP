@@ -225,5 +225,5 @@ def test_a_range_kept_in_the_store_is_let_in_as_caltech_is(tmp_path):
 
 
 def test_spectra_outside_need_a_sign_in(tmp_path):
-    said = _run('on', [('8.8.8.8', '/spectrum', {}), ('8.8.8.8', '/spectrum/', {})], tmp_path)
-    assert said == [(401, None), (401, None)]            # a script is challenged, not sent to the account page
+    said = _run('on', [('8.8.8.8', '/spectrum', {}), ('8.8.8.8', '/spectrum/', {}), ('8.8.8.8', '/lightcurve', {})], tmp_path)
+    assert said == [(401, None), (401, None), (401, None)]            # a script is challenged, not sent to the account page

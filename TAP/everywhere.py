@@ -200,7 +200,7 @@ def _steps(radius):
     return out + [LOOKED]
 
 
-def _one(cursor, table, cols, vector, lon, lat, radius):
+def _one(cursor, table, cols, vector, lon, lat, radius, series=()):
     """The entry of one table."""
     from TAP import duckdbsupport
     a, d = math.radians(lon), math.radians(lat)
@@ -228,8 +228,16 @@ def _one(cursor, table, cols, vector, lon, lat, radius):
         entry['n'] = int(cursor.fetchone()[0])
         if images and entry['n'] and 'spectral' in cols:
             # Spectral images or cubes here:  a spectrum at this place can be had (/spectrum, TAP/spectrum.py).
-            cursor.execute(f'SELECT count(*) FROM "{table}" WHERE {where} AND spectral IS NOT NULL')
-            entry['spectra'] = bool(cursor.fetchone()[0])
+            # (Not stored light curves, which keep how they are read in the same column.)
+            kind = "coalesce(dataproduct_type, '')" if 'dataproduct_type' in cols else "''"
+            cursor.execute(f"SELECT count(*) FILTER (WHERE spectral IS NOT NULL AND {kind} <> 'timeseries'), "
+                           f"count(*) FILTER (WHERE {kind} = 'timeseries') FROM \"{table}\" WHERE {where}")
+            spectra, curves = cursor.fetchone()
+            entry['spectra'] = bool(spectra)
+            if curves:
+                entry['lightcurves'] = int(curves)          # stored light curves (TAP/timeseries.py)
+        if not images and entry['n'] and table in series:
+            entry['lightcurve'] = True                      # a catalog of detections:  /lightcurve?POS=&TABLE=
         if not entry['n']:
             entry['nearest'] = None
             # Outward, doubling.  A step with nothing in it costs little (the index rules it out), and the
@@ -259,12 +267,17 @@ def search(conn, vector, lon, lat, radius):
     cursor = conn.cursor()
     try:
         tables = _tables(cursor, vector)
+        try:
+            cursor.execute('SELECT table_name FROM aiab.timeseries')
+            series = {r[0] for r in cursor.fetchall()}
+        except Exception:
+            series = set()                  # (a catalog made before 17 December 2026 has no such listing)
     finally:
         cursor.close()
     # A cursor for each, made here, before anything runs beside anything else.  (And with no owner:  a
     # connection renewed under the other tables' questions would take theirs away.)
     tables = [(duckdbsupport.Cursor(conn._duck, None, conn._deadline), t, cols) for t, cols in tables]
     with ThreadPoolExecutor(AT_ONCE) as pool:
-        found = list(pool.map(lambda t: _one(*t, vector, lon, lat, radius), tables))
+        found = list(pool.map(lambda t: _one(*t, vector, lon, lat, radius, series), tables))
     far = LOOKED + 1
     return sorted(found, key=lambda e: (-(e['n'] or 0), e['n'] is None, e['nearest'] if e.get('nearest') is not None else far, e['table']))
