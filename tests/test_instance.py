@@ -98,3 +98,27 @@ def test_each_instance_has_its_own_canary_seed_or_the_pilots():
         seed = json.load(open(own if os.path.exists(own) else os.path.join(funcs, 'canary.json')))
         assert seed['checks'] and all({'name', 'query', 'expected'} <= set(c) for c in seed['checks'])
     assert 'gaia_bright' in open(os.path.join(funcs, 'canary-demo.json')).read()
+
+
+def test_a_change_set_keeps_the_stacks_own_tags(monkeypatch):
+    """CloudFormation replaces a stack's tags with a change set's:  the tool sends the stack's own."""
+    calls = []
+
+    def fake(*args, region=None, check=True):
+        calls.append(args)
+        if args[:2] == ('cloudformation', 'describe-stacks'):
+            return {'Stacks': [{'Tags': [{'Key': 'Project', 'Value': 'archive-in-a-box'},
+                                         {'Key': 'aiab:instance', 'Value': 'demo'}],
+                                'Parameters': [{'ParameterKey': 'ServiceTitle', 'ParameterValue': 'old'}],
+                                'StackStatus': 'UPDATE_COMPLETE'}]}
+        if args[:2] == ('cloudformation', 'describe-change-set'):
+            return {'Changes': []}
+        return {}
+    monkeypatch.setattr(instance, 'aws', fake)
+    monkeypatch.setattr(instance.subprocess, 'run', lambda *a, **k: None)
+    d = instance.load('demo')
+    instance.apply(d, 'service', {'ServiceTitle': ('old', 'new')}, yes=True)
+    made = next(c for c in calls if c[:2] == ('cloudformation', 'create-change-set'))
+    tags = list(made[made.index('--tags') + 1:])
+    assert tags == ['Key=Project,Value=archive-in-a-box', 'Key=aiab:instance,Value=demo']
+    assert instance.tags_of(d, 'x', 'us-west-2') == tags

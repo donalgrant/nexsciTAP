@@ -163,6 +163,18 @@ def parameters(stack, region):
     return {p['ParameterKey']: p.get('ParameterValue', '') for p in r['Stacks'][0].get('Parameters', [])}
 
 
+def tags_of(d, stack, region):
+    """The tags a change set must carry:  the stack's own, as they are, with aiab:instance=<name> added if it
+    lacks it.  CloudFormation replaces a stack's tags with whatever a change set names, so a fixed list
+    here would take away an instance's own (found by the tutorial's writer, 18 December 2026, before any
+    update was run)."""
+    r = aws('cloudformation', 'describe-stacks', '--stack-name', stack, region=region, check=False)
+    tags = {t['Key']: t['Value'] for t in ((r.get('Stacks') or [{}])[0].get('Tags') or [])}
+    tags.setdefault('aiab:instance', d['name'])
+    tags.setdefault('Project', 'archive-in-a-box')
+    return [f'Key={k},Value={v}' for k, v in sorted(tags.items())]
+
+
 def template_keys(path):
     """The parameters a template takes (by reading its Parameters section:  no YAML library needed)."""
     text = open(path).read()
@@ -225,7 +237,7 @@ def apply(d, part, changes, yes):
         json.dump(params, f)
     aws('cloudformation', 'create-change-set', '--stack-name', stack, '--change-set-name', name, *body,
         '--parameters', 'file://' + f.name, '--capabilities', 'CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM',
-        '--tags', 'Key=Project,Value=archive-in-a-box-pilot', region=region)
+        '--tags', *tags_of(d, stack, region), region=region)
     subprocess.run(['aws', 'cloudformation', 'wait', 'change-set-create-complete', '--stack-name', stack,
                     '--change-set-name', name, '--profile', PROFILE, '--region', region], capture_output=True)
     cs = aws('cloudformation', 'describe-change-set', '--stack-name', stack, '--change-set-name', name, region=region)
