@@ -122,3 +122,17 @@ def test_a_change_set_keeps_the_stacks_own_tags(monkeypatch):
     tags = list(made[made.index('--tags') + 1:])
     assert tags == ['Key=Project,Value=archive-in-a-box', 'Key=aiab:instance,Value=demo']
     assert instance.tags_of(d, 'x', 'us-west-2') == tags
+
+
+def test_update_sends_the_panel_to_its_deploy_script(monkeypatch, capsys):
+    """The panel's template must be packaged before a change set:  update prints the deploy command for it."""
+    applied = []
+    monkeypatch.setattr(instance, 'plan', lambda d, quiet=False: {'service': {'ServiceTitle': ('a', 'b')},
+                                                                  'panel': {'ServiceTitle': ('a', 'b')}})
+    monkeypatch.setattr(instance, 'apply', lambda d, part, diff, yes: applied.append(part))
+    monkeypatch.setattr(instance, 'same_account', lambda d: None)
+    assert instance.main(['instance.py', 'update', 'demo']) == 0
+    assert applied == ['service']
+    out = capsys.readouterr().out
+    assert "STACK='aiab-demo-panel'" in out and "SERVICE_TITLE='Palomar Observatory Archive'" in out
+    assert 'deploy/panel/deploy.sh 134.4.0.0/16,131.215.0.0/16' in out

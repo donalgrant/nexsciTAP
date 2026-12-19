@@ -163,6 +163,18 @@ def parameters(stack, region):
     return {p['ParameterKey']: p.get('ParameterValue', '') for p in r['Stacks'][0].get('Parameters', [])}
 
 
+def panel_command(d):
+    """The command that deploys the instance's panel with the file's settings (deploy/panel/deploy.sh)."""
+    st, p = stacks_of(d), settings(d)['panel']
+    env = {'AWS_PROFILE': PROFILE, 'AWS_REGION': d['region'], 'STACK': st['panel'], 'SERVICE_STACK': st['service'],
+           'PEOPLE_STACK': st['people'], 'CATALOG_BUCKET': d['bucket'], 'INSTANCE': d['name'],
+           'PROJECT_TAG': 'archive-in-a-box-pilot' if d['name'] == 'pilot' else 'archive-in-a-box',
+           'FIREWALL_STACK': st['firewall'], 'SERVICE_TITLE': p['ServiceTitle'], 'HOME_NAME': p['HomeName']}
+    if p.get('DomainName'):
+        env['DOMAIN_NAME'], env['CERTIFICATE_ARN'] = p['DomainName'], p['CertificateArn']
+    return ' '.join(f"{k}='{v}'" for k, v in env.items()) + f" deploy/panel/deploy.sh {p['AdminCidr']}"
+
+
 def tags_of(d, stack, region):
     """The tags a change set must carry:  the stack's own, as they are, with aiab:instance=<name> added if it
     lacks it.  CloudFormation replaces a stack's tags with whatever a change set names, so a fixed list
@@ -377,7 +389,11 @@ def main(argv):
             return 1 if any(v for v in diff.values()) else 0
         elif cmd == 'update':
             for part, diff in plan(d).items():
-                if diff:
+                if diff and part == 'panel':
+                    # The panel's template names its functions' folder, which must be packaged first:  a change
+                    # set made from it as it is fails.  Its deploy script packages it (found 18 December 2026).
+                    print('  The panel is changed by its deploy script, which packages its code:\n    ' + panel_command(d))
+                elif diff:
                     apply(d, part, diff, yes)
         elif cmd == 'release':
             if len(rest) < 2 or not re.fullmatch(r'[0-9a-f]{7,40}', rest[1]):

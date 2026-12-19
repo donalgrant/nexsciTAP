@@ -1,7 +1,7 @@
 {
-  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Made on 18 December 2026.  It answers at CloudFront's own addresses until it has host names:  those wait on IPAC delegating aiab-instances.ipac.caltech.edu (David Imel's choice, 18 December 2026), after which they are to be demo.aiab-instances.ipac.caltech.edu, demo-admin.aiab-instances.ipac.caltech.edu and demo-account.aiab-instances.ipac.caltech.edu.",
+  "_about": "The instance 'demo':  a demonstration of a second, separately branded Archive in a Box, with public data only (INSTANCES-DESIGN.md, phase 4).  Made on 18 December 2026;  from that evening dressed as a Palomar Observatory archive, with Palomar's agreement (David Imel), its title too.  It answers at CloudFront's own addresses until it has host names:  those wait on IPAC delegating aiab-instances.ipac.caltech.edu (David Imel's choice, 18 December 2026), after which they are to be demo.aiab-instances.ipac.caltech.edu, demo-admin.aiab-instances.ipac.caltech.edu and demo-account.aiab-instances.ipac.caltech.edu.",
   "name": "demo",
-  "title": "Archive in a Box demonstration",
+  "title": "Palomar Observatory Archive",
   "homeName": "Caltech",
   "account": "024489621410",
   "region": "us-west-2",
@@ -24,5 +24,5 @@
     "admin": "",
     "account": ""
   },
-  "panelTitle": "Archive in a Box demonstration"
+  "panelTitle": "Palomar Observatory Archive"
 }
